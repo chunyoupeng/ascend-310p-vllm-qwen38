@@ -24,7 +24,32 @@ High-performance multi-card Tensor Parallel (`TP=4`) inference suite for **Qwen3
    - Fixes physical Card ID (`NPU1,3,4,6`) to logical ID (`0,1,2,3`) mapping in `cpu_binding_310p.py` and prevents cross-socket `extend_numa`, pinning `TP0/1` to `NUMA 0` (`CPU 0-31`) and `TP2/3` to `NUMA 1` (`CPU 32-63`) with `migratepages`.
    - Uses `num_speculative_tokens = 3` by default (`cudagraph_capture_sizes = [4, 8, 12, 16, 24, 32, 48, 64]`, `270,434` KV cache tokens/node; pass `5` to `scripts/s1_gdn_w8a8_opt.sh 5` for low-entropy extractive workloads). On real `/v1/chat/completions` coding and creative tasks (`temperature=0.3, reasoning_effort=medium`), `MTP=3` outperforms `MTP=5` by `8%–19%` (`24.41` vs `20.55 tok/s` on `21.4K` real repo code audit; `25.38` vs `23.11 tok/s` on `6.7K` C++20 generation; `20.03` vs `18.61 tok/s` on `6.6K` English creative fiction).
 
-## Single-Stream Performance (`TP=4`, `20K` Context Benchmark)
+5. **DFlash2 Block-Diffusion Speculative Decoding, SHMv4 Partitioned Collectives & Hardened Async Pipeline (`dflash2_310p.py`, `shm_hccl_v4.cpp`, `model_runner_310p_v3.py`, `sampler_310p_v3.py`, `gdn_310_v2.py`, `layernorm_310p.py`, `patch_mamba_utils_310p_v2.py`)**
+   - **Self-Contained FP16 FRACTAL_NZ DFlash2 Drafter (`shm_hccl/dflash2_310p.py`)**: Runs `incoai/Qwen3.8-27B-DFlash2` (`5` layers, `block_size=8` / `7` draft tokens, `W=2048` static ring-buffer KV cache with permutation-invariant position masking, `top_k=16` low-rank bigram `CandidateSelector`) with FP32 residual stream + power-of-2 scale absorption (`fc: 256×`, `o_proj: 64×`, `mlp_mid: 16×`, `down_proj: 64×`) to eliminate BF16→FP16 overflow, fused `npu_apply_rotary_pos_emb`, specialized 2-tap grouped conv, `b1_slot0` ACLGraph (`[1, 2, 4, 8]`) with post-replay stream sync, `cand_ids`/`scores` cloning, full row-0 padding for `num_reqs < graph_b`, and token-ID clamping.
+   - **SHMv4 Partitioned Collectives (`shm_hccl/shm_hccl_v4.cpp`, `libshm_hccl_v4.so`)**: Adds 4-way 128-byte cache-line-aligned partitioned `ring_out` reduction (`SHM_HCCL_PART_REDUCE=1`). Production defaults disable `SHM_HCCL_ASYNC_EAGER=0` (avoiding eager-mode raw device-pointer lifetime hazards in `aclrtLaunchHostFunc`) and `SHM_HCCL_FP16_REDUCE=0` (keeping FP32 TP=4 accumulation for numerical stability).
+   - **Hardened `--async-scheduling`, Mamba/GDN & Sampler Fallbacks**:
+     - Uses a 32-slot persistent pinned H2D ring buffer (`_upload_1d_pinned_ring` / `_copy_snapshot_to_gpu_ring` in `model_runner_310p_v3.py`) to prevent `NPUCachingHostAllocator` use-after-free on transient pinned tensors during async DFlash2 ACLGraph replay, alongside pre-allocated pinned `AsyncGPUModelRunnerOutput` D2H rings and contiguous per-row `mrope_positions` H2D copies.
+     - Fills padded `SpecDecoding` `optimistic_seq_lens_cpu` / `seq_lens` for dynamic batch ramps (`B=1→6→1`), guards `num_accepted_tokens` updates under `mamba_cache_mode == "align"` across 512-token Mamba boundaries, fixes `flat_cpu.is_pinned()` + synchronous H2D in `gdn_310_v2.py` and pinned checks in `patch_mamba_utils_310p_v2.py`, and precomputes `(1+w)` across 161 `AscendGemmaRMSNorm310` modules (`layernorm_310p.py`).
+     - Fixes `sampler_310p_v3.py` for single-pass fused lossless `SparseDraftProbs` rejection sampling (`_has_active_logitsprocs_310p`) plus `enable_reduce_sample` fallback correctness: maps reduced-logits `greedy_sample` argmax indices back through `target_indices.gather` on `T=0` / mixed batches, and all-gathers sharded logits when `logprobs` are requested.
+   - **Reusable Launcher & Multi-Node Rolling Deployer**: `scripts/s1_gdn_w8a8_dflash2.sh` (defaults: `--max-num-batched-tokens 4096`, `--gpu-memory-utilization 0.85`, `temperature=1.0`, `SHM_HCCL_PART_REDUCE=1`, `SHM_HCCL_ASYNC_EAGER=0`, `SHM_HCCL_FP16_REDUCE=0`), `scripts/deploy_dflash2_node.sh <ssh_host> [--port 8000]`, and `scripts/rolling_deploy_dflash2.sh <nodes...>`.
+
+## DFlash2 + SHMv4 Performance (`ljsan2`, `TP=4`, Lossless `T > 0.3` / `T = 1.0`)
+
+Measured on `ljsan2` against the lossless `MTP=3` (`s1_gdn_w8a8_opt.sh`) baseline (`~19.0 tok/s` at `T=1.0`, `~21.3 tok/s` at `T=0.6`; `20K` baseline from table below):
+
+| Benchmark (`Qwen3.8-27B`, `TP=4`) | Sampling | Decode TPS | Step (ms) | Mean Acc (`tok/step`) | Speedup vs `MTP=3` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`bench_suite.py` Avg (`coding`/`reasoning`/`math`)** | `T=1.0` | **`35.77–39.24 tok/s`** (math peak **`61.60`**) | **`93.3 ms`** | `3.34–3.70` | **`1.88×–2.07×`** |
+| **`bench_suite.py` Avg (`coding`/`reasoning`/`math`)** | `T=0.6` | **`32.99–37.59 tok/s`** | **`93.3 ms`** | `3.12–3.52` | **`1.55×–1.76×`** |
+| **`bench_suite.py` Avg (`coding`/`reasoning`/`math`)** | `T=0.3` | **`34.20–39.07 tok/s`** | **`93.3 ms`** | `3.23–3.68` | — |
+| **`bench_20k.py` Uncached (`20.4K` prompt, `TTFT=29.4s`)** | `T=1.0` | **`34.57 tok/s`** | `101.5 ms` | `3.59` | — |
+| **`bench_20k.py` Prefix-Cached (`20.4K` prompt, `TTFT=1.74s`)** | `T=1.0` | **`35.51 tok/s`** | `101.6 ms` | `3.61` | — |
+| **`bench_20k.py` Uncached (`20.4K` prompt, `TTFT=29.5s`)** | `T=0.3` | **`47.19 tok/s`** | `101.5 ms` | `4.83` | **`1.71×`** (vs `27.57`) |
+| **`bench_20k.py` Prefix-Cached (`20.4K` prompt, `TTFT=1.76s`)** | `T=0.3` | **`35.59 tok/s`** | `101.4 ms` | `3.67` | **`1.71×`** (vs `20.77`) |
+| **`verify_quality_and_perf.py` `B=4` Concurrent** | `T=1.0` | **`75.4–77.9 tok/s` agg** (`rep=0.000`) | — | — | — |
+| **`verify_quality_and_perf.py` `preserve_thinking` Agent Loop** | `T=1.0` | **`33.4–36.7 tok/s`** (`echo=False`, `rep=0.000`) | — | — | **`1.76×–1.93×`** |
+
+## Single-Stream Performance (`TP=4`, `20K` Context Benchmark — Legacy `MTP` Reference)
 
 Measured via [`shm_hccl/bench_20k.py`](shm_hccl/bench_20k.py) (`~20,440` prompt tokens, `250` output tokens):
 
@@ -46,8 +71,9 @@ Measured via [`shm_hccl/bench_20k.py`](shm_hccl/bench_20k.py) (`~20,440` prompt 
 
 ## Directory Structure
 
-- `shm_hccl/`: C++ shared-memory HCCL library (`shm_hccl_v2.cpp`, `libshm_hccl_v2.so`), vLLM communicator/NUMA binding patches (`cpu_binding_310p.py`), 310P GDN/Embedding/W8A8 operators, and zero-sync sampler (`sampler_310p_v2.py`, `llm_base_proposer_v2.py`).
-- `scripts/s1_gdn_w8a8_opt.sh`: Optimized `MTP=3` default container launch script (`bash s1_gdn_w8a8_opt.sh [num_spec]`; `scripts/s1_gdn_w8a8.sh` retained as unpatched baseline).
+- `shm_hccl/`: C++ shared-memory HCCL libraries (`shm_hccl_v2.cpp`, `shm_hccl_v4.cpp`, `libshm_hccl_v4.so`), self-contained DFlash2 proposer (`dflash2_310p.py`), zero-sync async runner (`model_runner_310p_v3.py`, `patch_mamba_utils_310p_v2.py`), fused lossless sparse rejection sampler (`sampler_310p_v3.py`), and 310P GDN/LayerNorm/Embedding/W8A8 operators (`gdn_310_v2.py`, `layernorm_310p.py`, `chunk_gated_delta_rule_310p.py`, `vocab_parallel_embedding_310p.py`).
+- `scripts/s1_gdn_w8a8_dflash2.sh`, `scripts/deploy_dflash2_node.sh`, `scripts/rolling_deploy_dflash2.sh`: Reusable DFlash2 + SHMv4 production launcher (port `8000` default, `num_spec=7`, `temperature=1.0`), single-node deployer, and zero-downtime multi-node rolling deployer (`scripts/s1_gdn_w8a8_opt.sh` retained as `MTP=3` rollback).
+- `scripts/bench_suite.py`, `scripts/verify_quality_and_perf.py`, `scripts/bench_20k.py`: Temperature-sweep decode benchmark, 5-check quality/tool-calling/concurrency/`preserve_thinking` verifier, and 20K uncached/cached long-context benchmark.
 - `scripts/vllm_router.py`: 4-node session/prefix-affinity gateway router (`x-session-id` + message-prefix sticky routing with `load_bias` deprioritizing co-located CV nodes).
 - `scripts/quantize_gdn_w8a8.py`: Parallel offline safetensors quantizer (`Qwen3.8-27B-w8a8-310p` -> `Qwen3.8-27B-w8a8-gdn-310p`).
 - `model_config/`: Updated `quant_model_description.json`, `generation_config.json`, and `config.json`.
