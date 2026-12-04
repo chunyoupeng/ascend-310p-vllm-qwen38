@@ -6,8 +6,14 @@
 // with FP32 internal accumulation (zero FP16 overflow, zero GM round-trips):
 //   1. hc_combine_norm_fp16 : unified hc_combine_norm / grouped_gemma_rmsnorm /
 //                             hc_combine / combine_final
+//                             (zero-copy strided injection slice, overlapped
+//                             norm-weight MTE2 prefetch during combine compute,
+//                             ReduceSum V_S latency hiding)
 //   2. hc_gate_mix_fp16     : sigmoid(gate) * x -> mean across hcCount streams
+//                             (optimal column tiling for B=1..4 + MTE2 stream
+//                             double-buffering + zero-init elimination)
 //   3. hc_silu_fp16         : silu(x / hcCount)
+//                             (zero-copy 32B-aligned strided lowrank slice)
 //
 // Launched via <<<blockDim, nullptr, stream>>> on torch.npu.current_stream(),
 // so every call records cleanly as ONE single task node inside ACLGraph.
@@ -52,16 +58,16 @@ __aicore__ inline float ComputeScalarInvRmsF32(
     return scalarBuf.GetValue(0);
 }
 
-// Vector FP32 sigmoid: dst = 1 / (1 + exp(-clamp(src, -40, 40)))
+// Vector FP32 sigmoid: dst = 1 / (1 + exp(clamp(-src, -40, 40)))
 __aicore__ inline void VectorSigmoidF32(
     AscendC::LocalTensor<float>& dst,
     AscendC::LocalTensor<float>& src,
     uint32_t len) {
-    AscendC::Mins(dst, src, 40.0f, len);
+    AscendC::Muls(dst, src, -1.0f, len);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mins(dst, dst, 40.0f, len);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Maxs(dst, dst, -40.0f, len);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Muls(dst, dst, -1.0f, len);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Exp(dst, dst, len);
     AscendC::PipeBarrier<PIPE_V>();
@@ -78,6 +84,9 @@ __aicore__ inline void VectorSigmoidF32(
 //    - hasCombine=1, doNorm=1 : hc_combine_norm
 //    - hasCombine=0, doNorm=1 : grouped_gemma_rmsnorm
 //    - hasCombine=1, doNorm=0 : hc_combine (injMode=0/1) or combine_final (injMode=2)
+//
+//    Supports arbitrary injRowStride (in FP16 elements) so non-contiguous slices
+//    from down_and_injection.split([256, 4, 12], dim=-1) require ZERO copies.
 // ---------------------------------------------------------------------------
 extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
     __gm__ uint8_t* residualPtr,
@@ -89,6 +98,9 @@ extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
     uint32_t rows,
     uint32_t hcCount,
     uint32_t groupDim,
+    uint32_t injRowStride,
+    float invHc,
+    float invDim,
     float eps,
     uint32_t hasCombine,
     uint32_t injMode,
@@ -149,7 +161,7 @@ extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
         blkGm.SetGlobalBuffer((__gm__ half*)blockOutPtr, static_cast<uint64_t>(rows) * groupDim);
         combOutGm.SetGlobalBuffer((__gm__ half*)combOutPtr, totalElems);
         if (injMode != 0) {
-            injGm.SetGlobalBuffer((__gm__ half*)injPtr, static_cast<uint64_t>(rows) * hcCount);
+            injGm.SetGlobalBuffer((__gm__ half*)injPtr, static_cast<uint64_t>(rows) * injRowStride);
         }
     }
     if (doNorm) {
@@ -161,8 +173,9 @@ extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
     AscendC::LocalTensor<float> f32Res = f32ResBuf.Get<float>();
     AscendC::LocalTensor<float> f32Tmp = f32TmpBuf.Get<float>();
     AscendC::LocalTensor<float> scalarL = scalarBuf.Get<float>();
-    float invHc = 1.0f / static_cast<float>(hcCount);
-    float invDim = 1.0f / static_cast<float>(groupDim);
+    // Initialize all 8 lanes so Exp/Rsqrt never touch uninitialized UB garbage.
+    AscendC::Duplicate<float>(scalarL, 1.0f, SCALAR_FLOATS);
+    AscendC::PipeBarrier<PIPE_V>();
 
     for (uint32_t task = blockIdx; task < totalTasks; task += blockNum) {
         uint32_t row = task / hcCount;
@@ -180,13 +193,15 @@ extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
             AscendC::DataCopy(blkL, blkGm[static_cast<uint64_t>(row) * groupDim], groupDim);
             inBlkQ.EnQue(blkL);
 
-            // Compute scalar injection multiplier on Scalar unit
+            // Compute scalar injection multiplier while MTE2 loads res & blk
             float scale = 1.0f;
             if (injMode == 1) {
-                float logit = static_cast<float>(injGm.GetValue(task));
+                uint64_t injIdx = static_cast<uint64_t>(row) * injRowStride + stream;
+                float logit = static_cast<float>(injGm.GetValue(injIdx));
                 scale = 2.0f * ComputeScalarSigmoidF32(logit * invHc, scalarL);
             } else if (injMode == 2) {
-                scale = static_cast<float>(injGm.GetValue(task));
+                uint64_t injIdx = static_cast<uint64_t>(row) * injRowStride + stream;
+                scale = static_cast<float>(injGm.GetValue(injIdx));
             }
 
             resL = inResQ.DeQue<half>();
@@ -205,7 +220,7 @@ extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
             }
             AscendC::PipeBarrier<PIPE_V>();
 
-            // Materialize combined FP16 output to GM
+            // Materialize combined FP16 output to GM (MTE3 overlaps with RMSNorm)
             AscendC::LocalTensor<half> combOutL = outCombQ.AllocTensor<half>();
             AscendC::Cast(combOutL, f32Res, AscendC::RoundMode::CAST_NONE, groupDim);
             AscendC::PipeBarrier<PIPE_V>();
@@ -226,7 +241,7 @@ extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
         }
 
         if (doNorm) {
-            // Load norm weight [groupDim] FP16 -> UB
+            // Prefetch norm weight [groupDim] FP16 -> UB while Vector computes sum(x^2)
             uint64_t wOffset = weightShared ? 0ULL : static_cast<uint64_t>(stream) * groupDim;
             AscendC::LocalTensor<half> wL = inWQ.AllocTensor<half>();
             AscendC::DataCopy(wL, wGm[wOffset], groupDim);
@@ -236,21 +251,25 @@ extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
             AscendC::LocalTensor<float> workL = workBuf.Get<float>();
             AscendC::LocalTensor<float> sumL = sumBuf.Get<float>();
 
-            // Compute sum(x^2) in FP32
+            // Compute sum(x^2) in FP32 and signal V_S immediately
             AscendC::Mul(f32Tmp, f32Res, f32Res, groupDim);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::ReduceSum<float>(sumL, f32Tmp, workL, groupDim);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            float meanSq = sumL.GetValue(0) * invDim;
-            float invRms = ComputeScalarInvRmsF32(meanSq + eps, scalarL);
 
-            // Compute (1.0 + weight) * (x * invRms) in FP32
+            // Hide ReduceSum V_S latency by casting prefetched norm weight & adding 1.0f
             wL = inWQ.DeQue<half>();
             AscendC::Cast(f32Aux, wL, AscendC::RoundMode::CAST_NONE, groupDim);
             inWQ.FreeTensor(wL);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Adds(f32Aux, f32Aux, 1.0f, groupDim);
+
+            // sumL is now ready on Scalar unit -> zero-stall invRms calculation
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            float meanSq = sumL.GetValue(0) * invDim;
+            float invRms = ComputeScalarInvRmsF32(meanSq + eps, scalarL);
+
+            // Compute (1.0 + weight) * (x * invRms) in FP32
             AscendC::Muls(f32Res, f32Res, invRms, groupDim);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Mul(f32Res, f32Res, f32Aux, groupDim);
@@ -270,7 +289,8 @@ extern "C" __global__ __aicore__ void hc_combine_norm_fp16_kernel(
 // ---------------------------------------------------------------------------
 // 2. UB-resident HC Gate Mix Kernel
 //    out[row, c] = (1 / hcCount) * sum_s(sigmoid(gate[row, s, c]) * x[row, s, c])
-//    Tiles columns when rows < 8 so even B=1 saturates 4 AI Cores in parallel!
+//    Tiles columns cleanly to saturate AI Cores (4 tiles @ B=1/2, 2 tiles @ B=3/4)
+//    with MTE2 double-buffering across streams + direct s==0 write.
 // ---------------------------------------------------------------------------
 extern "C" __global__ __aicore__ void hc_gate_mix_fp16_kernel(
     __gm__ uint8_t* xPtr,
@@ -279,7 +299,8 @@ extern "C" __global__ __aicore__ void hc_gate_mix_fp16_kernel(
     uint32_t rows,
     uint32_t hcCount,
     uint32_t groupDim,
-    uint32_t colTiles) {
+    uint32_t colTiles,
+    float invHc) {
     uint32_t blockIdx = AscendC::GetBlockIdx();
     uint32_t blockNum = AscendC::GetBlockNum();
     uint32_t totalTasks = rows * colTiles;
@@ -318,18 +339,15 @@ extern "C" __global__ __aicore__ void hc_gate_mix_fp16_kernel(
     AscendC::LocalTensor<float> accL = accBuf.Get<float>();
     AscendC::LocalTensor<float> xF32 = xF32Buf.Get<float>();
     AscendC::LocalTensor<float> gF32 = gF32Buf.Get<float>();
-    float invHc = 1.0f / static_cast<float>(hcCount);
 
     for (uint32_t task = blockIdx; task < totalTasks; task += blockNum) {
         uint32_t row = task / colTiles;
         uint32_t tile = task % colTiles;
         uint64_t colOffset = static_cast<uint64_t>(tile) * tileLen;
-
-        AscendC::Duplicate<float>(accL, 0.0f, tileLen);
-        AscendC::PipeBarrier<PIPE_V>();
+        uint64_t rowBase = static_cast<uint64_t>(row) * hcCount;
 
         for (uint32_t s = 0; s < hcCount; ++s) {
-            uint64_t srcOff = (static_cast<uint64_t>(row) * hcCount + s) * groupDim + colOffset;
+            uint64_t srcOff = (rowBase + s) * groupDim + colOffset;
             AscendC::LocalTensor<half> xL = inXQ.AllocTensor<half>();
             AscendC::LocalTensor<half> gL = inGateQ.AllocTensor<half>();
             AscendC::DataCopy(xL, xGm[srcOff], tileLen);
@@ -346,10 +364,15 @@ extern "C" __global__ __aicore__ void hc_gate_mix_fp16_kernel(
             AscendC::PipeBarrier<PIPE_V>();
 
             VectorSigmoidF32(gF32, gF32, tileLen);
-            AscendC::Mul(xF32, xF32, gF32, tileLen);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Add(accL, accL, xF32, tileLen);
-            AscendC::PipeBarrier<PIPE_V>();
+            if (s == 0) {
+                AscendC::Mul(accL, xF32, gF32, tileLen);
+                AscendC::PipeBarrier<PIPE_V>();
+            } else {
+                AscendC::Mul(xF32, xF32, gF32, tileLen);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(accL, accL, xF32, tileLen);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
         }
 
         AscendC::Muls(accL, accL, invHc, tileLen);
@@ -366,13 +389,16 @@ extern "C" __global__ __aicore__ void hc_gate_mix_fp16_kernel(
 
 // ---------------------------------------------------------------------------
 // 3. UB-resident HC SiLU Kernel: out = silu(x / hcCount) in FP32 -> FP16
+//    Supports arbitrary 32B-aligned srcRowStride (e.g. 272 from merged
+//    down+inject GEMM split) so lowrank needs ZERO .contiguous() copy!
 // ---------------------------------------------------------------------------
 extern "C" __global__ __aicore__ void hc_silu_fp16_kernel(
     __gm__ uint8_t* xPtr,
     __gm__ uint8_t* outPtr,
     uint32_t rows,
     uint32_t dim,
-    uint32_t hcCount) {
+    uint32_t srcRowStride,
+    float invHc) {
     uint32_t blockIdx = AscendC::GetBlockIdx();
     uint32_t blockNum = AscendC::GetBlockNum();
     if (blockIdx >= rows) {
@@ -395,18 +421,17 @@ extern "C" __global__ __aicore__ void hc_silu_fp16_kernel(
 
     AscendC::GlobalTensor<half> xGm;
     AscendC::GlobalTensor<half> outGm;
-    uint64_t totalElems = static_cast<uint64_t>(rows) * dim;
-    xGm.SetGlobalBuffer((__gm__ half*)xPtr, totalElems);
-    outGm.SetGlobalBuffer((__gm__ half*)outPtr, totalElems);
+    xGm.SetGlobalBuffer((__gm__ half*)xPtr, static_cast<uint64_t>(rows) * srcRowStride);
+    outGm.SetGlobalBuffer((__gm__ half*)outPtr, static_cast<uint64_t>(rows) * dim);
 
     AscendC::LocalTensor<float> xF32 = xF32Buf.Get<float>();
     AscendC::LocalTensor<float> sigL = sigBuf.Get<float>();
-    float invHc = 1.0f / static_cast<float>(hcCount);
 
     for (uint32_t row = blockIdx; row < rows; row += blockNum) {
-        uint64_t off = static_cast<uint64_t>(row) * dim;
+        uint64_t srcOff = static_cast<uint64_t>(row) * srcRowStride;
+        uint64_t dstOff = static_cast<uint64_t>(row) * dim;
         AscendC::LocalTensor<half> xL = inQ.AllocTensor<half>();
-        AscendC::DataCopy(xL, xGm[off], dim);
+        AscendC::DataCopy(xL, xGm[srcOff], dim);
         inQ.EnQue(xL);
 
         xL = inQ.DeQue<half>();
@@ -424,7 +449,7 @@ extern "C" __global__ __aicore__ void hc_silu_fp16_kernel(
         AscendC::Cast(outL, xF32, AscendC::RoundMode::CAST_NONE, dim);
         outQ.EnQue(outL);
         outL = outQ.DeQue<half>();
-        AscendC::DataCopy(outGm[off], outL, dim);
+        AscendC::DataCopy(outGm[dstOff], outL, dim);
         outQ.FreeTensor(outL);
     }
 }
@@ -443,6 +468,7 @@ extern "C" int launch_hc_combine_norm_fp16(
     uint32_t rows,
     uint32_t hc_count,
     uint32_t group_dim,
+    uint32_t inj_row_stride,
     float eps,
     uint32_t has_combine,
     uint32_t inj_mode,
@@ -453,6 +479,8 @@ extern "C" int launch_hc_combine_norm_fp16(
     }
     uint32_t totalTasks = rows * hc_count;
     uint32_t blockDim = totalTasks < MAX_310P_CORES ? totalTasks : MAX_310P_CORES;
+    float invHc = 1.0f / static_cast<float>(hc_count);
+    float invDim = 1.0f / static_cast<float>(group_dim);
     hc_combine_norm_fp16_kernel<<<blockDim, nullptr, stream>>>(
         reinterpret_cast<uint8_t*>(residual),
         reinterpret_cast<uint8_t*>(block_output),
@@ -463,6 +491,9 @@ extern "C" int launch_hc_combine_norm_fp16(
         rows,
         hc_count,
         group_dim,
+        inj_row_stride,
+        invHc,
+        invDim,
         eps,
         has_combine,
         inj_mode,
@@ -482,13 +513,19 @@ extern "C" int launch_hc_gate_mix_fp16(
     if (rows == 0 || hc_count == 0 || group_dim == 0) {
         return 0;
     }
-    // Split columns into 4 tiles for small decode batches (rows < 8) when 32B-aligned
-    uint32_t colTiles = 1;
-    if (rows < MAX_310P_CORES && (group_dim % 64 == 0)) {
-        colTiles = 4;
+    // Empirically optimal 310P3 column tiling:
+    //   rows=1..2 -> 4 tiles (512 elems/tile, 4 or 8 cores)
+    //   rows=3..4 -> 2 tiles (1024 elems/tile, 6 or 8 cores -> 1 task/core!)
+    //   rows>=5   -> 1 tile  (2048 elems/tile, up to 8 cores)
+    uint32_t colTiles = 1U;
+    if (rows <= 2U && (group_dim % 64U == 0U)) {
+        colTiles = 4U;
+    } else if (rows <= 4U && (group_dim % 32U == 0U)) {
+        colTiles = 2U;
     }
     uint32_t totalTasks = rows * colTiles;
     uint32_t blockDim = totalTasks < MAX_310P_CORES ? totalTasks : MAX_310P_CORES;
+    float invHc = 1.0f / static_cast<float>(hc_count);
     hc_gate_mix_fp16_kernel<<<blockDim, nullptr, stream>>>(
         reinterpret_cast<uint8_t*>(x),
         reinterpret_cast<uint8_t*>(gate),
@@ -496,7 +533,8 @@ extern "C" int launch_hc_gate_mix_fp16(
         rows,
         hc_count,
         group_dim,
-        colTiles);
+        colTiles,
+        invHc);
     return 0;
 }
 
@@ -506,16 +544,19 @@ extern "C" int launch_hc_silu_fp16(
     void* out,
     uint32_t rows,
     uint32_t dim,
+    uint32_t src_row_stride,
     uint32_t hc_count) {
     if (rows == 0 || dim == 0 || hc_count == 0) {
         return 0;
     }
     uint32_t blockDim = rows < MAX_310P_CORES ? rows : MAX_310P_CORES;
+    float invHc = 1.0f / static_cast<float>(hc_count);
     hc_silu_fp16_kernel<<<blockDim, nullptr, stream>>>(
         reinterpret_cast<uint8_t*>(x),
         reinterpret_cast<uint8_t*>(out),
         rows,
         dim,
-        hc_count);
+        src_row_stride,
+        invHc);
     return 0;
 }

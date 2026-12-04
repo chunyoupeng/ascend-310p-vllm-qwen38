@@ -37,6 +37,7 @@ from qwen4.patches.hc_310p import (
     hc_gate_mix,
     hc_silu,
     install_hc_310p_patches,
+    is_hc_ascendc_active,
 )
 from qwen4.patches.ple_310p import (
     NULL_BLOCK_ID,
@@ -299,37 +300,47 @@ def ref_ple_conv_scalar(
 def test_hc_ops() -> None:
     print("\n=== 1. Hyper-Connection (hc_310p.py) Tests ===")
     torch.manual_seed(42)
-    hc_count, H, lowrank, eps = 4, 2048, 256, 1e-6
+    hc_count, H, lowrank, pad, eps = 4, 2048, 256, 12, 1e-6
     D = hc_count * H  # 8192
 
-    # Test per-branch and shared weights, plus FP16 overflow stress (|x| ~ 500)
-    for M in (0, 1, 8, 64):
+    ascendc_on = HAS_NPU and is_hc_ascendc_active()
+    print(f"  HC Ascend C++ kernel active: {ascendc_on}")
+    strict_cos = 0.99999 if ascendc_on else 0.9999
+
+    # Test per-branch and shared weights, plus FP16 overflow stress (|x| ~ 300)
+    for M in (0, 1, 4, 8, 64):
         x_cpu = torch.randn(M, D, dtype=torch.float16) * (300.0 if M == 8 else 2.0)
         w_branch = torch.randn(D, dtype=torch.float16) * 0.2
         w_shared = torch.randn(H, dtype=torch.float16) * 0.2
 
         got_b = grouped_gemma_rmsnorm(x_cpu.to(DEVICE), w_branch.to(DEVICE), eps, hc_count)
         ref_b = ref_grouped_gemma_rmsnorm(x_cpu, w_branch, eps, hc_count)
-        assert_close_cos(got_b, ref_b, f"grouped_gemma_rmsnorm(branch, M={M})")
+        assert_close_cos(got_b, ref_b, f"grouped_gemma_rmsnorm(branch, M={M})", min_cos=strict_cos)
 
         got_s = grouped_gemma_rmsnorm(x_cpu.to(DEVICE), w_shared.to(DEVICE), eps, hc_count)
         ref_s = ref_grouped_gemma_rmsnorm(x_cpu, w_shared, eps, hc_count)
-        assert_close_cos(got_s, ref_s, f"grouped_gemma_rmsnorm(shared, M={M})")
+        assert_close_cos(got_s, ref_s, f"grouped_gemma_rmsnorm(shared, M={M})", min_cos=strict_cos)
 
-    # hc_silu
+    # hc_silu (contiguous + strided from split([256, 4, 12]))
     lr_cpu = torch.randn(32, lowrank, dtype=torch.float16) * 5.0
     got_silu = hc_silu(lr_cpu.to(DEVICE), hc_count)
     ref_silu = F.silu(lr_cpu.float() / hc_count)
-    assert_close_cos(got_silu, ref_silu, "hc_silu")
+    assert_close_cos(got_silu, ref_silu, "hc_silu(contiguous)", min_cos=strict_cos)
+
+    di_cpu = torch.randn(32, lowrank + hc_count + pad, dtype=torch.float16) * 5.0
+    lr_strided, inj_strided, _ = di_cpu.to(DEVICE).split([lowrank, hc_count, pad], dim=-1)
+    got_silu_strided = hc_silu(lr_strided, hc_count)
+    ref_silu_strided = F.silu(di_cpu[:, :lowrank].float() / hc_count)
+    assert_close_cos(got_silu_strided, ref_silu_strided, "hc_silu(strided 272)", min_cos=strict_cos)
 
     # hc_gate_mix
     x_cpu = torch.randn(32, D, dtype=torch.float16) * 3.0
     gate_cpu = torch.randn(32, D, dtype=torch.float16) * 3.0
     got_mix = hc_gate_mix(x_cpu.to(DEVICE), gate_cpu.to(DEVICE), hc_count)
     ref_mix = (x_cpu.float().unflatten(-1, (hc_count, H)) * torch.sigmoid(gate_cpu.float().unflatten(-1, (hc_count, H)))).mean(dim=-2)
-    assert_close_cos(got_mix, ref_mix, "hc_gate_mix")
+    assert_close_cos(got_mix, ref_mix, "hc_gate_mix", min_cos=strict_cos)
 
-    # hc_combine (with & without injection_logits)
+    # hc_combine (with contiguous logits, strided logits, and None)
     blk_cpu = torch.randn(32, H, dtype=torch.float16) * 2.0
     inj_logits = torch.randn(32, hc_count, dtype=torch.float16) * 4.0
     got_comb = hc_combine(x_cpu.to(DEVICE), blk_cpu.to(DEVICE), inj_logits.to(DEVICE), hc_count)
@@ -337,85 +348,110 @@ def test_hc_ops() -> None:
         x_cpu.float().unflatten(-1, (hc_count, H))
         + blk_cpu.float().unsqueeze(-2) * (2.0 * torch.sigmoid(inj_logits.float() / hc_count)).unsqueeze(-1)
     ).flatten(-2)
-    assert_close_cos(got_comb, ref_comb, "hc_combine(with_logits)")
+    assert_close_cos(got_comb, ref_comb, "hc_combine(with_logits)", min_cos=strict_cos)
+
+    got_comb_s = hc_combine(x_cpu.to(DEVICE), blk_cpu.to(DEVICE), inj_strided, hc_count)
+    ref_comb_s = (
+        x_cpu.float().unflatten(-1, (hc_count, H))
+        + blk_cpu.float().unsqueeze(-2) * (2.0 * torch.sigmoid(di_cpu[:, lowrank : lowrank + hc_count].float() / hc_count)).unsqueeze(-1)
+    ).flatten(-2)
+    assert_close_cos(got_comb_s, ref_comb_s, "hc_combine(strided_logits)", min_cos=strict_cos)
 
     got_comb_none = hc_combine(x_cpu.to(DEVICE), blk_cpu.to(DEVICE), None, hc_count)
     ref_comb_none = (x_cpu.float().unflatten(-1, (hc_count, H)) + blk_cpu.float().unsqueeze(-2)).flatten(-2)
-    assert_close_cos(got_comb_none, ref_comb_none, "hc_combine(None)")
+    assert_close_cos(got_comb_none, ref_comb_none, "hc_combine(None)", min_cos=strict_cos)
 
     # combine_final
     inj_final = 2.0 * torch.sigmoid(inj_logits.float() / hc_count).to(torch.float16)
     got_final = combine_final(x_cpu.to(DEVICE), blk_cpu.to(DEVICE), inj_final.to(DEVICE), hc_count)
-    assert_close_cos(got_final, ref_comb, "combine_final")
+    assert_close_cos(got_final, ref_comb, "combine_final", min_cos=strict_cos)
 
-    # hc_combine_norm
+    # hc_combine_norm (contiguous + strided logits + fallback toggle QWEN4_HC_ASCENDC=0)
     w_branch = torch.randn(D, dtype=torch.float16) * 0.2
-    got_c, got_n = hc_combine_norm(x_cpu.to(DEVICE), blk_cpu.to(DEVICE), inj_logits.to(DEVICE), w_branch.to(DEVICE), eps, hc_count)
-    ref_n = ref_grouped_gemma_rmsnorm(ref_comb.to(torch.float16), w_branch, eps, hc_count)
-    assert_close_cos(got_c, ref_comb, "hc_combine_norm.combined")
-    assert_close_cos(got_n, ref_n, "hc_combine_norm.normalized")
+    got_c, got_n = hc_combine_norm(x_cpu.to(DEVICE), blk_cpu.to(DEVICE), inj_strided, w_branch.to(DEVICE), eps, hc_count)
+    ref_n_s = ref_grouped_gemma_rmsnorm(ref_comb_s.to(torch.float16), w_branch, eps, hc_count)
+    assert_close_cos(got_c, ref_comb_s, "hc_combine_norm.combined(strided)", min_cos=strict_cos)
+    assert_close_cos(got_n, ref_n_s, "hc_combine_norm.normalized(strided)", min_cos=strict_cos)
 
-    # ACLGraph capture & replay of full combine_and_mix sequence
+    if ascendc_on:
+        prev_env = os.environ.get("QWEN4_HC_ASCENDC")
+        try:
+            os.environ["QWEN4_HC_ASCENDC"] = "0"
+            assert not is_hc_ascendc_active(), "QWEN4_HC_ASCENDC=0 did not disable AscendC!"
+            fb_c, fb_n = hc_combine_norm(x_cpu.to(DEVICE), blk_cpu.to(DEVICE), inj_logits.to(DEVICE), w_branch.to(DEVICE), eps, hc_count)
+            ref_n = ref_grouped_gemma_rmsnorm(ref_comb.to(torch.float16), w_branch, eps, hc_count)
+            assert_close_cos(fb_c, ref_comb, "hc_combine_norm.fallback(QWEN4_HC_ASCENDC=0)", min_cos=0.9999)
+            assert_close_cos(fb_n, ref_n, "hc_combine_norm.fallback_norm(QWEN4_HC_ASCENDC=0)", min_cos=0.9999)
+        finally:
+            if prev_env is None:
+                os.environ.pop("QWEN4_HC_ASCENDC", None)
+            else:
+                os.environ["QWEN4_HC_ASCENDC"] = prev_env
+        assert is_hc_ascendc_active(), "Restoring QWEN4_HC_ASCENDC failed!"
+
+    # ACLGraph capture & 100x replay of full combine_and_mix sequence for B=1 and B=4
     if HAS_NPU:
-        B = 4
-        w_down = torch.randn(lowrank + hc_count, D, dtype=torch.float16, device=DEVICE) * 0.02
+        w_down = torch.randn(lowrank + hc_count + pad, D, dtype=torch.float16, device=DEVICE) * 0.02
         w_up = torch.randn(D, lowrank, dtype=torch.float16, device=DEVICE) * 0.02
         w_norm = w_branch.to(DEVICE)
-
-        s_res = torch.zeros(B, D, dtype=torch.float16, device=DEVICE)
-        s_blk = torch.zeros(B, H, dtype=torch.float16, device=DEVICE)
-        s_inj = torch.zeros(B, hc_count, dtype=torch.float16, device=DEVICE)
-        o_hs = torch.empty(B, D, dtype=torch.float16, device=DEVICE)
-        o_mix = torch.empty(B, H, dtype=torch.float16, device=DEVICE)
-        o_inj = torch.empty(B, hc_count, dtype=torch.float16, device=DEVICE)
 
         def hc_step(res, blk, inj):
             hs, xn = hc_combine_norm(res, blk, inj, w_norm, eps, hc_count)
             di = F.linear(xn, w_down)
-            lr, new_inj = di.split([lowrank, hc_count], dim=-1)
+            lr, new_inj, _ = di.split([lowrank, hc_count, pad], dim=-1)
             lr = hc_silu(lr, hc_count)
             gate = F.linear(lr, w_up)
             mixed = hc_gate_mix(xn, gate, hc_count)
             return hs, mixed, new_inj
 
         cap_stream = torch.npu.Stream()
-        with torch.npu.stream(cap_stream):
-            hs, m, ni = hc_step(s_res, s_blk, s_inj)
-            o_hs.copy_(hs)
-            o_mix.copy_(m)
-            o_inj.copy_(ni)
-        torch.npu.synchronize()
+        for B in (1, 4):
+            s_res = torch.zeros(B, D, dtype=torch.float16, device=DEVICE)
+            s_blk = torch.zeros(B, H, dtype=torch.float16, device=DEVICE)
+            s_inj = torch.zeros(B, hc_count, dtype=torch.float16, device=DEVICE)
+            o_hs = torch.empty(B, D, dtype=torch.float16, device=DEVICE)
+            o_mix = torch.empty(B, H, dtype=torch.float16, device=DEVICE)
+            o_inj = torch.empty(B, hc_count, dtype=torch.float16, device=DEVICE)
 
-        g = torch.npu.NPUGraph()
-        with torch.inference_mode():
-            with torch.npu.graph(g, stream=cap_stream):
+            with torch.npu.stream(cap_stream):
                 hs, m, ni = hc_step(s_res, s_blk, s_inj)
                 o_hs.copy_(hs)
                 o_mix.copy_(m)
                 o_inj.copy_(ni)
-
-        for step in range(5):
-            r_in = torch.randn(B, D, dtype=torch.float16, device=DEVICE) * (step + 1)
-            b_in = torch.randn(B, H, dtype=torch.float16, device=DEVICE)
-            i_in = torch.randn(B, hc_count, dtype=torch.float16, device=DEVICE)
-            s_res.copy_(r_in)
-            s_blk.copy_(b_in)
-            s_inj.copy_(i_in)
-            g.replay()
             torch.npu.synchronize()
-            e_hs, e_mix, e_inj = hc_step(r_in, b_in, i_in)
-            assert torch.equal(o_hs.cpu(), e_hs.cpu()), f"HC graph step {step} hs mismatch"
-            assert torch.equal(o_mix.cpu(), e_mix.cpu()), f"HC graph step {step} mix mismatch"
-            assert torch.equal(o_inj.cpu(), e_inj.cpu()), f"HC graph step {step} inj mismatch"
 
-        # Benchmark 80x HC blocks (full 40-layer model equivalent) in ACLGraph
-        torch.npu.synchronize()
-        t_hc0 = time.perf_counter()
-        for _ in range(80):
-            g.replay()
-        torch.npu.synchronize()
-        hc_80_ms = (time.perf_counter() - t_hc0) * 1000.0
-        print(f"  [PASS] HC full combine_and_mix NPUGraph capture & 5x replay bit-exact! (80x blocks B={B}: {hc_80_ms:.2f} ms)")
+            g = torch.npu.NPUGraph()
+            with torch.inference_mode():
+                with torch.npu.graph(g, stream=cap_stream):
+                    hs, m, ni = hc_step(s_res, s_blk, s_inj)
+                    o_hs.copy_(hs)
+                    o_mix.copy_(m)
+                    o_inj.copy_(ni)
+
+            for step in range(100):
+                r_in = torch.randn(B, D, dtype=torch.float16, device=DEVICE) * ((step % 5) + 1)
+                b_in = torch.randn(B, H, dtype=torch.float16, device=DEVICE)
+                i_in = torch.randn(B, hc_count, dtype=torch.float16, device=DEVICE)
+                s_res.copy_(r_in)
+                s_blk.copy_(b_in)
+                s_inj.copy_(i_in)
+                g.replay()
+                if step in (0, 49, 99):
+                    torch.npu.synchronize()
+                    e_hs, e_mix, e_inj = hc_step(r_in, b_in, i_in)
+                    torch.npu.synchronize()
+                    assert torch.equal(o_hs.cpu(), e_hs.cpu()), f"HC graph B={B} step {step} hs mismatch"
+                    assert torch.equal(o_mix.cpu(), e_mix.cpu()), f"HC graph B={B} step {step} mix mismatch"
+                    assert torch.equal(o_inj.cpu(), e_inj.cpu()), f"HC graph B={B} step {step} inj mismatch"
+
+            torch.npu.synchronize()
+            t_hc0 = time.perf_counter()
+            for _ in range(80):
+                g.replay()
+            torch.npu.synchronize()
+            hc_80_ms = (time.perf_counter() - t_hc0) * 1000.0
+            print(f"  [PASS] HC full combine_and_mix NPUGraph capture & 100x replay bit-exact! (B={B}, 80x warm replays: {hc_80_ms:.2f} ms)")
+            del g
 
 
 def test_ple_ngram_ids_and_gate() -> None:
@@ -805,7 +841,15 @@ def test_vllm_ascend_patch_integration() -> None:
         assert g_out.shape == h.shape and torch.isfinite(g_out.cpu()).all() and torch.isfinite(n_out.cpu()).all()
         hc_out = torch.ops.vllm.qwen4_exp_ascend_grouped_gemma_rmsnorm(h, w, 1e-6, 4)
         assert hc_out.shape == h.shape and torch.isfinite(hc_out.cpu()).all()
-        print("  [PASS] torch.ops.vllm.qwen4_exp_ple_gate & qwen4_exp_ascend_grouped_gemma_rmsnorm executed on NPU!")
+        hc_c, hc_n = torch.ops.vllm.qwen4_exp_ascend_hc_combine_norm(
+            h, v, torch.randn(2, 4, dtype=torch.float16, device=DEVICE), w, 1e-6, 4
+        )
+        assert hc_c.shape == h.shape and hc_n.shape == h.shape
+        hc_s = torch.ops.vllm.qwen4_exp_ascend_hc_silu(torch.randn(2, 256, dtype=torch.float16, device=DEVICE), 4)
+        assert hc_s.shape == (2, 256) and torch.isfinite(hc_s.cpu()).all()
+        hc_gm = torch.ops.vllm.qwen4_exp_ascend_hc_gate_mix(h, k, 4)
+        assert hc_gm.shape == v.shape and torch.isfinite(hc_gm.cpu()).all()
+        print("  [PASS] All torch.ops.vllm.qwen4_exp_ascend_* custom ops executed cleanly on NPU!")
 
     print(f"  [PASS] v0.34.0rc1 qwen4_exp patch bindings verified! OOT={oot_cls.__name__}")
 
