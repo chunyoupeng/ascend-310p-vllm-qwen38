@@ -15,7 +15,9 @@ Hardware invariants for Ascend 310P3 (Atlas 300I Pro):
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 import sys
 import types
 from typing import Any
@@ -43,6 +45,222 @@ _SOFTMAX_MASK_VALUE = -1e9
 
 _ARANGE_CACHE: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
 _QSA_GAMMA_P1_CACHE: dict[tuple[int, int, torch.dtype, torch.device], torch.Tensor] = {}
+
+# ---------------------------------------------------------------------------
+# 0. Native Ascend C++ (dav-m200) Fused QSA Kernel Library Loader & Workspaces
+# ---------------------------------------------------------------------------
+
+_QSA_ASCENDC_LIB: Any = None
+_QSA_ASCENDC_TRIED: bool = False
+_QSA_ASCENDC_IDX_WS: dict[int, torch.Tensor] = {}
+_QSA_ASCENDC_ATTN_WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _qsa_ascendc_enabled() -> bool:
+    val = os.environ.get("QWEN4_QSA_ASCENDC", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def _load_qsa_ascendc_lib() -> Any:
+    """Lazily load ``libqsa_ascendc_310p.so`` (spawn-safe, env-toggleable)."""
+    global _QSA_ASCENDC_LIB, _QSA_ASCENDC_TRIED
+    if not _qsa_ascendc_enabled():
+        return None
+    if _QSA_ASCENDC_TRIED:
+        return _QSA_ASCENDC_LIB
+    _QSA_ASCENDC_TRIED = True
+
+    candidates: list[str] = []
+    env_path = os.environ.get("QWEN4_QSA_ASCENDC_LIB", "").strip()
+    if env_path:
+        candidates.append(env_path)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(os.path.dirname(here), "csrc", "libqsa_ascendc_310p.so"))
+    candidates.append("/home/models/qwen4_work/csrc/libqsa_ascendc_310p.so")
+
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+            c_vp = ctypes.c_void_p
+            c_u32 = ctypes.c_uint32
+            c_u64 = ctypes.c_uint64
+            c_f32 = ctypes.c_float
+            c_i32 = ctypes.c_int
+
+            lib.launch_qsa_rmsnorm_rope_fp16.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_u32, c_u32, c_u32, c_u32, c_u32, c_f32, c_u32, c_u32, c_u32,
+            ]
+            lib.launch_qsa_rmsnorm_rope_fp16.restype = c_i32
+
+            lib.launch_qsa_split_qkv_rmsnorm_rope_fp16.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_f32, c_f32, c_u32, c_u32, c_u32,
+            ]
+            lib.launch_qsa_split_qkv_rmsnorm_rope_fp16.restype = c_i32
+
+            lib.launch_qsa_compress_groups_fp16.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u64, c_u64, c_u32,
+                c_u32, c_u64, c_u64, c_u32, c_u32, c_u32, c_u64, c_u64,
+                c_u32, c_u32, c_f32, c_u32, c_u32,
+            ]
+            lib.launch_qsa_compress_groups_fp16.restype = c_i32
+
+            lib.launch_qsa_store_cache_rows_fp16.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_u32, c_u32, c_u32, c_u32, c_u64, c_u64,
+            ]
+            lib.launch_qsa_store_cache_rows_fp16.restype = c_i32
+
+            lib.launch_qsa_store_kv_fp16.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_u32, c_u32, c_u32, c_u32, c_u64, c_u64, c_u64, c_u64,
+            ]
+            lib.launch_qsa_store_kv_fp16.restype = c_i32
+
+            lib.launch_qsa_store_int64_rows.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_u32, c_u32, c_u32, c_u32, c_u64, c_u64,
+            ]
+            lib.launch_qsa_store_int64_rows.restype = c_i32
+
+            lib.launch_qsa_indexer_select_fp16.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u64, c_u64, c_u32, c_u32, c_u32, c_u32,
+            ]
+            lib.launch_qsa_indexer_select_fp16.restype = c_i32
+
+            lib.launch_qsa_sparse_gqa_fp16.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32,
+                c_u64, c_u64, c_u64, c_u64, c_u64, c_u64, c_f32,
+            ]
+            lib.launch_qsa_sparse_gqa_fp16.restype = c_i32
+
+            _QSA_ASCENDC_LIB = lib
+            break
+        except Exception:
+            continue
+    return _QSA_ASCENDC_LIB
+
+
+def _current_npu_stream_ptr() -> int:
+    return int(torch.npu.current_stream().npu_stream)
+
+
+def _is_32b_aligned(t: torch.Tensor) -> bool:
+    return (int(t.data_ptr()) & 31) == 0
+
+
+def _get_qsa_indexer_ws(device: torch.device) -> torch.Tensor:
+    dev_idx = 0 if device.index is None else int(device.index)
+    ws = _QSA_ASCENDC_IDX_WS.get(dev_idx)
+    if ws is None:
+        with torch.inference_mode(False):
+            ws = torch.empty((4, 8, 512, 8), dtype=torch.float32, device=device)
+        if not _is_npu_graph_capturing():
+            _QSA_ASCENDC_IDX_WS[dev_idx] = ws
+    return ws
+
+
+def _get_qsa_attn_ws(device: torch.device, rows: int, num_q_heads: int) -> tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = 0 if device.index is None else int(device.index)
+    pair = _QSA_ASCENDC_ATTN_WS.get(dev_idx)
+    need_r = max(8, int(rows))
+    need_h = max(16, int(num_q_heads))
+    if pair is None or pair[0].shape[0] < need_r or pair[0].shape[1] < need_h:
+        with torch.inference_mode(False):
+            ws_o = torch.empty((need_r, need_h, 8, 256), dtype=torch.float32, device=device)
+            ws_ml = torch.empty((need_r, need_h, 8, 8), dtype=torch.float32, device=device)
+        pair = (ws_o, ws_ml)
+        if not _is_npu_graph_capturing():
+            _QSA_ASCENDC_ATTN_WS[dev_idx] = pair
+    return pair
+
+
+def _qsa_split_qkv_norm_rope_impl(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rope_dim: int,
+    q_eps: float,
+    k_eps: float,
+    mrope_section: list[int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused QKV+Gate split + GemmaRMSNorm + 1D/3D Interleaved MRoPE."""
+    rows = qkv.shape[0]
+    q_size = num_q_heads * head_dim
+    kv_size = num_kv_heads * head_dim
+    lib = _load_qsa_ascendc_lib()
+    has_mrope = positions.ndim == 2
+    if (
+        lib is not None
+        and not _is_torch_compiling()
+        and qkv.device.type == "npu"
+        and qkv.dtype == torch.float16
+        and q_weight.dtype == torch.float16
+        and k_weight.dtype == torch.float16
+        and cos_sin.dtype == torch.float16
+        and head_dim % 16 == 0
+        and head_dim <= 512
+        and rope_dim % 32 == 0
+        and rope_dim <= head_dim
+        and (not has_mrope or len(mrope_section) == 3)
+    ):
+        qkv_c = qkv.contiguous()
+        qw_c = q_weight.contiguous()
+        kw_c = k_weight.contiguous()
+        cs_c = cos_sin.contiguous()
+        pos_c = positions.to(torch.int64).contiguous()
+        q_out = torch.empty((rows, num_q_heads, head_dim), dtype=torch.float16, device=qkv.device)
+        k_out = torch.empty((rows, num_kv_heads, head_dim), dtype=torch.float16, device=qkv.device)
+        v_out = torch.empty((rows, kv_size), dtype=torch.float16, device=qkv.device)
+        gate_out = torch.empty((rows, q_size), dtype=torch.float16, device=qkv.device)
+        sec1 = int(mrope_section[1]) * 3 if has_mrope else 0
+        sec2 = int(mrope_section[2]) * 3 if has_mrope else 0
+        lib.launch_qsa_split_qkv_rmsnorm_rope_fp16(
+            _current_npu_stream_ptr(),
+            qkv_c.data_ptr(),
+            qw_c.data_ptr(),
+            kw_c.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            q_out.data_ptr(),
+            k_out.data_ptr(),
+            v_out.data_ptr(),
+            gate_out.data_ptr(),
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            rope_dim,
+            cs_c.shape[0],
+            float(q_eps),
+            float(k_eps),
+            1 if has_mrope else 0,
+            sec1,
+            sec2,
+        )
+        return q_out.view(rows, q_size), k_out.view(rows, kv_size), v_out, gate_out
+
+    # Pure-PyTorch fallback
+    q_gate, k, v = qkv.split([q_size * 2, kv_size, kv_size], dim=-1)
+    q_gate = q_gate.view(rows, num_q_heads, 2 * head_dim)
+    q_raw, gate = torch.chunk(q_gate, 2, dim=-1)
+    q = qsa_rmsnorm_mrope_310p(
+        q_raw.reshape(rows, num_q_heads, head_dim), q_weight, cos_sin, q_eps, mrope_section, rope_dim, positions
+    ).reshape(rows, q_size)
+    k = qsa_rmsnorm_mrope_310p(
+        k.reshape(rows, num_kv_heads, head_dim), k_weight, cos_sin, k_eps, mrope_section, rope_dim, positions
+    ).reshape(rows, kv_size)
+    return q, k, v, gate.reshape(rows, q_size)
 
 
 def _is_torch_compiling() -> bool:
@@ -313,13 +531,54 @@ def qsa_rmsnorm_mrope_310p(
     if num_tokens == 0:
         return torch.empty_like(tensor)
 
+    has_mrope = cos_sin.ndim == 3 if positions is None else positions.ndim == 2
+    lib = _load_qsa_ascendc_lib()
+    if (
+        lib is not None
+        and not _is_torch_compiling()
+        and positions is not None
+        and tensor.device.type == "npu"
+        and tensor.dtype == torch.float16
+        and weight.dtype == torch.float16
+        and cos_sin.dtype == torch.float16
+        and head_dim % 16 == 0
+        and head_dim <= 512
+        and rope_dim % 32 == 0
+        and rope_dim <= head_dim
+        and (not has_mrope or len(mrope_section) == 3)
+    ):
+        x_c = tensor.contiguous()
+        w_c = weight.contiguous()
+        cs_c = cos_sin.contiguous()
+        pos_c = positions.to(torch.int64).contiguous()
+        out_t = torch.empty_like(x_c)
+        sec1 = int(mrope_section[1]) * 3 if has_mrope else 0
+        sec2 = int(mrope_section[2]) * 3 if has_mrope else 0
+        lib.launch_qsa_rmsnorm_rope_fp16(
+            _current_npu_stream_ptr(),
+            x_c.data_ptr(),
+            w_c.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            out_t.data_ptr(),
+            num_tokens,
+            tensor.shape[1],
+            head_dim,
+            rope_dim,
+            cs_c.shape[0],
+            float(eps),
+            1 if has_mrope else 0,
+            sec1,
+            sec2,
+        )
+        return out_t
+
     x = tensor.float()
     variance = (x * x).mean(dim=-1, keepdim=True)
     # GemmaRMSNorm uses (weight + 1.0)
     normed = x * torch.rsqrt(variance + float(eps)) * (weight.float() + 1.0)
 
     half_rope = rope_dim // 2
-    has_mrope = cos_sin.ndim == 3 if positions is None else positions.ndim == 2
     if positions is not None:
         safe_pos = positions.clamp(0, cos_sin.shape[0] - 1).long().contiguous()
         cs = cos_sin.index_select(0, safe_pos.reshape(-1)).view(*safe_pos.shape, rope_dim).float()
@@ -408,6 +667,45 @@ def qsa_store_cache_rows_310p(
 
     capacity = num_blocks * page_size
     row_width = num_heads * width
+    lib = _load_qsa_ascendc_lib()
+    inner_contig = cache.stride(3) == 1 and (num_heads == 1 or cache.stride(2) == width)
+    if (
+        lib is not None
+        and not _is_torch_compiling()
+        and cache.device.type == "npu"
+        and inner_contig
+    ):
+        slots_i64 = slots.to(torch.int64).contiguous()
+        rows_c = rows.reshape(num_updates, row_width).contiguous()
+        if cache.dtype == torch.float16 and row_width % 16 == 0 and _is_32b_aligned(cache):
+            lib.launch_qsa_store_cache_rows_fp16(
+                _current_npu_stream_ptr(),
+                cache.data_ptr(),
+                slots_i64.data_ptr(),
+                rows_c.data_ptr(),
+                num_updates,
+                num_blocks,
+                page_size,
+                row_width,
+                cache.stride(0),
+                cache.stride(1),
+            )
+            return
+        if cache.dtype == torch.int64 and row_width <= 8:
+            lib.launch_qsa_store_int64_rows(
+                _current_npu_stream_ptr(),
+                cache.data_ptr(),
+                slots_i64.data_ptr(),
+                rows_c.data_ptr(),
+                num_updates,
+                num_blocks,
+                page_size,
+                row_width,
+                cache.stride(0),
+                cache.stride(1),
+            )
+            return
+
     flat_view = _try_flat_token_2d_view(cache)
 
     if not preserve_slot0:
@@ -482,9 +780,19 @@ def can_fuse_qsa_compress_norm_store_310p(
     norm_weight: torch.Tensor,
     compressed_cache: torch.Tensor,
 ) -> bool:
-    """Always use the portable unfused path on 310P3 (FP16 + FP32 norm/RoPE)."""
-    del raw_keys, norm_weight, compressed_cache
-    return False
+    """Enable fused compress+norm+MRoPE+store when native Ascend C++ lib is loaded."""
+    if _is_torch_compiling() or _load_qsa_ascendc_lib() is None:
+        return False
+    return bool(
+        raw_keys.device.type == "npu"
+        and raw_keys.dtype == torch.float16
+        and norm_weight.dtype == torch.float16
+        and compressed_cache.dtype == torch.float16
+        and raw_keys.ndim == 3
+        and raw_keys.shape[-1] == _FUSED_INDEX_HEAD_DIM
+        and compressed_cache.ndim == 4
+        and compressed_cache.stride(3) == 1
+    )
 
 
 def qsa_compress_groups_with_ratio_310p(
@@ -555,6 +863,131 @@ def qsa_compress_groups_with_ratio_310p(
 
     num_ring_blocks = compressor_state_cache.shape[0]
     ring_size = compressor_state_cache.shape[1]
+
+    lib = _load_qsa_ascendc_lib()
+    if (
+        lib is not None
+        and not _is_torch_compiling()
+        and device.type == "npu"
+        and raw_keys.dtype == torch.float16
+        and head_dim % 16 == 0
+        and head_dim <= 256
+        and compressor_state_cache.stride(3) == 1
+        and (rope_cache is None or rope_cache.stride(3) == 1)
+        and (
+            not fuse_norm_store
+            or (
+                norm_weight is not None
+                and rotary_cache is not None
+                and compressed_cache is not None
+                and norm_weight.dtype == torch.float16
+                and rotary_cache.dtype == torch.float16
+                and compressed_cache.dtype == torch.float16
+                and compressed_cache.stride(3) == 1
+                and rotary_cache.shape[-1] % 32 == 0
+                and rotary_cache.shape[-1] <= head_dim
+            )
+        )
+    ):
+        rk_c = raw_keys.contiguous()
+        rp_c = raw_positions.to(torch.int64).contiguous()
+        rbt_c = compressor_state_block_table.to(torch.int32).contiguous()
+        t2r_c = token_to_req.to(torch.int32).contiguous()
+        qsl_c = query_start_loc.to(torch.int32).contiguous()
+        lpos_c = logical_positions.to(torch.int64).contiguous()
+        cslots_c = compressed_slots.to(torch.int64).contiguous()
+        has_rope = 1 if rope_cache is not None else 0
+        rope_ptr = rope_cache.data_ptr() if rope_cache is not None else 0
+        rope_s0 = rope_cache.stride(0) if rope_cache is not None else 0
+        rope_s1 = rope_cache.stride(1) if rope_cache is not None else 0
+
+        if fuse_norm_store:
+            assert norm_weight is not None and rotary_cache is not None and compressed_cache is not None
+            nw_c = norm_weight.contiguous()
+            rc_c = rotary_cache.contiguous()
+            lib.launch_qsa_compress_groups_fp16(
+                _current_npu_stream_ptr(),
+                rk_c.data_ptr(),
+                rp_c.data_ptr(),
+                compressor_state_cache.data_ptr(),
+                rbt_c.data_ptr(),
+                t2r_c.data_ptr(),
+                qsl_c.data_ptr(),
+                lpos_c.data_ptr(),
+                cslots_c.data_ptr(),
+                rope_ptr,
+                nw_c.data_ptr(),
+                rc_c.data_ptr(),
+                compressed_cache.data_ptr(),
+                0,
+                0,
+                rows,
+                num_requests,
+                head_dim,
+                compress_ratio,
+                num_ring_blocks,
+                ring_size,
+                compressor_state_cache.stride(0),
+                compressor_state_cache.stride(1),
+                rbt_c.stride(0),
+                has_rope,
+                rope_s0,
+                rope_s1,
+                1,
+                compressed_cache.shape[0],
+                compressed_cache.shape[1],
+                compressed_cache.stride(0),
+                compressed_cache.stride(1),
+                rc_c.shape[-1],
+                rc_c.shape[0],
+                float(norm_eps),
+                33 if has_rope else 0,
+                30 if has_rope else 0,
+            )
+            return None
+
+        pooled_out = torch.empty((rows, 1, head_dim), dtype=torch.float16, device=device)
+        first_pos_out = torch.empty((rows, 3), dtype=torch.int64, device=device)
+        lib.launch_qsa_compress_groups_fp16(
+            _current_npu_stream_ptr(),
+            rk_c.data_ptr(),
+            rp_c.data_ptr(),
+            compressor_state_cache.data_ptr(),
+            rbt_c.data_ptr(),
+            t2r_c.data_ptr(),
+            qsl_c.data_ptr(),
+            lpos_c.data_ptr(),
+            cslots_c.data_ptr(),
+            rope_ptr,
+            0,
+            0,
+            0,
+            pooled_out.data_ptr(),
+            first_pos_out.data_ptr(),
+            rows,
+            num_requests,
+            head_dim,
+            compress_ratio,
+            num_ring_blocks,
+            ring_size,
+            compressor_state_cache.stride(0),
+            compressor_state_cache.stride(1),
+            rbt_c.stride(0),
+            has_rope,
+            rope_s0,
+            rope_s1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            64,
+            1,
+            float(norm_eps),
+            0,
+            0,
+        )
+        return pooled_out, first_pos_out
 
     row_idx = _get_arange(device, rows, torch.int64)
     req = token_to_req.to(torch.int64)
@@ -1124,8 +1557,8 @@ def qsa_select_paged_tokens_310p(
     output_width = token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
-    out.fill_(-1)
     if rows == 0:
+        out.fill_(-1)
         return out
 
     block_topk = token_topk // compress_ratio
@@ -1135,15 +1568,6 @@ def qsa_select_paged_tokens_310p(
     block_table = attn_metadata.block_table[:num_reqs]
     token_to_req = attn_metadata.token_to_req[:rows]
     logical_positions = attn_metadata.logical_positions[:rows]
-
-    req = token_to_req.to(torch.int64)
-    valid_req = (req >= 0) & (req < num_reqs)
-    safe_req = req.clamp(0, max(num_reqs - 1, 0))
-    row_seq_lens = torch.where(valid_req, lengths.index_select(0, safe_req).to(torch.int64), 0)
-    visible_blocks = torch.minimum(
-        torch.div(logical_positions.to(torch.int64) + 1, compress_ratio, rounding_mode="floor"),
-        torch.div(row_seq_lens, compress_ratio, rounding_mode="floor"),
-    ).clamp_min(0)
 
     capturing = _is_npu_graph_capturing()
     num_prefills = getattr(attn_metadata, "num_prefills", None)
@@ -1163,6 +1587,91 @@ def qsa_select_paged_tokens_310p(
 
     page_size = compressed_key_cache.shape[1]
     max_table_pages = block_table.shape[1]
+
+    # Native Ascend C++ fast path: on-device dynamic vis_blocks skipping,
+    # MTP shared-request K-load, hardware RpSort16/MrgSort4 FP32 Top-512!
+    lib = _load_qsa_ascendc_lib()
+    if (
+        lib is not None
+        and not _is_torch_compiling()
+        and not use_prefill_path
+        and query.device.type == "npu"
+        and query.dtype == torch.float16
+        and compressed_key_cache.dtype == torch.float16
+        and 1 <= query.shape[1] <= 8
+        and block_topk == 512
+        and compress_ratio == 4
+        and query.shape[2] == _FUSED_INDEX_HEAD_DIM
+        and page_size >= 32
+        and page_size % 32 == 0
+        and compressed_key_cache.stride(3) == 1
+        and compressed_key_cache.stride(1) == _FUSED_INDEX_HEAD_DIM
+        and _is_32b_aligned(compressed_key_cache)
+        and out.dtype == torch.int32
+        and out.is_contiguous()
+        and out.shape[1] >= packed_width
+        and rows <= _INDEXER_DECODE_R_CHUNK
+        and max_table_pages > 0
+        and compressed_key_cache.shape[0] > 0
+    ):
+        q_c = query.contiguous()
+        bt_c = block_table.to(torch.int32).contiguous()
+        t2r_c = token_to_req.to(torch.int32).contiguous()
+        lpos_c = logical_positions.to(torch.int64).contiguous()
+        sl_c = lengths.to(torch.int32).contiguous()
+        ws_props = _get_qsa_indexer_ws(query.device)
+        # Multi-row 64B cacheline partitioning requires output_width >= 528 (or %16==0)
+        # and 32B-aligned base pointer; stage through a 528-wide aligned buffer for
+        # compact output_width=515 so row r+1 never touches row r's [512..514] tails!
+        need_stage = (
+            (rows > 1 and out.shape[1] < 528 and (out.shape[1] % 16) != 0)
+            or not _is_32b_aligned(out)
+        )
+        stage_w = max(528, ((out.shape[1] + 15) // 16) * 16)
+        dst = torch.empty((rows, stage_w), dtype=torch.int32, device=query.device) if need_stage else out
+        rc = lib.launch_qsa_indexer_select_fp16(
+            _current_npu_stream_ptr(),
+            q_c.data_ptr(),
+            compressed_key_cache.data_ptr(),
+            bt_c.data_ptr(),
+            t2r_c.data_ptr(),
+            lpos_c.data_ptr(),
+            sl_c.data_ptr(),
+            dst.data_ptr(),
+            ws_props.data_ptr(),
+            rows,
+            num_reqs,
+            query.shape[1],
+            compressed_key_cache.shape[0],
+            page_size,
+            max_table_pages,
+            compressed_key_cache.stride(0),
+            compressed_key_cache.stride(1),
+            bt_c.stride(0),
+            compress_ratio,
+            dst.shape[1],
+            1 if skip_topk_when_all_visible else 0,
+        )
+        if rc == 0:
+            if need_stage:
+                src_slice = dst[:, : out.shape[1]].contiguous()
+                if (out.numel() * 4) % 32 == 0 and _is_32b_aligned(out):
+                    out.copy_(src_slice)
+                else:
+                    flat_n = out.numel()
+                    idx = _get_arange(query.device, flat_n, torch.long)
+                    out.reshape(-1).index_copy_(0, idx, src_slice.reshape(-1))
+            return out
+
+    out.fill_(-1)
+    req = token_to_req.to(torch.int64)
+    valid_req = (req >= 0) & (req < num_reqs)
+    safe_req = req.clamp(0, max(num_reqs - 1, 0))
+    row_seq_lens = torch.where(valid_req, lengths.index_select(0, safe_req).to(torch.int64), 0)
+    visible_blocks = torch.minimum(
+        torch.div(logical_positions.to(torch.int64) + 1, compress_ratio, rounding_mode="floor"),
+        torch.div(row_seq_lens, compress_ratio, rounding_mode="floor"),
+    ).clamp_min(0)
 
     if use_prefill_path:
         block_indices = _select_blocks_prefill_per_request(
@@ -1547,6 +2056,86 @@ def _dense_causal_request_gqa(
     return out
 
 
+def _try_ascendc_sparse_gqa(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    compact_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    logical_positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    output: torch.Tensor,
+    scale: float,
+) -> bool:
+    """Dispatch to native Ascend C++ online-softmax Split-KV paged sparse GQA if eligible."""
+    lib = _load_qsa_ascendc_lib()
+    if lib is None or _is_torch_compiling() or query.device.type != "npu":
+        return False
+    rows, num_q_heads, head_dim = query.shape
+    num_pages, page_size, num_kv_heads, _ = key_cache.shape
+    num_groups = num_q_heads // num_kv_heads
+    if (
+        query.dtype != torch.float16
+        or head_dim != 256
+        or num_groups > 8
+        or page_size % GBSA_COMPRESS_RATIO != 0
+        or key_cache.stride(3) != 1
+        or value_cache.stride(3) != 1
+        or not _is_32b_aligned(key_cache)
+        or not _is_32b_aligned(value_cache)
+        or compact_indices.stride(1) != 1
+        or block_table.stride(1) != 1
+    ):
+        return False
+
+    groups = compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS
+    q_c = query.contiguous()
+    ci_t = compact_indices if compact_indices.dtype == torch.int32 else compact_indices.to(torch.int32).contiguous()
+    bt_t = block_table if block_table.dtype == torch.int32 else block_table.to(torch.int32).contiguous()
+    t2r_c = token_to_req.to(torch.int32).contiguous()
+    lpos_c = logical_positions.to(torch.int64).contiguous()
+    sl_c = seq_lens.to(torch.int32).contiguous()
+    out_direct = output.is_contiguous() and output.dtype == torch.float16
+    out_buf = output if out_direct else torch.empty_like(q_c)
+    ws_o, ws_ml = _get_qsa_attn_ws(query.device, rows, num_q_heads)
+
+    lib.launch_qsa_sparse_gqa_fp16(
+        _current_npu_stream_ptr(),
+        q_c.data_ptr(),
+        key_cache.data_ptr(),
+        value_cache.data_ptr(),
+        ci_t.data_ptr(),
+        bt_t.data_ptr(),
+        t2r_c.data_ptr(),
+        lpos_c.data_ptr(),
+        sl_c.data_ptr(),
+        out_buf.data_ptr(),
+        ws_o.data_ptr(),
+        ws_ml.data_ptr(),
+        rows,
+        num_q_heads,
+        num_kv_heads,
+        num_pages,
+        page_size,
+        groups,
+        block_table.shape[0],
+        block_table.shape[1],
+        ci_t.stride(0),
+        bt_t.stride(0),
+        key_cache.stride(0),
+        key_cache.stride(1),
+        key_cache.stride(2),
+        value_cache.stride(0),
+        value_cache.stride(1),
+        value_cache.stride(2),
+        float(scale),
+    )
+    if not out_direct:
+        output.copy_(out_buf)
+    return True
+
+
 def qsa_gbsa_attention_310p(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -1594,6 +2183,19 @@ def qsa_gbsa_attention_310p(
 
     # Decode / ACLGraph capture path: zero host sync, static shape!
     if capturing or rows <= _ATTN_SPARSE_Q_CHUNK:
+        if _try_ascendc_sparse_gqa(
+            query,
+            key_cache,
+            value_cache,
+            compact_indices,
+            block_table,
+            token_to_req,
+            logical_positions,
+            seq_lens,
+            output,
+            scale,
+        ):
+            return output
         res = _sparse_gqa_chunk(
             query,
             key_cache,
@@ -1667,6 +2269,19 @@ def qsa_gbsa_attention_310p(
         if not used_dense:
             for cs in range(s_start, s_end, _ATTN_SPARSE_Q_CHUNK):
                 ce = min(cs + _ATTN_SPARSE_Q_CHUNK, s_end)
+                if _try_ascendc_sparse_gqa(
+                    query[cs:ce],
+                    key_cache,
+                    value_cache,
+                    compact_indices[cs:ce],
+                    block_table,
+                    token_to_req[cs:ce],
+                    logical_positions[cs:ce],
+                    seq_lens,
+                    output[cs:ce],
+                    scale,
+                ):
+                    continue
                 res = _sparse_gqa_chunk(
                     query[cs:ce],
                     key_cache,
@@ -1807,6 +2422,43 @@ def _register_qsa_rmsnorm_mrope_custom_op() -> None:
                 op_name="qsa_310p_gemma_rmsnorm",
                 op_func=_qsa_gemma_rmsnorm_impl,
                 fake_impl=_rmsnorm_fake,
+                mutates_args=[],
+                dispatch_key="PrivateUse1",
+            )
+        except Exception:
+            pass
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "qsa_310p_split_qkv_norm_rope"):
+        def _split_qkv_fake(
+            qkv: torch.Tensor,
+            q_weight: torch.Tensor,
+            k_weight: torch.Tensor,
+            cos_sin: torch.Tensor,
+            positions: torch.Tensor,
+            num_q_heads: int,
+            num_kv_heads: int,
+            head_dim: int,
+            rope_dim: int,
+            q_eps: float,
+            k_eps: float,
+            mrope_section: list[int],
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            del q_weight, k_weight, cos_sin, positions, rope_dim, q_eps, k_eps, mrope_section
+            rows = qkv.shape[0]
+            q_size = num_q_heads * head_dim
+            kv_size = num_kv_heads * head_dim
+            return (
+                torch.empty((rows, q_size), dtype=qkv.dtype, device=qkv.device),
+                torch.empty((rows, kv_size), dtype=qkv.dtype, device=qkv.device),
+                torch.empty((rows, kv_size), dtype=qkv.dtype, device=qkv.device),
+                torch.empty((rows, q_size), dtype=qkv.dtype, device=qkv.device),
+            )
+
+        try:
+            direct_register_custom_op(
+                op_name="qsa_310p_split_qkv_norm_rope",
+                op_func=_qsa_split_qkv_norm_rope_impl,
+                fake_impl=_split_qkv_fake,
                 mutates_args=[],
                 dispatch_key="PrivateUse1",
             )
@@ -2242,13 +2894,51 @@ def _patch_vllm_ascend_qsa() -> None:
         if num_updates == 0:
             return
         num_blocks, page_size = key_cache.shape[0], key_cache.shape[1]
-        safe_slots = slots[:num_updates].clamp(0, num_blocks * page_size - 1).long()
         k_rows = key[:num_updates]
         v_rows = value[:num_updates]
         if k_rows.dtype != key_cache.dtype:
             k_rows = k_rows.to(key_cache.dtype)
         if v_rows.dtype != value_cache.dtype:
             v_rows = v_rows.to(value_cache.dtype)
+
+        lib = _load_qsa_ascendc_lib()
+        row_width = key_cache.shape[2] * key_cache.shape[3]
+        inner_ok = (
+            key_cache.stride(3) == 1
+            and value_cache.stride(3) == 1
+            and (key_cache.shape[2] == 1 or (key_cache.stride(2) == key_cache.shape[3] and value_cache.stride(2) == value_cache.shape[3]))
+        )
+        if (
+            lib is not None
+            and not _is_torch_compiling()
+            and key_cache.device.type == "npu"
+            and key_cache.dtype == torch.float16
+            and value_cache.dtype == torch.float16
+            and inner_ok
+            and row_width % 16 == 0
+        ):
+            slots_i64 = slots[:num_updates].to(torch.int64).contiguous()
+            k_c = k_rows.reshape(num_updates, row_width).contiguous()
+            v_c = v_rows.reshape(num_updates, row_width).contiguous()
+            lib.launch_qsa_store_kv_fp16(
+                _current_npu_stream_ptr(),
+                key_cache.data_ptr(),
+                value_cache.data_ptr(),
+                slots_i64.data_ptr(),
+                k_c.data_ptr(),
+                v_c.data_ptr(),
+                num_updates,
+                num_blocks,
+                page_size,
+                row_width,
+                key_cache.stride(0),
+                key_cache.stride(1),
+                value_cache.stride(0),
+                value_cache.stride(1),
+            )
+            return
+
+        safe_slots = slots[:num_updates].clamp(0, num_blocks * page_size - 1).long()
         k_view = _try_flat_token_2d_view(key_cache)
         v_view = _try_flat_token_2d_view(value_cache)
         if k_view is not None and v_view is not None:
@@ -2302,16 +2992,98 @@ def _patch_vllm_ascend_qsa() -> None:
         ("float16", "fp16"),
     )
 
-    # Never enter BF16-only Triton norm+RoPE branches on 310P3.
-    ascend_qsa.AscendQSAIndexer._fused_norm_rope_eligible = lambda self, *a, **kw: False
+    # Enable FP16 Ascend C++ fused norm+RoPE & compress+norm+store in AscendQSAIndexer
+    # when libqsa_ascendc_310p.so is loaded (never enters BF16 Triton path).
+    def _indexer_fused_norm_rope_eligible_310p(
+        self: Any,
+        tensor: torch.Tensor,
+        positions: torch.Tensor,
+        compressed_cache: torch.Tensor | None = None,
+    ) -> bool:
+        if _load_qsa_ascendc_lib() is None or tensor.device.type != "npu" or tensor.dtype != torch.float16:
+            return False
+        if compressed_cache is not None:
+            if not can_fuse_qsa_compress_norm_store_310p(tensor, self.k_layernorm.weight, compressed_cache):
+                return False
+        elif tensor.ndim != 3 or tensor.shape[-1] != _FUSED_INDEX_HEAD_DIM:
+            return False
+        return bool(
+            self.index_head_dim == _FUSED_INDEX_HEAD_DIM
+            and getattr(self.rotary_emb, "rotary_dim", None) == _FUSED_ROPE_DIM
+            and getattr(self.rotary_emb, "is_neox_style", False)
+            and (
+                positions.ndim == 1
+                or (
+                    positions.ndim == 2
+                    and positions.shape[0] == 3
+                    and getattr(self.rotary_emb, "mrope_interleaved", False)
+                    and list(getattr(self.rotary_emb, "mrope_section", None) or ()) == [11, 11, 10]
+                )
+            )
+        )
+
+    ascend_qsa.AscendQSAIndexer._fused_norm_rope_eligible = _indexer_fused_norm_rope_eligible_310p
     ascend_qsa.AscendQwen4ExpQSAAttention._main_fused_norm_rope_eligible = lambda self, *a, **kw: False
 
-    # Safe Triton-free _project_qkv_gate on 310P3 (handles 1D RoPE and 2D MRoPE).
+    # Safe Triton-free _project_qkv_gate on 310P3 (uses single-launch Ascend C++ kernel
+    # for FP16 NeoX 1D/3D MRoPE + gate split, with clean PyTorch fallback).
     def _project_qkv_gate_310p(
         self: Any,
         qkv: torch.Tensor,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        rotary_dim = int(getattr(self.rotary_emb, "rotary_dim", 0))
+        is_neox = bool(getattr(self.rotary_emb, "is_neox_style", False))
+        mrope_sec = list(getattr(self.rotary_emb, "mrope_section", None) or ())
+        is_mrope = positions.ndim == 2
+        if (
+            self.attn_output_gate
+            and qkv.device.type == "npu"
+            and qkv.dtype == torch.float16
+            and qkv.ndim == 2
+            and is_neox
+            and self.head_dim % 16 == 0
+            and rotary_dim % 32 == 0
+            and rotary_dim <= self.head_dim
+            and (not is_mrope or (getattr(self.rotary_emb, "mrope_interleaved", False) and len(mrope_sec) == 3))
+            and _load_qsa_ascendc_lib() is not None
+        ):
+            cache = self.rotary_emb._match_cos_sin_cache_dtype(qkv)  # noqa: SLF001
+            q_eps = float(getattr(self.q_norm, "variance_epsilon", 1e-6))
+            k_eps = float(getattr(self.k_norm, "variance_epsilon", 1e-6))
+            sec_arg = mrope_sec if is_mrope else []
+            if _is_torch_compiling():
+                op = getattr(getattr(torch.ops, "vllm", None), "qsa_310p_split_qkv_norm_rope", None)
+                if op is not None:
+                    return op(
+                        qkv,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        cache,
+                        positions,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        rotary_dim,
+                        q_eps,
+                        k_eps,
+                        sec_arg,
+                    )
+            return _qsa_split_qkv_norm_rope_impl(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cache,
+                positions,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                rotary_dim,
+                q_eps,
+                k_eps,
+                sec_arg,
+            )
+
         if self.attn_output_gate:
             q_gate, k, v = qkv.split([self.q_size * 2, self.kv_size, self.kv_size], dim=-1)
             orig_shape = q_gate.shape[:-1]
