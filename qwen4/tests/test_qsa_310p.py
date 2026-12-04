@@ -941,6 +941,341 @@ def test_qsa_v034_patch_binding_and_single_row_32b_safety() -> None:
     print("[PASS] test_qsa_v034_patch_binding_and_single_row_32b_safety")
 
 
+# ---------------------------------------------------------------------------
+# Test 9: Ascend C++ Fused Paths, B=4 MTP=3 (rows=16), 100x NPUGraph Replay & 10L Bench
+# ---------------------------------------------------------------------------
+
+
+def test_qsa_ascendc_full_10layer_bench_and_stress() -> None:
+    if not HAS_NPU:
+        print("[SKIP] test_qsa_ascendc_full_10layer_bench_and_stress (no NPU)")
+        return
+
+    from qwen4.patches import qsa_310p as qsa_mod
+
+    lib = qsa_mod._load_qsa_ascendc_lib()  # noqa: SLF001
+    if lib is None:
+        print("[SKIP] test_qsa_ascendc_full_10layer_bench_and_stress (libqsa_ascendc_310p.so not active)")
+        return
+
+    torch.manual_seed(202604)
+    H_q, H_kv, D = 4, 1, 256
+    H_idx, D_idx = 4, 128
+    compress_ratio, token_topk = 4, 2048
+    block_topk = token_topk // compress_ratio
+    packed_width = block_topk + compress_ratio - 1
+    scale = D ** -0.5
+
+    # 9A. Fused _qsa_split_qkv_norm_rope_impl vs pure-PyTorch fallback (1D & 3D MRoPE)
+    rotary = _DummyRotaryEmb(32768, 64, mrope_section=[11, 11, 10]).to(DEVICE)
+    qkv = torch.randn((4, (2 * H_q + 2 * H_kv) * D), dtype=torch.float16, device=DEVICE) * 1.5
+    qw = torch.randn((D,), dtype=torch.float16, device=DEVICE) * 0.2
+    kw = torch.randn((D,), dtype=torch.float16, device=DEVICE) * 0.2
+    cs = rotary._match_cos_sin_cache_dtype(qkv)
+    pos_3d = torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]], dtype=torch.int64, device=DEVICE)
+    q_c, k_c, v_c, g_c = qsa_mod._qsa_split_qkv_norm_rope_impl(  # noqa: SLF001
+        qkv, qw, kw, cs, pos_3d, H_q, H_kv, D, 64, 1e-6, 1e-6, [11, 11, 10]
+    )
+    prev_env = os.environ.get("QWEN4_QSA_ASCENDC")
+    os.environ["QWEN4_QSA_ASCENDC"] = "0"
+    try:
+        q_p, k_p, v_p, g_p = qsa_mod._qsa_split_qkv_norm_rope_impl(  # noqa: SLF001
+            qkv, qw, kw, cs, pos_3d, H_q, H_kv, D, 64, 1e-6, 1e-6, [11, 11, 10]
+        )
+    finally:
+        if prev_env is None:
+            os.environ.pop("QWEN4_QSA_ASCENDC", None)
+        else:
+            os.environ["QWEN4_QSA_ASCENDC"] = prev_env
+    assert _cosine_sim(q_c, q_p) > 0.99999 and _cosine_sim(k_c, k_p) > 0.99999
+    assert torch.equal(v_c, v_p) and torch.equal(g_c, g_p)
+
+    # 9B. Fused compress+norm+MRoPE+store vs unfused reference
+    comp_c_fused = _make_strided_compressed_cache(16, 32, D_idx, torch.float16, DEVICE)
+    comp_c_ref = comp_c_fused.clone()
+    ring_c = torch.randn((4, 8, 1, D_idx), dtype=torch.float16, device=DEVICE) * 0.5
+    rope_c = torch.randint(0, 1000, (4, 8, 1, 3), dtype=torch.int64, device=DEVICE)
+    rbt = torch.tensor([[1]], dtype=torch.int32, device=DEVICE)
+    rk = torch.randn((4, 1, D_idx), dtype=torch.float16, device=DEVICE) * 0.5
+    rpos = torch.randint(0, 1000, (4, 1, 3), dtype=torch.int64, device=DEVICE)
+    t2r4 = torch.zeros(4, dtype=torch.int32, device=DEVICE)
+    qsl4 = torch.tensor([0, 4], dtype=torch.int32, device=DEVICE)
+    lpos4 = torch.tensor([100, 101, 102, 103], dtype=torch.int64, device=DEVICE)
+    cslots4 = torch.tensor([-1, -1, -1, 32 + 25], dtype=torch.int64, device=DEVICE)
+    ki_w = torch.randn((D_idx,), dtype=torch.float16, device=DEVICE) * 0.2
+    qsa_compress_groups_with_ratio_310p(
+        rk, rpos, ring_c, rbt, t2r4, qsl4, lpos4, cslots4, 4, rope_c,
+        norm_weight=ki_w, rotary_cache=cs, compressed_cache=comp_c_fused, norm_eps=1e-6,
+    )
+    os.environ["QWEN4_QSA_ASCENDC"] = "0"
+    try:
+        qsa_compress_groups_with_ratio_310p(
+            rk, rpos, ring_c, rbt, t2r4, qsl4, lpos4, cslots4, 4, rope_c,
+            norm_weight=ki_w, rotary_cache=cs, compressed_cache=comp_c_ref, norm_eps=1e-6,
+        )
+    finally:
+        if prev_env is None:
+            os.environ.pop("QWEN4_QSA_ASCENDC", None)
+        else:
+            os.environ["QWEN4_QSA_ASCENDC"] = prev_env
+    cos_comp = _cosine_sim(comp_c_fused[1, 25], comp_c_ref[1, 25])
+    assert cos_comp > 0.99999, f"Fused compress+norm+MRoPE+store cos={cos_comp}"
+
+    # 9C. B=4 concurrent MTP=3 verify (rows=16, 4 reqs x 4 tokens, variable seq_lens)
+    b4_lens = [100, 2048, 5000, 10000]
+    page_size = 128
+    comp_ps = 32
+    m_pages = sum((s + page_size - 1) // page_size for s in b4_lens) + 8
+    c_pages = sum(((s // 4) + comp_ps - 1) // comp_ps for s in b4_lens) + 8
+    kc4, vc4 = _make_strided_kv_caches(m_pages, page_size, H_kv, D, torch.float16, DEVICE)
+    cc4 = _make_strided_compressed_cache(c_pages, comp_ps, D_idx, torch.float16, DEVICE)
+    m_bt4 = torch.full((4, 82), -1, dtype=torch.int32, device=DEVICE)
+    c_bt4 = torch.full((4, 82), -1, dtype=torch.int32, device=DEVICE)
+    mc, cc_i = 1, 1
+    for r, s in enumerate(b4_lens):
+        mp = (s + page_size - 1) // page_size
+        cp = ((s // 4) + comp_ps - 1) // comp_ps
+        m_bt4[r, :mp] = torch.arange(mc, mc + mp, dtype=torch.int32, device=DEVICE)
+        c_bt4[r, :cp] = torch.arange(cc_i, cc_i + cp, dtype=torch.int32, device=DEVICE)
+        mc += mp
+        cc_i += cp
+    sl4 = torch.tensor(b4_lens, dtype=torch.int32, device=DEVICE)
+    t2r16 = torch.tensor([r for r in range(4) for _ in range(4)], dtype=torch.int32, device=DEVICE)
+    pos16 = torch.tensor([s - 4 + i for s in b4_lens for i in range(4)], dtype=torch.int64, device=DEVICE)
+    qsl16 = torch.tensor([0, 4, 8, 12, 16], dtype=torch.int32, device=DEVICE)
+    qi16 = torch.randn((16, H_idx, D_idx), dtype=torch.float16, device=DEVICE) * 0.5
+    qm16 = torch.randn((16, H_q, D), dtype=torch.float16, device=DEVICE) * 0.5
+    meta16 = SimpleNamespace(
+        num_actual_tokens=16, block_table=c_bt4, slot_mapping=torch.zeros(16, dtype=torch.int64, device=DEVICE),
+        token_to_req=t2r16, logical_positions=pos16, query_start_loc=qsl16, seq_lens=sl4,
+        num_prefills=0, max_query_len=4, max_seq_len=max(b4_lens),
+    )
+    topk16 = torch.full((16, token_topk + 3), -1, dtype=torch.int32, device=DEVICE)
+    qsa_select_paged_tokens_310p(qi16, cc4, meta16, token_topk, compress_ratio, topk16)
+    out16 = torch.empty_like(qm16)
+    qsa_gbsa_attention_310p(qm16, kc4, vc4, topk16[:, :packed_width], m_bt4, t2r16, pos16, sl4, out16)
+    ref16 = _qsa_sparse_paged_attention_reference(
+        qm16, kc4, vc4, _compact_to_expanded_tokens_reference(topk16[:, :packed_width], pos16, sl4, t2r16, 4),
+        m_bt4, t2r16, scale,
+    )
+    cos_b4_mtp = _cosine_sim(out16, ref16)
+    assert cos_b4_mtp > 0.99999, f"B=4 MTP=3 (rows=16) cos={cos_b4_mtp}"
+
+    # 9E. Release-gate row-boundary & redzone check for BOTH output_width=515 AND 2051
+    #     across R in (1, 2, 3, 4, 16) and every logical_pos % 4 in {0, 1, 2, 3}!
+    for width in (515, 2051):
+        for r_cnt in (1, 2, 3, 4, 16):
+            for pos_mod in (0, 1, 2, 3):
+                base_pos = 100 + pos_mod
+                sl_rb = torch.tensor([base_pos + r_cnt + 4], dtype=torch.int32, device=DEVICE)
+                bt_rb = torch.full((1, 16), -1, dtype=torch.int32, device=DEVICE)
+                bt_rb[0, :4] = torch.arange(1, 5, dtype=torch.int32, device=DEVICE)
+                t2r_rb = torch.zeros(r_cnt, dtype=torch.int32, device=DEVICE)
+                pos_rb = torch.arange(base_pos, base_pos + r_cnt, dtype=torch.int64, device=DEVICE)
+                q_rb = torch.randn((r_cnt, H_idx, D_idx), dtype=torch.float16, device=DEVICE) * 0.5
+                meta_rb = SimpleNamespace(
+                    num_actual_tokens=r_cnt, block_table=bt_rb,
+                    slot_mapping=torch.zeros(r_cnt, dtype=torch.int64, device=DEVICE),
+                    token_to_req=t2r_rb, logical_positions=pos_rb,
+                    query_start_loc=torch.tensor([0, r_cnt], dtype=torch.int32, device=DEVICE),
+                    seq_lens=sl_rb, num_prefills=0, max_query_len=r_cnt, max_seq_len=256,
+                )
+                # Sentinel redzone buffer: [r_cnt + 2, width] filled with 77777; pass middle [1:r_cnt+1]
+                rz = torch.full((r_cnt + 2, width), 77777, dtype=torch.int32, device=DEVICE)
+                out_rb = rz[1 : r_cnt + 1]
+                qsa_select_paged_tokens_310p(q_rb, cc4, meta_rb, token_topk, compress_ratio, out_rb)
+                assert (rz[0] == 77777).all() and (rz[-1] == 77777).all(), f"Redzone clobbered (width={width}, R={r_cnt})!"
+                ref_rb = pack_qsa_group_indices_310p(
+                    _qsa_select_paged_reference(q_rb, cc4, bt_rb, t2r_rb, pos_rb, sl_rb, token_topk, compress_ratio),
+                    pos_rb, sl_rb, t2r_rb, compress_ratio, token_topk,
+                )
+                assert torch.equal(out_rb[:, 512:515], ref_rb[:, 512:515]), f"Tail mismatch width={width} R={r_cnt} mod={pos_mod}"
+                if width > 515:
+                    assert (out_rb[:, 515:] == -1).all(), f"Padding error width={width} R={r_cnt}"
+                for rr in range(r_cnt):
+                    vis_g = (int(pos_rb[rr].item()) + 1) // 4
+                    assert out_rb[rr, :vis_g].cpu().tolist() == list(range(vis_g))
+                    assert (out_rb[rr, vis_g:512] == -1).all()
+
+    # 9F. Host ABI guard checks (invalid shapes must return -1 without launching)
+    s_ptr = qsa_mod._current_npu_stream_ptr()  # noqa: SLF001
+    assert lib.launch_qsa_indexer_select_fp16(s_ptr, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 32, 4, 32, 4, 4096, 128, 4, 4, 2051, 1) == -1
+    assert lib.launch_qsa_indexer_select_fp16(s_ptr, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 4, 4, 32, 4, 4096, 128, 4, 4, 515, 1) == -1
+    assert lib.launch_qsa_rmsnorm_rope_fp16(s_ptr, 0, 0, 0, 0, 0, 1, 4, 99, 64, 16, 1e-6, 0, 0, 0) == -1
+    assert lib.launch_qsa_sparse_gqa_fp16(s_ptr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 16, 1, 4, 128, 512, 1, 4, 515, 4, 0, 0, 0, 0, 0, 0, 0.0625) == -1
+
+    # 9G. NPUGraph live input & metadata mutation check (seq_len mutates 512 -> 8192 on same captured graph!)
+    max_pages = 256  # 32K context static block_table
+    kc_b, vc_b = _make_strided_kv_caches(max_pages + 4, 128, H_kv, D, torch.float16, DEVICE)
+    cc_b = _make_strided_compressed_cache(max_pages + 4, 32, D_idx, torch.float16, DEVICE)
+    rc_b = torch.randn((8, 8, 1, D_idx), dtype=torch.float16, device=DEVICE) * 0.2
+    rp_b = torch.zeros((8, 8, 1, 3), dtype=torch.int64, device=DEVICE)
+    rbt_b = torch.tensor([[1]], dtype=torch.int32, device=DEVICE)
+
+    mut_sl = torch.tensor([512], dtype=torch.int32, device=DEVICE)
+    mut_mbt = torch.full((1, max_pages), -1, dtype=torch.int32, device=DEVICE)
+    mut_cbt = torch.full((1, max_pages), -1, dtype=torch.int32, device=DEVICE)
+    mut_mbt[0, :64] = torch.arange(1, 65, dtype=torch.int32, device=DEVICE)
+    mut_cbt[0, :64] = torch.arange(1, 65, dtype=torch.int32, device=DEVICE)
+    mut_qkv = torch.randn((4, (2 * H_q + 2 * H_kv) * D), dtype=torch.float16, device=DEVICE) * 0.3
+    mut_qi = torch.randn((4, H_idx, D_idx), dtype=torch.float16, device=DEVICE) * 0.3
+    mut_p1 = torch.arange(508, 512, dtype=torch.int64, device=DEVICE)
+    mut_p3 = mut_p1.unsqueeze(0).expand(3, -1).contiguous()
+    mut_t2r = torch.zeros(4, dtype=torch.int32, device=DEVICE)
+    mut_qsl = torch.tensor([0, 4], dtype=torch.int32, device=DEVICE)
+    mut_tk = torch.full((4, token_topk + 3), -1, dtype=torch.int32, device=DEVICE)
+    mut_out = torch.zeros((4, H_q, D), dtype=torch.float16, device=DEVICE)
+    mut_meta = SimpleNamespace(
+        num_actual_tokens=4, block_table=mut_cbt, slot_mapping=torch.zeros(4, dtype=torch.int64, device=DEVICE),
+        token_to_req=mut_t2r, logical_positions=mut_p1, query_start_loc=mut_qsl, seq_lens=mut_sl,
+        num_prefills=0, max_query_len=4, max_seq_len=32768,
+    )
+    qi_w0 = torch.zeros(D_idx, dtype=torch.float16, device=DEVICE)
+
+    def _mut_step() -> None:
+        qm, _, _, _ = qsa_mod._qsa_split_qkv_norm_rope_impl(  # noqa: SLF001
+            mut_qkv, qw, kw, cs, mut_p3, H_q, H_kv, D, 64, 1e-6, 1e-6, [11, 11, 10]
+        )
+        qi_n = qsa_rmsnorm_mrope_310p(mut_qi, qi_w0, cs, 1e-6, [11, 11, 10], 64, positions=mut_p3)
+        qsa_select_paged_tokens_310p(qi_n, cc_b, mut_meta, token_topk, 4, mut_tk)
+        qsa_gbsa_attention_310p(qm.view(4, H_q, D), kc_b, vc_b, mut_tk[:, :packed_width], mut_mbt, mut_t2r, mut_p1, mut_sl, mut_out)
+
+    st_m = torch.npu.Stream()
+    with torch.npu.stream(st_m):
+        _mut_step()
+    torch.npu.synchronize()
+    g_mut = torch.npu.NPUGraph()
+    with torch.npu.graph(g_mut, stream=st_m):
+        _mut_step()
+    torch.npu.synchronize()
+
+    # Mutate seq_len 512 -> 8192 + new random QKV/QI + new positions, replay graph, compare vs eager!
+    mut_sl.fill_(8192)
+    mut_p1.copy_(torch.arange(8188, 8192, dtype=torch.int64, device=DEVICE))
+    mut_p3.copy_(mut_p1.unsqueeze(0).expand(3, -1))
+    mut_qkv.copy_(torch.randn_like(mut_qkv) * 0.4)
+    mut_qi.copy_(torch.randn_like(mut_qi) * 0.4)
+    mut_out.zero_()
+    g_mut.replay()
+    torch.npu.synchronize()
+    got_mut = mut_out.clone()
+    mut_out.zero_()
+    _mut_step()
+    torch.npu.synchronize()
+    cos_mut = _cosine_sim(got_mut, mut_out)
+    assert cos_mut > 0.99999, f"NPUGraph live mutation 512->8192 cos={cos_mut}"
+
+    # 9H. 10-layer QSA End-to-End NPUGraph 100x Replay + Before/After Benchmark
+
+    def _bench_10l_mode(rows: int, seq_len: int, ascendc: bool) -> float:
+        os.environ["QWEN4_QSA_ASCENDC"] = "1" if ascendc else "0"
+        sl_t = torch.tensor([seq_len], dtype=torch.int32, device=DEVICE)
+        mbt = torch.full((1, max_pages), -1, dtype=torch.int32, device=DEVICE)
+        cbt = torch.full((1, max_pages), -1, dtype=torch.int32, device=DEVICE)
+        mp = (seq_len + 127) // 128
+        cp = ((seq_len // 4) + 31) // 32
+        mbt[0, :mp] = torch.arange(1, 1 + mp, dtype=torch.int32, device=DEVICE)
+        cbt[0, :cp] = torch.arange(1, 1 + cp, dtype=torch.int32, device=DEVICE)
+        qkv_t = torch.randn((rows, (2 * H_q + 2 * H_kv) * D), dtype=torch.float16, device=DEVICE) * 0.3
+        qi_t = torch.randn((rows, H_idx, D_idx), dtype=torch.float16, device=DEVICE) * 0.3
+        rk_t = torch.randn((rows, 1, D_idx), dtype=torch.float16, device=DEVICE) * 0.3
+        p1 = torch.arange(seq_len - rows, seq_len, dtype=torch.int64, device=DEVICE)
+        p3 = p1.unsqueeze(0).expand(3, -1).contiguous()
+        rpos_t = p1.view(rows, 1, 1).expand(rows, 1, 3).contiguous()
+        t2r_t = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
+        qsl_t = torch.tensor([0, rows], dtype=torch.int32, device=DEVICE)
+        cslots = torch.tensor([32 + ((seq_len - rows + i) // 4) if ((seq_len - rows + i + 1) % 4 == 0) else -1 for i in range(rows)], dtype=torch.int64, device=DEVICE)
+        rslots = torch.tensor([8 + ((seq_len - rows + i) % 8) for i in range(rows)], dtype=torch.int64, device=DEVICE)
+        mslots = torch.tensor([128 + ((seq_len - rows + i) % 128) for i in range(rows)], dtype=torch.int64, device=DEVICE)
+        tk_buf = torch.full((rows, token_topk + 3), -1, dtype=torch.int32, device=DEVICE)
+        o_buf = torch.zeros((rows, H_q, D), dtype=torch.float16, device=DEVICE)
+        meta_b = SimpleNamespace(
+            num_actual_tokens=rows, block_table=cbt, slot_mapping=cslots,
+            token_to_req=t2r_t, logical_positions=p1, query_start_loc=qsl_t, seq_lens=sl_t,
+            num_prefills=0, max_query_len=rows, max_seq_len=32768,
+        )
+        qi_w = torch.zeros(D_idx, dtype=torch.float16, device=DEVICE)
+        qn_m = SimpleNamespace(weight=qw, variance_epsilon=1e-6)
+        kn_m = SimpleNamespace(weight=kw, variance_epsilon=1e-6)
+        qin_m = SimpleNamespace(weight=qi_w, variance_epsilon=1e-6)
+
+        def _one_layer() -> None:
+            if ascendc:
+                qm, km, vm, _ = qsa_mod._qsa_split_qkv_norm_rope_impl(  # noqa: SLF001
+                    qkv_t, qw, kw, cs, p3, H_q, H_kv, D, 64, 1e-6, 1e-6, [11, 11, 10]
+                )
+                qi_n = qsa_rmsnorm_mrope_310p(qi_t, qi_w, cs, 1e-6, [11, 11, 10], 64, positions=p3)
+                qsa_compress_groups_with_ratio_310p(
+                    rk_t, rpos_t, rc_b, rbt_b, t2r_t, qsl_t, p1, cslots, 4, rp_b,
+                    norm_weight=ki_w, rotary_cache=cs, compressed_cache=cc_b, norm_eps=1e-6,
+                )
+                qsa_store_cache_rows_vllm_310p(rc_b, rslots, rk_t)
+                qsa_store_cache_rows_vllm_310p(rp_b, rslots, rpos_t)
+                qsa_select_paged_tokens_310p(qi_n, cc_b, meta_b, token_topk, 4, tk_buf)
+                lib.launch_qsa_store_kv_fp16(
+                    qsa_mod._current_npu_stream_ptr(),  # noqa: SLF001
+                    kc_b.data_ptr(), vc_b.data_ptr(), mslots.data_ptr(), km.data_ptr(), vm.data_ptr(),
+                    rows, kc_b.shape[0], kc_b.shape[1], H_kv * D,
+                    kc_b.stride(0), kc_b.stride(1), vc_b.stride(0), vc_b.stride(1),
+                )
+                qsa_gbsa_attention_310p(
+                    qm.view(rows, H_q, D), kc_b, vc_b, tk_buf[:, :packed_width], mbt, t2r_t, p1, sl_t, o_buf
+                )
+            else:
+                qg, k0, v0 = qkv_t.split([H_q * D * 2, H_kv * D, H_kv * D], dim=-1)
+                q0, _ = qg.view(rows, H_q, 2 * D).chunk(2, dim=-1)
+                qm = apply_qsa_rope_310p(rotary, p3, apply_qsa_rmsnorm_310p(qn_m, q0.reshape(rows, H_q, D)))
+                km = apply_qsa_rope_310p(rotary, p3, apply_qsa_rmsnorm_310p(kn_m, k0.view(rows, H_kv, D)))
+                qi_n = apply_qsa_rope_310p(rotary, p3, apply_qsa_rmsnorm_310p(qin_m, qi_t))
+                pooled, fpos = qsa_compress_groups_with_ratio_310p(
+                    rk_t, rpos_t, rc_b, rbt_b, t2r_t, qsl_t, p1, cslots, 4, rp_b
+                )
+                normed = apply_qsa_rope_310p(rotary, fpos.transpose(0, 1), apply_qsa_rmsnorm_310p(qin_m, pooled))
+                qsa_store_cache_rows_vllm_310p(cc_b, cslots, normed)
+                qsa_store_cache_rows_vllm_310p(rc_b, rslots, rk_t)
+                qsa_store_cache_rows_vllm_310p(rp_b, rslots, rpos_t)
+                qsa_select_paged_tokens_310p(qi_n, cc_b, meta_b, token_topk, 4, tk_buf)
+                qsa_store_cache_rows_vllm_310p(kc_b, mslots, km)
+                qsa_store_cache_rows_vllm_310p(vc_b, mslots, v0.view(rows, H_kv, D))
+                qsa_gbsa_attention_310p(qm, kc_b, vc_b, tk_buf[:, :packed_width], mbt, t2r_t, p1, sl_t, o_buf)
+
+        stream = torch.npu.Stream()
+        with torch.npu.stream(stream):
+            _one_layer()
+        torch.npu.synchronize()
+        g = torch.npu.NPUGraph()
+        with torch.npu.graph(g, stream=stream):
+            for _ in range(10):
+                _one_layer()
+        torch.npu.synchronize()
+        # 100x replay stability check + timing
+        for _ in range(10):
+            g.replay()
+        torch.npu.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(100):
+            g.replay()
+        torch.npu.synchronize()
+        assert torch.isfinite(o_buf).all()
+        return (time.perf_counter() - t0) * 1000.0 / 100.0
+
+    try:
+        print(f"[PASS] test_qsa_ascendc_stress: fused_comp_cos={cos_comp:.7f}, B4_MTP3_rows16_cos={cos_b4_mtp:.7f}")
+        for label, rows in (("B=1 decode (q=1)", 1), ("B=1 MTP=3  (q=4)", 4)):
+            for seq_len in (512, 2048, 8192, 16384):
+                ms_py = _bench_10l_mode(rows, seq_len, ascendc=False)
+                ms_cpp = _bench_10l_mode(rows, seq_len, ascendc=True)
+                print(
+                    f"[BENCH 10L] {label} seq={seq_len:5d} | PyTorch={ms_py:6.2f} ms -> "
+                    f"AscendC={ms_cpp:5.2f} ms ({ms_py / max(ms_cpp, 1e-6):5.2f}x speedup, -{ms_py - ms_cpp:5.2f} ms)"
+                )
+    finally:
+        if prev_env is None:
+            os.environ.pop("QWEN4_QSA_ASCENDC", None)
+        else:
+            os.environ["QWEN4_QSA_ASCENDC"] = prev_env
+
+
 def main() -> None:
     print(f"Running QSA 310P test suite on device={DEVICE} (HAS_NPU={HAS_NPU})")
     test_qsa_rmsnorm_mrope_1d_and_mrope()
@@ -951,6 +1286,7 @@ def main() -> None:
     test_qsa_end_to_end_npugraph_replay_and_bench()
     test_qsa_aux_prep_helpers()
     test_qsa_v034_patch_binding_and_single_row_32b_safety()
+    test_qsa_ascendc_full_10layer_bench_and_stress()
     print("ALL QSA 310P TESTS PASSED!")
 
 
