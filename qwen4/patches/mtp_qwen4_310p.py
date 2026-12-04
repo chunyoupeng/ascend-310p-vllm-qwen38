@@ -102,10 +102,25 @@ def _on_module_imported(fullname: str, cb: Callable[[types.ModuleType], None]) -
     _HOOK_FINDER.register(fullname, cb)
 
 
-def _safe_copy_1d_npu(dst: Any, src: Any, n: int) -> None:
-    """Copy ``src[:n]`` into ``dst[:n]`` without triggering 310P3 32B DMA spill."""
+_ARANGE_CACHE: dict[tuple[Any, int], Any] = {}
+_COL_IDX_CACHE: dict[tuple[Any, int, int], tuple[Any, Any]] = {}
+_QSL_FULL_CACHE: dict[tuple[Any, Any, int, int], Any] = {}
+
+
+def _cached_arange(device: Any, n: int) -> Any:
     import torch
 
+    key = (device, n)
+    t = _ARANGE_CACHE.get(key)
+    if t is None:
+        t = torch.arange(n, dtype=torch.long, device=device)
+        if not (device.type == "npu" and torch.npu.is_current_stream_capturing()):
+            _ARANGE_CACHE[key] = t
+    return t
+
+
+def _safe_copy_1d_npu(dst: Any, src: Any, n: int) -> None:
+    """Copy ``src[:n]`` into ``dst[:n]`` without triggering 310P3 32B DMA spill."""
     if n <= 0:
         return
     src_slice = src[:n]
@@ -115,8 +130,7 @@ def _safe_copy_1d_npu(dst: Any, src: Any, n: int) -> None:
     if (n * elem_bytes) % 32 == 0 or n == dst.shape[0]:
         dst[:n].copy_(src_slice)
         return
-    idx = torch.arange(n, dtype=torch.long, device=dst.device)
-    dst.index_copy_(0, idx, src_slice)
+    dst.index_copy_(0, _cached_arange(dst.device, n), src_slice)
 
 
 def _safe_copy_col_2d_npu(dst_2d: Any, col: int, src_1d: Any, n: int) -> None:
@@ -128,9 +142,15 @@ def _safe_copy_col_2d_npu(dst_2d: Any, col: int, src_1d: Any, n: int) -> None:
     src_slice = src_1d[:n]
     if src_slice.dtype != dst_2d.dtype:
         src_slice = src_slice.to(dtype=dst_2d.dtype)
-    row_idx = torch.arange(n, dtype=torch.long, device=dst_2d.device)
-    col_idx = torch.full((n,), int(col), dtype=torch.long, device=dst_2d.device)
-    dst_2d.index_put_((row_idx, col_idx), src_slice)
+    key = (dst_2d.device, n, int(col))
+    pair = _COL_IDX_CACHE.get(key)
+    if pair is None:
+        row_idx = _cached_arange(dst_2d.device, n)
+        col_idx = torch.full((n,), int(col), dtype=torch.long, device=dst_2d.device)
+        pair = (row_idx, col_idx)
+        if not (dst_2d.device.type == "npu" and torch.npu.is_current_stream_capturing()):
+            _COL_IDX_CACHE[key] = pair
+    dst_2d.index_put_(pair, src_slice)
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +258,36 @@ _QSA_METADATA_TENSOR_FIELDS = (
 )
 
 
+_QSA_METADATA_TAIL_FILL: dict[str, int] = {
+    "slot_mapping": -1,
+    "common_slot_mapping": -1,
+    "logical_positions": -1,
+    "seq_lens": 0,
+    "block_table": 0,
+    "block_tables": 0,
+    "visible_blocks": 0,
+    "token_to_req": 0,
+    "k_work_metadata": 0,
+}
+
+
+def _neutralize_tail_1d_npu(dst: Any, n: int, fill_val: int) -> None:
+    """Zero/neutralize stale padded rows ``dst[n:]`` safely on 310P3."""
+    total = int(dst.shape[0])
+    if n >= total:
+        return
+    rem = total - n
+    elem_bytes = dst.element_size()
+    if (n * elem_bytes) % 32 == 0 and (rem * elem_bytes) % 32 == 0:
+        dst[n:].fill_(fill_val)
+        return
+    import torch
+
+    idx = torch.arange(n, total, dtype=torch.long, device=dst.device)
+    vals = torch.full((rem,), fill_val, dtype=dst.dtype, device=dst.device)
+    dst.index_copy_(0, idx, vals)
+
+
 def _sync_captured_metadata_tensors(captured: Any, runtime: Any) -> None:
     import torch
 
@@ -251,7 +301,16 @@ def _sync_captured_metadata_tensors(captured: Any, runtime: Any) -> None:
         if cap_t.shape == run_t.shape:
             cap_t.copy_(run_t, non_blocking=True)
         elif cap_t.ndim == 1 and run_t.ndim == 1 and run_t.shape[0] <= cap_t.shape[0]:
-            _safe_copy_1d_npu(cap_t, run_t, int(run_t.shape[0]))
+            r = int(run_t.shape[0])
+            _safe_copy_1d_npu(cap_t, run_t, r)
+            if r < int(cap_t.shape[0]):
+                if attr == "query_start_loc" and r > 0:
+                    # Pad trailing query_start_loc entries with final end offset
+                    tail = cap_t.shape[0] - r
+                    idx = torch.arange(r, int(cap_t.shape[0]), dtype=torch.long, device=cap_t.device)
+                    cap_t.index_copy_(0, idx, run_t[r - 1 : r].to(dtype=cap_t.dtype).expand(tail))
+                elif attr in _QSA_METADATA_TAIL_FILL:
+                    _neutralize_tail_1d_npu(cap_t, r, _QSA_METADATA_TAIL_FILL[attr])
         elif (
             cap_t.ndim == 2
             and run_t.ndim == 2
@@ -265,8 +324,17 @@ def _sync_captured_metadata_tensors(captured: Any, runtime: Any) -> None:
             if (r * cap_t.shape[1] * cap_t.element_size()) % 32 == 0 or r == cap_t.shape[0]:
                 cap_t[:r].copy_(src_2d, non_blocking=True)
             else:
-                idx = torch.arange(r, dtype=torch.long, device=cap_t.device)
-                cap_t.index_copy_(0, idx, src_2d)
+                cap_t.index_copy_(0, _cached_arange(cap_t.device, r), src_2d)
+            if r < int(cap_t.shape[0]) and attr in _QSA_METADATA_TAIL_FILL:
+                fill_val = _QSA_METADATA_TAIL_FILL[attr]
+                if ((int(cap_t.shape[0]) - r) * cap_t.shape[1] * cap_t.element_size()) % 32 == 0 and (
+                    r * cap_t.shape[1] * cap_t.element_size()
+                ) % 32 == 0:
+                    cap_t[r:].fill_(fill_val)
+                else:
+                    idx = torch.arange(r, int(cap_t.shape[0]), dtype=torch.long, device=cap_t.device)
+                    zeros = torch.full((int(cap_t.shape[0]) - r, cap_t.shape[1]), fill_val, dtype=cap_t.dtype, device=cap_t.device)
+                    cap_t.index_copy_(0, idx, zeros)
 
 
 def _patch_310p_spec_aclgraph(mod: types.ModuleType) -> None:
@@ -430,7 +498,10 @@ def _patch_310p_spec_aclgraph(mod: types.ModuleType) -> None:
                         if cap_slot.shape == run_slot.shape:
                             cap_slot.copy_(run_slot, non_blocking=True)
                         elif cap_slot.ndim == 1 and run_slot.ndim == 1 and run_slot.shape[0] <= cap_slot.shape[0]:
-                            _safe_copy_1d_npu(cap_slot, run_slot, int(run_slot.shape[0]))
+                            n_slot = int(run_slot.shape[0])
+                            _safe_copy_1d_npu(cap_slot, run_slot, n_slot)
+                            if n_slot < int(cap_slot.shape[0]):
+                                _neutralize_tail_1d_npu(cap_slot, n_slot, -1)
 
         return CudaGraphManager.run_fullgraph(self, desc)
 
@@ -521,7 +592,12 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
             _safe_copy_1d_npu(seq_len_buf, new_seq, num_reqs)
 
         qsl_buf = self.input_buffers.query_start_loc
-        qsl_full = torch.arange(qsl_buf.shape[0], dtype=qsl_buf.dtype, device=device).clamp_max_(num_reqs)
+        qsl_key = (device, qsl_buf.dtype, int(qsl_buf.shape[0]), num_reqs)
+        qsl_full = _QSL_FULL_CACHE.get(qsl_key)
+        if qsl_full is None:
+            qsl_full = torch.arange(qsl_buf.shape[0], dtype=qsl_buf.dtype, device=device).clamp_max_(num_reqs)
+            if not (device.type == "npu" and torch.npu.is_current_stream_capturing()):
+                _QSL_FULL_CACHE[qsl_key] = qsl_full
         qsl_buf.copy_(qsl_full)
 
     cls._prepare_decode_inputs = _prepare_decode_inputs_qwen4
@@ -548,9 +624,12 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
             seq_ub = seq_lens_cpu_upper_bound.clone()
             seq_ub[:num_reqs] = seq_ub[:num_reqs] - rejected[:num_reqs].to(seq_ub.dtype)
 
-        # Avoid 3 D2H syncs per draft step: query_start_loc is [0..num_reqs],
-        # idx_mapping_np is already on host (or 1 tiny sync), and positions_np
-        # is synced once at step 1 then incremented on host for step >= 2.
+        # Avoid D2H syncs in the MTP draft decode loop:
+        # - query_start_loc is [0..num_reqs]
+        # - idx_mapping_np is already on host via input_batch
+        # - positions_np for KV-cache slot_mapping equals post-rejection seq_ub
+        #   (or seq_ub - 1 when advance_draft_positions=False) without blocking on
+        #   NPU stream via _as_numpy_host(positions)!
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
         idx_mapping_np = None
         if getattr(self, "input_batch", None) is not None:
@@ -559,7 +638,24 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
                 idx_mapping_np = np.asarray(ib_idx[:num_reqs], dtype=np.int32)
         if idx_mapping_np is None:
             idx_mapping_np = self._as_numpy_host(idx_mapping)
+
         positions_np = None
+        zero_sync_pos = (
+            os.getenv("QWEN4_MTP_ZERO_SYNC_POS", "1") == "1"
+            and rejected is not None
+            and rejected.numel() >= num_reqs
+        )
+        if zero_sync_pos:
+            seq_np = seq_ub[:num_reqs].detach().numpy().astype(np.int32, copy=True)
+            if self.advance_draft_positions:
+                positions_np = np.clip(seq_np, 0, self.max_model_len - 1)
+            else:
+                positions_np = np.clip(seq_np - 1, 0, self.max_model_len - 1)
+
+        # Reusable pinned CPU + device staging buffers for async non_blocking=True
+        # meta.seq_lens transfer (eliminates synchronous H2D stall per draft step).
+        pinned_seq_buf = getattr(self, "_mtp_pinned_seq_lens_310p", None)
+        dev_seq_buf = getattr(self, "_mtp_dev_seq_lens_310p", None)
 
         use_full = batch_desc.cg_mode == CUDAGraphMode.FULL
         attn_metadata = None
@@ -568,7 +664,7 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
             if not skip_attn and (self.advance_draft_positions or step == 1):
                 if positions_np is None:
                     positions_np = self._as_numpy_host(positions).astype(np.int32, copy=True)
-                elif self.advance_draft_positions:
+                elif step > 1 and self.advance_draft_positions:
                     positions_np = np.minimum(positions_np + 1, self.max_model_len - 1)
                 slot_mappings = self.block_tables.compute_slot_mappings(
                     idx_mapping_np,  # type: ignore[arg-type]
@@ -588,12 +684,37 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
                     cg_mode=batch_desc.cg_mode,
                 )
                 if attn_metadata is not None:
+                    import torch
+
                     for meta in attn_metadata.values():
                         if meta is None:
                             continue
                         seq_lens = getattr(meta, "seq_lens", None)
                         if seq_lens is not None and seq_lens.device != self.device:
-                            meta.seq_lens = seq_lens.to(device=self.device, non_blocking=False)
+                            n_sl = int(seq_lens.numel())
+                            n_slots = max(int(num_speculative_steps), 4)
+                            alloc_n = ((max(n_sl, int(self.max_num_reqs)) + 7) // 8) * 8
+                            if (
+                                pinned_seq_buf is None
+                                or pinned_seq_buf.shape[0] < n_slots
+                                or pinned_seq_buf.shape[1] < alloc_n
+                                or pinned_seq_buf.dtype != seq_lens.dtype
+                            ):
+                                pinned_seq_buf = torch.zeros(
+                                    (n_slots, alloc_n), dtype=seq_lens.dtype, device="cpu", pin_memory=True
+                                )
+                                dev_seq_buf = torch.zeros(
+                                    (n_slots, alloc_n), dtype=seq_lens.dtype, device=self.device
+                                )
+                                self._mtp_pinned_seq_lens_310p = pinned_seq_buf
+                                self._mtp_dev_seq_lens_310p = dev_seq_buf
+                            slot_idx = step % pinned_seq_buf.shape[0]
+                            pinned_row = pinned_seq_buf[slot_idx]
+                            dev_row = dev_seq_buf[slot_idx]
+                            pinned_row[:n_sl].copy_(seq_lens.reshape(-1))
+                            copy_n = ((n_sl + 7) // 8) * 8
+                            dev_row[:copy_n].copy_(pinned_row[:copy_n], non_blocking=True)
+                            meta.seq_lens = dev_row[:n_sl].view(seq_lens.shape)
 
             self._set_draft_step(step)
             if use_full:

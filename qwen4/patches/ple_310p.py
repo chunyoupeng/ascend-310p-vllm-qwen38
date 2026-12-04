@@ -53,6 +53,14 @@ except ImportError:
         _hc_grouped_gemma_rmsnorm = None  # type: ignore[assignment]
 
 try:
+    from qwen4.patches.moe_gdn_310p import ple_gate_ascendc as _ple_gate_ascendc
+except ImportError:
+    try:
+        from moe_gdn_310p import ple_gate_ascendc as _ple_gate_ascendc  # type: ignore[no-redef]
+    except ImportError:
+        _ple_gate_ascendc = None  # type: ignore[assignment]
+
+try:
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 except ImportError:
     NULL_BLOCK_ID = 0
@@ -254,6 +262,12 @@ def ple_gate(
 
     if num_tokens == 0:
         return torch.empty_like(hidden), torch.empty_like(hidden)
+
+    # Native Ascend C++ (dav-m200) single-launch UB-resident fused PLE gate (~7-10x faster, cos >= 0.999996)
+    if hidden.device.type == "npu" and _ple_gate_ascendc is not None and not torch.compiler.is_compiling():
+        cpp_res = _ple_gate_ascendc(key, value, hidden, norm_key_w, norm_query_w, norm_conv_w, eps)
+        if cpp_res is not None:
+            return cpp_res
 
     # Hardware-fused grouped Gemma RMSNorm via npu_rms_norm on 310P3 (FP32 internal variance),
     # keeping dot-product and signed-sqrt sigmoid gate in FP32 for numerical accuracy.
@@ -503,7 +517,7 @@ def ple_conv_prefill(
 
         logical_in = (q_starts.unsqueeze(1) + m - state_len).clamp(0, max(T - 1, 0))
         phys_in = tok_map[logical_in] if tok_map is not None else logical_in
-        input_vals = inputs[phys_in].to(conv_state.dtype)
+        input_vals = inputs.index_select(0, phys_in.reshape(-1)).reshape(num_reqs, state_len, C).to(conv_state.dtype)
 
         new_base = torch.where(from_state.unsqueeze(-1), state_vals, input_vals)
         do_update = state_ok_reqs & (qlens > 0)
@@ -624,7 +638,7 @@ def ple_conv_spec(
 
         logical_in = (q_starts.unsqueeze(1) + m - state_len).clamp(0, max(T - 1, 0))
         phys_in = tok_map[logical_in] if tok_map is not None else logical_in
-        input_vals = inputs[phys_in].to(conv_state.dtype)
+        input_vals = inputs.index_select(0, phys_in.reshape(-1)).reshape(num_reqs, state_width, C).to(conv_state.dtype)
 
         candidate_vals = torch.where(from_state.unsqueeze(-1), state_vals, input_vals)
         existing_w = req_states_full[:, :state_width, :]
