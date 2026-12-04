@@ -1249,6 +1249,28 @@ def install_all(*, strict_ops: bool = False, eager: bool = False) -> dict[str, s
     if is_310p:
         status["runner_310p"] = patch_310p_model_runner_and_state(eager=eager)
 
+    # 8. Optional native Ascend C++ MoE/GDN fused kernels (zero premature torch import when eager=False!)
+    if is_310p and os.getenv("QWEN4_MOE_GDN_ASCENDC", "1") == "1":
+        def _apply_moe_gdn(_mod=None):
+            mg_mod = _import_peer_module("moe_gdn_310p")
+            if mg_mod is not None and hasattr(mg_mod, "install_moe_gdn_310p_patches"):
+                mg_mod.install_moe_gdn_310p_patches(eager=False)
+
+        if eager:
+            mg_mod = _import_peer_module("moe_gdn_310p")
+            if mg_mod is not None and hasattr(mg_mod, "install_moe_gdn_310p_patches"):
+                status.update(mg_mod.install_moe_gdn_310p_patches(eager=True))
+            else:
+                status["moe_gdn_310p"] = "not_found"
+        else:
+            for target_mod in (
+                "vllm_ascend._310p.attention.gdn_310",
+                "vllm_ascend._310p.ops.layernorm",
+                "vllm_ascend._310p.fused_moe.fused_moe",
+            ):
+                _on_module_imported(target_mod, _apply_moe_gdn)
+            status["moe_gdn_310p"] = "hooked"
+
     _INSTALLED = True
     _INSTALLED_STATUS = status
     logger.debug("Registered Qwen4 310P patches (eager=%s): %s", eager, status)
