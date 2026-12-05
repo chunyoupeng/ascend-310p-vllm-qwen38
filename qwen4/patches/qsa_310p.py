@@ -61,9 +61,21 @@ def _qsa_ascendc_enabled() -> bool:
     return val not in ("0", "false", "no", "off")
 
 
+def _qsa_idx_grouped_k_enabled() -> bool:
+    val = os.environ.get("QWEN4_QSA_IDX_GROUPED_K", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def _qsa_merge_proj_enabled() -> bool:
+    val = os.environ.get("QWEN4_QSA_MERGE_PROJ", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
 def _load_qsa_ascendc_lib() -> Any:
     """Lazily load ``libqsa_ascendc_310p.so`` (spawn-safe, env-toggleable)."""
     global _QSA_ASCENDC_LIB, _QSA_ASCENDC_TRIED
+    if _is_torch_compiling():
+        return _QSA_ASCENDC_LIB
     if not _qsa_ascendc_enabled():
         return None
     if _QSA_ASCENDC_TRIED:
@@ -95,11 +107,25 @@ def _load_qsa_ascendc_lib() -> Any:
             ]
             lib.launch_qsa_rmsnorm_rope_fp16.restype = c_i32
 
+            if hasattr(lib, "launch_qsa_rmsnorm_rope_strided_fp16"):
+                lib.launch_qsa_rmsnorm_rope_strided_fp16.argtypes = [
+                    c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                    c_u32, c_u32, c_u32, c_u32, c_u32, c_f32, c_u32, c_u32, c_u32, c_u32,
+                ]
+                lib.launch_qsa_rmsnorm_rope_strided_fp16.restype = c_i32
+
             lib.launch_qsa_split_qkv_rmsnorm_rope_fp16.argtypes = [
                 c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
                 c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_f32, c_f32, c_u32, c_u32, c_u32,
             ]
             lib.launch_qsa_split_qkv_rmsnorm_rope_fp16.restype = c_i32
+
+            if hasattr(lib, "launch_qsa_split_qkv_rmsnorm_rope_strided_fp16"):
+                lib.launch_qsa_split_qkv_rmsnorm_rope_strided_fp16.argtypes = [
+                    c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                    c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_f32, c_f32, c_u32, c_u32, c_u32, c_u32,
+                ]
+                lib.launch_qsa_split_qkv_rmsnorm_rope_strided_fp16.restype = c_i32
 
             lib.launch_qsa_compress_groups_fp16.argtypes = [
                 c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
@@ -132,12 +158,26 @@ def _load_qsa_ascendc_lib() -> Any:
             ]
             lib.launch_qsa_indexer_select_fp16.restype = c_i32
 
+            if hasattr(lib, "launch_qsa_indexer_select_v2_fp16"):
+                lib.launch_qsa_indexer_select_v2_fp16.argtypes = [
+                    c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                    c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u64, c_u64, c_u32, c_u32, c_u32, c_u32, c_u32,
+                ]
+                lib.launch_qsa_indexer_select_v2_fp16.restype = c_i32
+
             lib.launch_qsa_sparse_gqa_fp16.argtypes = [
                 c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
                 c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32,
                 c_u64, c_u64, c_u64, c_u64, c_u64, c_u64, c_f32,
             ]
             lib.launch_qsa_sparse_gqa_fp16.restype = c_i32
+
+            if hasattr(lib, "launch_qsa_build_metadata_310p"):
+                lib.launch_qsa_build_metadata_310p.argtypes = [
+                    c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                    c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32,
+                ]
+                lib.launch_qsa_build_metadata_310p.restype = c_i32
 
             _QSA_ASCENDC_LIB = lib
             break
@@ -214,7 +254,21 @@ def _qsa_split_qkv_norm_rope_impl(
         and rope_dim <= head_dim
         and (not has_mrope or len(mrope_section) == 3)
     ):
-        qkv_c = qkv.contiguous()
+        # Zero-copy strided qkv support (e.g. merged qkv+index_qk [T, 3200] slice!)
+        min_qkv_w = (2 * num_q_heads + 2 * num_kv_heads) * head_dim
+        use_strided_qkv = (
+            hasattr(lib, "launch_qsa_split_qkv_rmsnorm_rope_strided_fp16")
+            and qkv.ndim == 2
+            and qkv.stride(1) == 1
+            and _is_32b_aligned(qkv)
+            and (rows == 1 or (qkv.stride(0) >= min_qkv_w and (qkv.stride(0) % 16) == 0))
+        )
+        if use_strided_qkv:
+            qkv_c = qkv
+            qkv_row_stride = int(qkv.stride(0)) if rows > 1 else min_qkv_w
+        else:
+            qkv_c = qkv.contiguous()
+            qkv_row_stride = 0
         qw_c = q_weight.contiguous()
         kw_c = k_weight.contiguous()
         cs_c = cos_sin.contiguous()
@@ -225,29 +279,55 @@ def _qsa_split_qkv_norm_rope_impl(
         gate_out = torch.empty((rows, q_size), dtype=torch.float16, device=qkv.device)
         sec1 = int(mrope_section[1]) * 3 if has_mrope else 0
         sec2 = int(mrope_section[2]) * 3 if has_mrope else 0
-        lib.launch_qsa_split_qkv_rmsnorm_rope_fp16(
-            _current_npu_stream_ptr(),
-            qkv_c.data_ptr(),
-            qw_c.data_ptr(),
-            kw_c.data_ptr(),
-            cs_c.data_ptr(),
-            pos_c.data_ptr(),
-            q_out.data_ptr(),
-            k_out.data_ptr(),
-            v_out.data_ptr(),
-            gate_out.data_ptr(),
-            rows,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            rope_dim,
-            cs_c.shape[0],
-            float(q_eps),
-            float(k_eps),
-            1 if has_mrope else 0,
-            sec1,
-            sec2,
-        )
+        if use_strided_qkv:
+            lib.launch_qsa_split_qkv_rmsnorm_rope_strided_fp16(
+                _current_npu_stream_ptr(),
+                qkv_c.data_ptr(),
+                qw_c.data_ptr(),
+                kw_c.data_ptr(),
+                cs_c.data_ptr(),
+                pos_c.data_ptr(),
+                q_out.data_ptr(),
+                k_out.data_ptr(),
+                v_out.data_ptr(),
+                gate_out.data_ptr(),
+                rows,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                rope_dim,
+                cs_c.shape[0],
+                float(q_eps),
+                float(k_eps),
+                1 if has_mrope else 0,
+                sec1,
+                sec2,
+                qkv_row_stride,
+            )
+        else:
+            lib.launch_qsa_split_qkv_rmsnorm_rope_fp16(
+                _current_npu_stream_ptr(),
+                qkv_c.data_ptr(),
+                qw_c.data_ptr(),
+                kw_c.data_ptr(),
+                cs_c.data_ptr(),
+                pos_c.data_ptr(),
+                q_out.data_ptr(),
+                k_out.data_ptr(),
+                v_out.data_ptr(),
+                gate_out.data_ptr(),
+                rows,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                rope_dim,
+                cs_c.shape[0],
+                float(q_eps),
+                float(k_eps),
+                1 if has_mrope else 0,
+                sec1,
+                sec2,
+            )
         return q_out.view(rows, q_size), k_out.view(rows, kv_size), v_out, gate_out
 
     # Pure-PyTorch fallback
@@ -547,30 +627,63 @@ def qsa_rmsnorm_mrope_310p(
         and rope_dim <= head_dim
         and (not has_mrope or len(mrope_section) == 3)
     ):
-        x_c = tensor.contiguous()
+        num_h = int(tensor.shape[1])
+        use_strided_x = (
+            hasattr(lib, "launch_qsa_rmsnorm_rope_strided_fp16")
+            and tensor.stride(2) == 1
+            and (num_h == 1 or tensor.stride(1) == head_dim)
+            and _is_32b_aligned(tensor)
+            and (num_tokens == 1 or (tensor.stride(0) >= num_h * head_dim and (tensor.stride(0) % 16) == 0))
+        )
+        if use_strided_x:
+            x_c = tensor
+            x_row_stride = int(tensor.stride(0)) if num_tokens > 1 else num_h * head_dim
+        else:
+            x_c = tensor.contiguous()
+            x_row_stride = 0
         w_c = weight.contiguous()
         cs_c = cos_sin.contiguous()
         pos_c = positions.to(torch.int64).contiguous()
-        out_t = torch.empty_like(x_c)
+        out_t = torch.empty((num_tokens, num_h, head_dim), dtype=torch.float16, device=tensor.device)
         sec1 = int(mrope_section[1]) * 3 if has_mrope else 0
         sec2 = int(mrope_section[2]) * 3 if has_mrope else 0
-        lib.launch_qsa_rmsnorm_rope_fp16(
-            _current_npu_stream_ptr(),
-            x_c.data_ptr(),
-            w_c.data_ptr(),
-            cs_c.data_ptr(),
-            pos_c.data_ptr(),
-            out_t.data_ptr(),
-            num_tokens,
-            tensor.shape[1],
-            head_dim,
-            rope_dim,
-            cs_c.shape[0],
-            float(eps),
-            1 if has_mrope else 0,
-            sec1,
-            sec2,
-        )
+        if use_strided_x:
+            lib.launch_qsa_rmsnorm_rope_strided_fp16(
+                _current_npu_stream_ptr(),
+                x_c.data_ptr(),
+                w_c.data_ptr(),
+                cs_c.data_ptr(),
+                pos_c.data_ptr(),
+                out_t.data_ptr(),
+                num_tokens,
+                num_h,
+                head_dim,
+                rope_dim,
+                cs_c.shape[0],
+                float(eps),
+                1 if has_mrope else 0,
+                sec1,
+                sec2,
+                x_row_stride,
+            )
+        else:
+            lib.launch_qsa_rmsnorm_rope_fp16(
+                _current_npu_stream_ptr(),
+                x_c.data_ptr(),
+                w_c.data_ptr(),
+                cs_c.data_ptr(),
+                pos_c.data_ptr(),
+                out_t.data_ptr(),
+                num_tokens,
+                num_h,
+                head_dim,
+                rope_dim,
+                cs_c.shape[0],
+                float(eps),
+                1 if has_mrope else 0,
+                sec1,
+                sec2,
+            )
         return out_t
 
     x = tensor.float()
@@ -1629,29 +1742,55 @@ def qsa_select_paged_tokens_310p(
         )
         stage_w = max(528, ((out.shape[1] + 15) // 16) * 16)
         dst = torch.empty((rows, stage_w), dtype=torch.int32, device=query.device) if need_stage else out
-        rc = lib.launch_qsa_indexer_select_fp16(
-            _current_npu_stream_ptr(),
-            q_c.data_ptr(),
-            compressed_key_cache.data_ptr(),
-            bt_c.data_ptr(),
-            t2r_c.data_ptr(),
-            lpos_c.data_ptr(),
-            sl_c.data_ptr(),
-            dst.data_ptr(),
-            ws_props.data_ptr(),
-            rows,
-            num_reqs,
-            query.shape[1],
-            compressed_key_cache.shape[0],
-            page_size,
-            max_table_pages,
-            compressed_key_cache.stride(0),
-            compressed_key_cache.stride(1),
-            bt_c.stride(0),
-            compress_ratio,
-            dst.shape[1],
-            1 if skip_topk_when_all_visible else 0,
-        )
+        if hasattr(lib, "launch_qsa_indexer_select_v2_fp16"):
+            rc = lib.launch_qsa_indexer_select_v2_fp16(
+                _current_npu_stream_ptr(),
+                q_c.data_ptr(),
+                compressed_key_cache.data_ptr(),
+                bt_c.data_ptr(),
+                t2r_c.data_ptr(),
+                lpos_c.data_ptr(),
+                sl_c.data_ptr(),
+                dst.data_ptr(),
+                ws_props.data_ptr(),
+                rows,
+                num_reqs,
+                query.shape[1],
+                compressed_key_cache.shape[0],
+                page_size,
+                max_table_pages,
+                compressed_key_cache.stride(0),
+                compressed_key_cache.stride(1),
+                bt_c.stride(0),
+                compress_ratio,
+                dst.shape[1],
+                1 if skip_topk_when_all_visible else 0,
+                1 if _qsa_idx_grouped_k_enabled() else 0,
+            )
+        else:
+            rc = lib.launch_qsa_indexer_select_fp16(
+                _current_npu_stream_ptr(),
+                q_c.data_ptr(),
+                compressed_key_cache.data_ptr(),
+                bt_c.data_ptr(),
+                t2r_c.data_ptr(),
+                lpos_c.data_ptr(),
+                sl_c.data_ptr(),
+                dst.data_ptr(),
+                ws_props.data_ptr(),
+                rows,
+                num_reqs,
+                query.shape[1],
+                compressed_key_cache.shape[0],
+                page_size,
+                max_table_pages,
+                compressed_key_cache.stride(0),
+                compressed_key_cache.stride(1),
+                bt_c.stride(0),
+                compress_ratio,
+                dst.shape[1],
+                1 if skip_topk_when_all_visible else 0,
+            )
         if rc == 0:
             if need_stage:
                 src_slice = dst[:, : out.shape[1]].contiguous()
@@ -2402,11 +2541,206 @@ def _ensure_parent_package(full_name: str) -> None:
                 sys.modules[pkg_name] = pkg
 
 
+def _qsa_w8a8_linear_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    import torch_npu
+
+    orig_ndim = x.ndim
+    x_2d = x.reshape(-1, x.shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    qx, x_scale = torch_npu.npu_dynamic_quant(x_2d)
+    out = torch_npu.npu_quant_matmul(
+        qx,
+        weight,
+        weight_scale,
+        pertoken_scale=x_scale,
+        bias=None,
+        output_dtype=x.dtype,
+    )
+    if orig_ndim != 2:
+        out = out.reshape(*x.shape[:-1], -1)
+    return out
+
+
+def _extract_or_quantize_w8a8_nd_310p(mod: Any) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return ``(w_i8_nd [out, in], scale_f32 [out])`` from an FP16 or W8A8 Linear module.
+
+    Zeroes all temporary NPU buffers before returning them to ``NPUCachingAllocator``.
+    """
+    import torch_npu
+
+    w = getattr(mod, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.device.type != "npu":
+        return None
+    if getattr(mod, "bias", None) is not None:
+        return None
+
+    with torch.no_grad():
+        if w.dtype == torch.int8:
+            scale = getattr(mod, "_w8a8_310p_scale", None)
+            if not isinstance(scale, torch.Tensor) or scale.ndim != 1:
+                return None
+            # runtime_opt_310p stores mod.weight = w_i8_nz.transpose(0, 1) -> shape [in, out].
+            w_t = w.data.transpose(0, 1)
+            w_nd = torch_npu.npu_format_cast(w_t, 2).contiguous()  # [out, in] ND INT8
+            if int(w_nd.shape[0]) != int(scale.shape[0]):
+                w_nd.zero_()
+                del w_nd
+                return None
+            return w_nd, scale.detach().to(torch.float32).contiguous()
+
+        if w.dtype != torch.float16:
+            return None
+        w_nd = torch_npu.npu_format_cast(w.data, 2)
+        w_f32 = w_nd.float()
+        max_abs = w_f32.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
+        scale = (max_abs / 127.0).to(torch.float32).squeeze(1).contiguous()
+        w_i8 = torch.round(w_f32 / scale.unsqueeze(1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
+        w_f32.zero_()
+        max_abs.zero_()
+        if w_nd is not w.data:
+            w_nd.zero_()
+        del w_f32, max_abs, w_nd
+        return w_i8, scale
+
+
+def merge_qsa_qkv_indexer_w8a8_310p(attn_mod: Any) -> bool:
+    """Merge ``qkv_proj`` + ``indexer.index_qk_proj`` into ONE W8A8 FRACTAL_NZ matmul (#24538).
+
+    Eliminates duplicate ``hidden_states`` quantization/reads and 10 ``index_qk_proj``
+    GEMM launches per decode/MTP step while freeing the original weight storage.
+    """
+    if getattr(attn_mod, "_qwen4_merged_qkv_idx_active", False):
+        return False
+    qkv_proj = getattr(attn_mod, "qkv_proj", None)
+    indexer = getattr(attn_mod, "indexer", None)
+    idx_proj = getattr(indexer, "index_qk_proj", None) if indexer is not None else None
+    if qkv_proj is None or idx_proj is None:
+        return False
+
+    try:
+        import torch_npu
+        from vllm_ascend.utils import maybe_trans_nz
+    except Exception:
+        return False
+
+    _register_qsa_rmsnorm_mrope_custom_op()
+
+    pair_qkv = _extract_or_quantize_w8a8_nd_310p(qkv_proj)
+    if pair_qkv is None:
+        return False
+    pair_idx = _extract_or_quantize_w8a8_nd_310p(idx_proj)
+    if pair_idx is None:
+        pair_qkv[0].zero_()
+        del pair_qkv
+        return False
+
+    w_qkv_i8, s_qkv = pair_qkv
+    w_idx_i8, s_idx = pair_idx
+    qkv_out, in_qkv = int(w_qkv_i8.shape[0]), int(w_qkv_i8.shape[1])
+    idx_out, in_idx = int(w_idx_i8.shape[0]), int(w_idx_i8.shape[1])
+    if (
+        in_qkv != in_idx
+        or in_qkv <= 1
+        or (in_qkv % 32) != 0
+        or qkv_out <= 1
+        or idx_out <= 1
+        or (qkv_out % 16) != 0
+        or (idx_out % 16) != 0
+    ):
+        w_qkv_i8.zero_()
+        w_idx_i8.zero_()
+        del w_qkv_i8, w_idx_i8
+        return False
+
+    with torch.no_grad():
+        w_merged_i8 = torch.cat((w_qkv_i8, w_idx_i8), dim=0).contiguous()
+        w_merged_nz = maybe_trans_nz(w_merged_i8)
+        ok_nz = int(torch_npu.get_npu_format(w_merged_nz)) not in (0, 2)
+        w_merged_nz_t = w_merged_nz.transpose(0, 1) if ok_nz else None
+        s_merged = torch.cat((s_qkv, s_idx), dim=0).contiguous()
+
+        # Zero ALL temporary NPU buffers before returning them to NPUCachingAllocator
+        w_qkv_i8.zero_()
+        w_idx_i8.zero_()
+        if w_merged_i8 is not w_merged_nz:
+            w_merged_i8.zero_()
+        del w_qkv_i8, w_idx_i8, w_merged_i8
+
+        if not ok_nz or w_merged_nz_t is None:
+            return False
+
+        old_tensors: list[torch.Tensor] = []
+        for sub in (qkv_proj, idx_proj):
+            for attr in ("weight", "weight_nz"):
+                t = getattr(sub, attr, None)
+                if isinstance(t, torch.Tensor) and t.device.type == "npu":
+                    old_tensors.append(t.data)
+
+        dev = w_merged_nz_t.device
+        qkv_proj.weight = torch.nn.Parameter(torch.zeros((1, 1), dtype=torch.int8, device=dev), requires_grad=False)
+        idx_proj.weight = torch.nn.Parameter(torch.zeros((1, 1), dtype=torch.int8, device=dev), requires_grad=False)
+        for sub in (qkv_proj, idx_proj):
+            if hasattr(sub, "weight_nz"):
+                delattr(sub, "weight_nz")
+        for t in old_tensors:
+            try:
+                t.zero_()
+            except Exception:
+                pass
+        del old_tensors
+
+    attn_mod.register_buffer("_qwen4_merged_qkv_idx_w", w_merged_nz_t, persistent=False)
+    attn_mod.register_buffer("_qwen4_merged_qkv_idx_scale", s_merged, persistent=False)
+    attn_mod._qwen4_merged_qkv_out_dim = qkv_out
+    attn_mod._qwen4_merged_idx_out_dim = idx_out
+    attn_mod._qwen4_merged_qkv_idx_active = True
+    indexer._qwen4_preprojected_idx_dim = idx_out
+    return True
+
+
+def _apply_qsa_merged_proj_to_model(model: Any) -> int:
+    if not _qsa_merge_proj_enabled():
+        return 0
+    merged_count = 0
+    for _, module in model.named_modules():
+        if hasattr(module, "qkv_proj") and hasattr(module, "indexer") and hasattr(module.indexer, "index_qk_proj"):
+            if merge_qsa_qkv_indexer_w8a8_310p(module):
+                merged_count += 1
+    if merged_count > 0:
+        torch.npu.empty_cache()
+    return merged_count
+
+
 def _register_qsa_rmsnorm_mrope_custom_op() -> None:
     try:
         from vllm.utils.torch_utils import direct_register_custom_op
     except Exception:
         return
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "qsa_310p_w8a8_linear"):
+        def _w8a8_fake(
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            weight_scale: torch.Tensor,
+        ) -> torch.Tensor:
+            del weight
+            return x.new_empty((*x.shape[:-1], weight_scale.shape[0]))
+
+        try:
+            direct_register_custom_op(
+                op_name="qsa_310p_w8a8_linear",
+                op_func=_qsa_w8a8_linear_impl,
+                fake_impl=_w8a8_fake,
+                mutates_args=[],
+                dispatch_key="PrivateUse1",
+            )
+        except Exception:
+            pass
 
     if not hasattr(getattr(torch.ops, "vllm", None), "qsa_310p_gemma_rmsnorm"):
         def _rmsnorm_fake(
@@ -2567,22 +2901,189 @@ def _patch_upstream_qsa_fp16() -> None:
     """Allow FP16 model & KV cache dtypes in upstream vLLM Qwen4Exp QSA."""
     try:
         import vllm.models.qwen4_exp.common.qsa_indexer as common_qsa_indexer
-        # Upstream amd.model and amd.qsa have a circular import; always import
-        # amd.model before amd.qsa (mirroring vllm_ascend/models/qwen4_exp/qsa.py).
-        import vllm.models.qwen4_exp.amd.model as _upstream_amd_model  # noqa: F401
-        import vllm.models.qwen4_exp.amd.qsa_indexer as amd_qsa_indexer
-        import vllm.models.qwen4_exp.amd.qsa as amd_qsa
     except ImportError:
         return
 
-    # 1. Common QSA indexer backend & torch metadata builder
+    # 1. Common QSA indexer backend & Ascend C++ fused metadata builder
     _add_fp16_to_dtype_list(common_qsa_indexer.QSAIndexerBackend, "supported_dtypes", (torch.float16,))
     _add_fp16_to_dtype_list(
         common_qsa_indexer.QSAIndexerBackend,
         "supported_kv_cache_dtypes",
         ("float16", "fp16"),
     )
-    common_qsa_indexer.build_qsa_metadata = common_qsa_indexer._build_qsa_metadata_torch
+    _meta_ascendc_enabled = os.getenv("QWEN4_QSA_META_ASCENDC", "1") == "1"
+    _fallback_build_qsa_metadata = common_qsa_indexer._build_qsa_metadata_torch
+
+    def _build_qsa_metadata_310p(
+        common_attn_metadata: Any,
+        token_to_req_buffer: torch.Tensor,
+        logical_positions_buffer: torch.Tensor,
+        visible_blocks_buffer: torch.Tensor,
+        slot_mapping_buffer: torch.Tensor,
+        *,
+        storage_block_size: int,
+        compress_ratio: int,
+        circular_buffer_size: int = 0,
+        k_work_metadata_buffer: torch.Tensor | None = None,
+        request_capacity: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        lib = _load_qsa_ascendc_lib() if (_meta_ascendc_enabled and not _is_torch_compiling()) else None
+        if lib is not None and hasattr(lib, "launch_qsa_build_metadata_310p"):
+            num_tokens = int(common_attn_metadata.num_actual_tokens)
+            has_kw = k_work_metadata_buffer is not None and int(k_work_metadata_buffer.shape[0]) > 0
+            if num_tokens == 0 and not has_kw:
+                t2r = token_to_req_buffer[:0]
+                lp = logical_positions_buffer[:0]
+                vb = visible_blocks_buffer[:0]
+                sm = (
+                    common_attn_metadata.slot_mapping[:0]
+                    if (circular_buffer_size == 0 and compress_ratio == 1)
+                    else slot_mapping_buffer[:0]
+                )
+                return t2r, lp, vb, sm
+            qsl = common_attn_metadata.query_start_loc
+            seq_lens = common_attn_metadata.seq_lens
+            bt = common_attn_metadata.block_table_tensor
+            c_sm = common_attn_metadata.slot_mapping
+            dev = qsl.device
+            write_slot = 1 if (circular_buffer_size > 0 or compress_ratio != 1) else 0
+            need_c_sm = bool(write_slot and circular_buffer_size == 0 and compress_ratio != 1)
+            num_reqs = int(qsl.shape[0]) - 1
+            qsl_cpu = common_attn_metadata.query_start_loc_cpu
+            num_mapped = max(0, min(int(qsl_cpu[-1]) if qsl_cpu.numel() > 0 else 0, num_tokens))
+            aligned_t32 = ((num_tokens + 7) // 8) * 8 if num_tokens > 0 else 0
+            out_buf_cap = min(
+                int(token_to_req_buffer.shape[0]),
+                int(logical_positions_buffer.shape[0]),
+                int(visible_blocks_buffer.shape[0]),
+                int(slot_mapping_buffer.shape[0]) if write_slot else int(token_to_req_buffer.shape[0]),
+            )
+            max_k_work = int(k_work_metadata_buffer.shape[0]) if has_kw else 0
+            kw_cap = 0
+            kw_off_ok = True
+            if has_kw:
+                kw_off_ok = (int(k_work_metadata_buffer.storage_offset()) % 2) == 0
+                kw_cap = (int(k_work_metadata_buffer.untyped_storage().nbytes()) // 8) - (
+                    int(k_work_metadata_buffer.storage_offset()) // 2
+                )
+            aligned_w = ((max_k_work + 3) // 4) * 4 if has_kw else 0
+            if (
+                dev.type == "npu"
+                and num_reqs >= 0
+                and seq_lens.device == dev
+                and bt.device == dev
+                and token_to_req_buffer.device == dev
+                and logical_positions_buffer.device == dev
+                and visible_blocks_buffer.device == dev
+                and (not write_slot or slot_mapping_buffer.device == dev)
+                and qsl.dtype == torch.int32
+                and seq_lens.dtype == torch.int32
+                and bt.dtype == torch.int32
+                and token_to_req_buffer.dtype == torch.int32
+                and logical_positions_buffer.dtype == torch.int64
+                and visible_blocks_buffer.dtype == torch.int32
+                and (not write_slot or slot_mapping_buffer.dtype == torch.int64)
+                and qsl.ndim == 1
+                and qsl.is_contiguous()
+                and seq_lens.ndim == 1
+                and seq_lens.is_contiguous()
+                and int(seq_lens.shape[0]) >= num_reqs
+                and bt.ndim == 2
+                and bt.stride(1) == 1
+                and (bt.numel() == 0 or int(bt.shape[0]) >= num_reqs)
+                and token_to_req_buffer.ndim == 1
+                and token_to_req_buffer.is_contiguous()
+                and logical_positions_buffer.ndim == 1
+                and logical_positions_buffer.is_contiguous()
+                and visible_blocks_buffer.ndim == 1
+                and visible_blocks_buffer.is_contiguous()
+                and (not write_slot or (slot_mapping_buffer.ndim == 1 and slot_mapping_buffer.is_contiguous()))
+                and out_buf_cap >= aligned_t32
+                and (num_tokens == 0 or _is_32b_aligned(token_to_req_buffer))
+                and (num_tokens == 0 or _is_32b_aligned(logical_positions_buffer))
+                and (num_tokens == 0 or _is_32b_aligned(visible_blocks_buffer))
+                and (num_tokens == 0 or not write_slot or _is_32b_aligned(slot_mapping_buffer))
+                and (
+                    not need_c_sm
+                    or (
+                        c_sm.device == dev
+                        and c_sm.dtype == torch.int64
+                        and c_sm.ndim == 1
+                        and c_sm.is_contiguous()
+                        and int(c_sm.shape[0]) >= num_tokens
+                    )
+                )
+                and (
+                    not has_kw
+                    or (
+                        k_work_metadata_buffer.device == dev
+                        and k_work_metadata_buffer.dtype == torch.int32
+                        and k_work_metadata_buffer.ndim == 2
+                        and int(k_work_metadata_buffer.shape[1]) == 2
+                        and k_work_metadata_buffer.is_contiguous()
+                        and kw_off_ok
+                        and _is_32b_aligned(k_work_metadata_buffer)
+                        and kw_cap >= aligned_w
+                    )
+                )
+            ):
+                c_sm_ptr = c_sm.data_ptr() if (need_c_sm and num_tokens > 0) else 0
+                bt_valid = bt.numel() > 0 and int(bt.shape[0]) >= num_reqs and int(bt.shape[1]) > 0
+                rc = lib.launch_qsa_build_metadata_310p(
+                    _current_npu_stream_ptr(),
+                    qsl.data_ptr() if num_reqs > 0 else 0,
+                    seq_lens.data_ptr() if num_reqs > 0 else 0,
+                    c_sm_ptr,
+                    bt.data_ptr() if bt_valid else 0,
+                    token_to_req_buffer.data_ptr() if num_tokens > 0 else 0,
+                    logical_positions_buffer.data_ptr() if num_tokens > 0 else 0,
+                    visible_blocks_buffer.data_ptr() if num_tokens > 0 else 0,
+                    slot_mapping_buffer.data_ptr() if (write_slot and num_tokens > 0) else 0,
+                    k_work_metadata_buffer.data_ptr() if has_kw else 0,
+                    num_reqs,
+                    num_mapped,
+                    num_tokens,
+                    out_buf_cap,
+                    int(bt.stride(0)) if bt_valid else 0,
+                    int(bt.shape[1]) if bt_valid else 0,
+                    int(storage_block_size),
+                    int(compress_ratio),
+                    int(circular_buffer_size),
+                    write_slot,
+                    max_k_work,
+                    kw_cap,
+                )
+                if rc == 0:
+                    sm_out = (
+                        slot_mapping_buffer[:num_tokens]
+                        if write_slot
+                        else common_attn_metadata.slot_mapping[:num_tokens]
+                    )
+                    return (
+                        token_to_req_buffer[:num_tokens],
+                        logical_positions_buffer[:num_tokens],
+                        visible_blocks_buffer[:num_tokens],
+                        sm_out,
+                    )
+        return _fallback_build_qsa_metadata(
+            common_attn_metadata,
+            token_to_req_buffer,
+            logical_positions_buffer,
+            visible_blocks_buffer,
+            slot_mapping_buffer,
+            storage_block_size=storage_block_size,
+            compress_ratio=compress_ratio,
+            circular_buffer_size=circular_buffer_size,
+            k_work_metadata_buffer=k_work_metadata_buffer,
+            request_capacity=request_capacity,
+        )
+
+    if _meta_ascendc_enabled:
+        common_qsa_indexer.build_qsa_metadata = _build_qsa_metadata_310p
+        common_qsa_indexer._qwen4_310p_build_meta_fn = _build_qsa_metadata_310p
+    else:
+        common_qsa_indexer.build_qsa_metadata = _fallback_build_qsa_metadata
+        common_qsa_indexer._qwen4_310p_build_meta_fn = None
     common_qsa_indexer.QSAIndexerMetadataBuilder.supports_draft_decode_metadata_update = False
 
     def _update_draft_decode_metadata_torch(self: Any, metadata: Any) -> None:
@@ -2634,6 +3135,15 @@ def _patch_upstream_qsa_fp16() -> None:
             slots.masked_fill_(metadata.common_slot_mapping[:num_tokens] < 0, -1)
 
     common_qsa_indexer.QSAIndexerMetadataBuilder.update_draft_decode_metadata = _update_draft_decode_metadata_torch
+
+    try:
+        # Upstream amd.model and amd.qsa have a circular import; always import
+        # amd.model before amd.qsa (mirroring vllm_ascend/models/qwen4_exp/qsa.py).
+        import vllm.models.qwen4_exp.amd.model as _upstream_amd_model  # noqa: F401
+        import vllm.models.qwen4_exp.amd.qsa_indexer as amd_qsa_indexer
+        import vllm.models.qwen4_exp.amd.qsa as amd_qsa
+    except ImportError:
+        return
 
     # 2. Upstream AMD QSAIndexer: allow FP16 model & indexer caches, disable Triton RoPE/fused prepare
     amd_qsa_indexer.apply_qsa_rope = apply_qsa_rope_310p
@@ -2978,10 +3488,17 @@ def _patch_vllm_ascend_qsa() -> None:
 
     # Re-bind upstream_indexer globals because importing ascend_qsa overrides them.
     try:
+        import vllm.models.qwen4_exp.common.qsa_indexer as common_qsa_indexer
         import vllm.models.qwen4_exp.amd.qsa_indexer as amd_qsa_indexer
 
         amd_qsa_indexer.apply_qsa_rope = apply_qsa_rope_310p
         amd_qsa_indexer.apply_qsa_rmsnorm = apply_qsa_rmsnorm_310p
+        meta_fn = getattr(common_qsa_indexer, "_qwen4_310p_build_meta_fn", None)
+        if callable(meta_fn):
+            common_qsa_indexer.build_qsa_metadata = meta_fn
+            print("[qsa_310p] Bound Ascend C++ launch_qsa_build_metadata_310p on common_qsa_indexer.build_qsa_metadata", flush=True)
+        else:
+            print("[qsa_310p] QWEN4_QSA_META_ASCENDC=0: using PyTorch _build_qsa_metadata_torch", flush=True)
     except ImportError:
         pass
 
@@ -2992,6 +3509,10 @@ def _patch_vllm_ascend_qsa() -> None:
         ("float16", "fp16"),
     )
 
+    # Pre-load native Ascend C++ library once outside torch.compile so traced
+    # methods only check a plain bool constant (never calling os.path / ctypes).
+    _has_qsa_ascendc_lib = _load_qsa_ascendc_lib() is not None
+
     # Enable FP16 Ascend C++ fused norm+RoPE & compress+norm+store in AscendQSAIndexer
     # when libqsa_ascendc_310p.so is loaded (never enters BF16 Triton path).
     def _indexer_fused_norm_rope_eligible_310p(
@@ -3000,7 +3521,7 @@ def _patch_vllm_ascend_qsa() -> None:
         positions: torch.Tensor,
         compressed_cache: torch.Tensor | None = None,
     ) -> bool:
-        if _load_qsa_ascendc_lib() is None or tensor.device.type != "npu" or tensor.dtype != torch.float16:
+        if not _has_qsa_ascendc_lib or tensor.device.type != "npu" or tensor.dtype != torch.float16:
             return False
         if compressed_cache is not None:
             if not can_fuse_qsa_compress_norm_store_310p(tensor, self.k_layernorm.weight, compressed_cache):
@@ -3046,7 +3567,7 @@ def _patch_vllm_ascend_qsa() -> None:
             and rotary_dim % 32 == 0
             and rotary_dim <= self.head_dim
             and (not is_mrope or (getattr(self.rotary_emb, "mrope_interleaved", False) and len(mrope_sec) == 3))
-            and _load_qsa_ascendc_lib() is not None
+            and _has_qsa_ascendc_lib
         ):
             cache = self.rotary_emb._match_cos_sin_cache_dtype(qkv)  # noqa: SLF001
             q_eps = float(getattr(self.q_norm, "variance_epsilon", 1e-6))
@@ -3107,6 +3628,136 @@ def _patch_vllm_ascend_qsa() -> None:
 
     ascend_qsa.AscendQwen4ExpQSAAttention._project_qkv_gate = _project_qkv_gate_310p
 
+    # Merged W8A8 qkv_proj + indexer.index_qk_proj forward + preprojected project_qk (#24538)
+    orig_qsa_forward = ascend_qsa.AscendQwen4ExpQSAAttention.forward
+    if not getattr(orig_qsa_forward, "_qsa_310p_merged_proj_patched", False):
+        from vllm.models.qwen4_exp.amd import qsa as amd_qsa
+        from vllm.platforms import current_platform
+
+        _encode_layer_name = amd_qsa._encode_layer_name
+
+        def _qsa_forward_merged_310p(
+            self: Any,
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+        ) -> torch.Tensor:
+            if (
+                getattr(self, "_qwen4_merged_qkv_idx_active", False)
+                and not self.use_fused_qsa_prepare
+            ):
+                op_lin = getattr(getattr(torch.ops, "vllm", None), "qsa_310p_w8a8_linear", None)
+                if op_lin is not None:
+                    merged = op_lin(hidden_states, self._qwen4_merged_qkv_idx_w, self._qwen4_merged_qkv_idx_scale)
+                else:
+                    merged = _qsa_w8a8_linear_impl(
+                        hidden_states, self._qwen4_merged_qkv_idx_w, self._qwen4_merged_qkv_idx_scale
+                    )
+                qkv_out = int(self._qwen4_merged_qkv_out_dim)
+                qkv = merged[:, :qkv_out]
+                idx_qk = merged[:, qkv_out:]
+                num_tokens = hidden_states.shape[0]
+                encoded_layer_name = _encode_layer_name(self.layer_name)
+                q, k, v, gate = self._project_qkv_gate(qkv, positions)
+                query = q.view(num_tokens, self.num_heads, self.head_dim)
+                key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+                value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+                attn_output = torch.empty_like(query)
+                if current_platform.opaque_attention_op():
+                    torch.ops.vllm.qwen4_exp_qsa_with_output(
+                        idx_qk,
+                        positions,
+                        query,
+                        key,
+                        value,
+                        attn_output,
+                        encoded_layer_name,
+                    )
+                else:
+                    amd_qsa.qwen4_exp_qsa_with_output(
+                        idx_qk,
+                        positions,
+                        query,
+                        key,
+                        value,
+                        attn_output,
+                        encoded_layer_name,
+                    )
+                flat_output = attn_output.view(num_tokens, -1)
+                if gate is not None:
+                    flat_output = flat_output * torch.sigmoid(gate)
+                output, _ = self.o_proj(flat_output)
+                return output
+            return orig_qsa_forward(self, positions, hidden_states)
+
+        _qsa_forward_merged_310p._qsa_310p_merged_proj_patched = True  # type: ignore[attr-defined]
+        ascend_qsa.AscendQwen4ExpQSAAttention.forward = _qsa_forward_merged_310p
+
+    orig_project_qk = ascend_qsa.AscendQSAIndexer.project_qk
+    if not getattr(orig_project_qk, "_qsa_310p_merged_proj_patched", False):
+        def _indexer_project_qk_310p(
+            self: Any,
+            hidden_states: torch.Tensor,
+            positions: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            pre_dim = int(getattr(self, "_qwen4_preprojected_idx_dim", 0))
+            if pre_dim > 0 and hidden_states.shape[-1] == pre_dim:
+                qk = hidden_states
+                q_width = self.index_n_heads * self.index_head_dim
+                q_raw = qk[:, :q_width]
+                token_k = qk[:, q_width:]
+                q = q_raw.view(-1, self.index_n_heads, self.index_head_dim)
+                if self._fused_norm_rope_eligible(q, positions):
+                    q = self._fused_norm_rope(q, self.q_layernorm, positions)
+                else:
+                    q = apply_qsa_rmsnorm_310p(self.q_layernorm, q)
+                    q = apply_qsa_rope_310p(self.rotary_emb, positions, q)
+                return q, token_k.view(-1, 1, self.index_head_dim)
+            return orig_project_qk(self, hidden_states, positions)
+
+        _indexer_project_qk_310p._qsa_310p_merged_proj_patched = True  # type: ignore[attr-defined]
+        ascend_qsa.AscendQSAIndexer.project_qk = _indexer_project_qk_310p
+
+    # Hook AscendQwen4ExpModel.process_weights_after_loading for load-time QSA merge (#24538)
+    def _patch_model_qsa_merge(model_mod: types.ModuleType) -> None:
+        if not _qsa_merge_proj_enabled():
+            return
+        for cls_name in ("AscendQwen4ExpModel", "AscendQwen4ExpForConditionalGeneration", "AscendQwen4ExpForCausalLM"):
+            cls = getattr(model_mod, cls_name, None)
+            if cls is None or getattr(cls, "_qwen4_310p_qsa_merge_patched", False):
+                continue
+            orig_proc = getattr(cls, "process_weights_after_loading", None)
+
+            def _make_qsa_hook(orig):
+                def _proc_qsa_merge(self, *args, **kwargs):
+                    res = orig(self, *args, **kwargs) if callable(orig) else None
+                    n = _apply_qsa_merged_proj_to_model(self)
+                    if n > 0:
+                        print(
+                            f"[qsa_310p] Merged qkv_proj + index_qk_proj into W8A8 FRACTAL_NZ on "
+                            f"{n} QSA layers ({type(self).__name__}).",
+                            flush=True,
+                        )
+                    return res
+
+                return _proc_qsa_merge
+
+            cls.process_weights_after_loading = _make_qsa_hook(orig_proc)
+            cls._qwen4_310p_qsa_merge_patched = True
+
+    model_mod = sys.modules.get("vllm_ascend.models.qwen4_exp.model")
+    if model_mod is not None:
+        _patch_model_qsa_merge(model_mod)
+    else:
+        try:
+            from qwen4.patches.register_qwen4_310p import _on_module_imported
+        except ImportError:
+            try:
+                from register_qwen4_310p import _on_module_imported  # type: ignore[no-redef]
+            except ImportError:
+                _on_module_imported = None  # type: ignore[assignment]
+        if _on_module_imported is not None:
+            _on_module_imported("vllm_ascend.models.qwen4_exp.model", _patch_model_qsa_merge)
+
     # Skip building 910B Union-GBSA plans on 310P3 (our qsa_gbsa_attention_310p
     # handles prefill, decode, and mixed batches natively).
     orig_builder_build = ascend_qsa.AscendQSAMetadataBuilder.build
@@ -3154,6 +3805,7 @@ __all__ = [
     "dispatch_qsa_attention_310p",
     "install_qsa_310p_patches",
     "install_qsa_triton_stubs",
+    "merge_qsa_qkv_indexer_w8a8_310p",
     "pack_qsa_group_indices_310p",
     "prepare_qsa_gbsa_inputs_310p",
     "prepare_qsa_lightning_v2_inputs_310p",

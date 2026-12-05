@@ -26,6 +26,7 @@ Fixes 310P MRv2 MTP gaps for Qwen4Exp's QSA draft layer (``mtp.layers.0``):
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import importlib
 import importlib.abc
@@ -34,6 +35,8 @@ import os
 import sys
 import types
 from collections.abc import Callable
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -105,6 +108,413 @@ def _on_module_imported(fullname: str, cb: Callable[[types.ModuleType], None]) -
 _ARANGE_CACHE: dict[tuple[Any, int], Any] = {}
 _COL_IDX_CACHE: dict[tuple[Any, int, int], tuple[Any, Any]] = {}
 _QSL_FULL_CACHE: dict[tuple[Any, Any, int, int], Any] = {}
+_TAIL_FILL_CACHE: dict[tuple[Any, Any, int, int, int], tuple[Any, Any]] = {}
+
+_MTP_DRAFT_ASCENDC_ENABLED: bool = (
+    os.getenv("QWEN4_MTP_DRAFT_ASCENDC", "1").strip().lower() not in ("0", "false", "no", "off")
+)
+_MTP_DRAFT_LIB_UNSET = object()
+_MTP_DRAFT_ASCENDC_LIB: Any = _MTP_DRAFT_LIB_UNSET
+_MTP_DRAFT_FASTPATH_LOGGED: bool = False
+_ASYNC_PREFILL_ASCENDC_LOGGED: bool = False
+
+_ASYNC_MTP_COMMIT: ContextVar[Callable[[], None] | None] = ContextVar(
+    "qwen4_310p_async_mtp_commit",
+    default=None,
+)
+_UNIFORM_REQ_OF_TOK_CACHE: dict[tuple[Any, int, int], Any] = {}
+
+
+def _get_sampling_ascendc_lib_for_mtp() -> ctypes.CDLL | None:
+    """Resolve libsampling_ascendc_310p.so handle (shared with sharded_sampling_310p)."""
+    for mod_name in ("qwen4.patches.sharded_sampling_310p", "sharded_sampling_310p"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            getter = getattr(mod, "get_sampling_ascendc_lib", None)
+            if callable(getter):
+                return getter()
+    try:
+        import sharded_sampling_310p  # type: ignore[import-not-found]
+
+        return sharded_sampling_310p.get_sampling_ascendc_lib()
+    except Exception:
+        return None
+
+
+def _cached_uniform_req_of_tok(device: Any, num_reqs: int, width: int) -> Any:
+    import torch
+
+    key = (device, int(num_reqs), int(width))
+    t = _UNIFORM_REQ_OF_TOK_CACHE.get(key)
+    if t is None:
+        t = torch.arange(num_reqs, dtype=torch.long, device=device).repeat_interleave(width)
+        if not (device.type == "npu" and torch.npu.is_current_stream_capturing()):
+            _UNIFORM_REQ_OF_TOK_CACHE[key] = t
+    return t
+
+
+def _is_torch_compiling() -> bool:
+    try:
+        import torch
+
+        compiler = getattr(torch, "compiler", None)
+        if compiler is not None:
+            fn = getattr(compiler, "is_compiling", None)
+            if callable(fn):
+                return bool(fn())
+    except Exception:
+        pass
+    return False
+
+
+def _bind_mtp_draft_symbols(lib: ctypes.CDLL) -> ctypes.CDLL | None:
+    if not (
+        hasattr(lib, "launch_qsa_mtp_prepare_draft_step_310p")
+        and hasattr(lib, "launch_qsa_mtp_commit_draft_step_310p")
+        and hasattr(lib, "launch_qsa_mtp_prepare_decode_inputs_310p")
+    ):
+        return None
+    c_vp = ctypes.c_void_p
+    c_u32 = ctypes.c_uint32
+    c_i32 = ctypes.c_int
+
+    lib.launch_qsa_mtp_prepare_draft_step_310p.argtypes = [
+        # 22 pointers: stream + 5 inputs + 16 outputs
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        # 17 uint32 scalar args
+        c_u32, c_u32, c_u32, c_u32,
+        c_u32, c_u32, c_u32,
+        c_u32, c_u32, c_u32,
+        c_u32, c_u32, c_u32, c_u32, c_u32,
+        c_u32, c_u32,
+    ]
+    lib.launch_qsa_mtp_prepare_draft_step_310p.restype = c_i32
+
+    lib.launch_qsa_mtp_commit_draft_step_310p.argtypes = [
+        # 9 pointers: stream + 8 buffers
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        # 7 uint32 scalar args
+        c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32,
+    ]
+    lib.launch_qsa_mtp_commit_draft_step_310p.restype = c_i32
+
+    lib.launch_qsa_mtp_prepare_decode_inputs_310p.argtypes = [
+        # 9 pointers: stream + 8 buffers
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        # 6 uint32 scalar args
+        c_u32, c_u32, c_u32, c_u32, c_u32, c_u32,
+    ]
+    lib.launch_qsa_mtp_prepare_decode_inputs_310p.restype = c_i32
+    return lib
+
+
+def _get_mtp_draft_ascendc_lib() -> ctypes.CDLL | None:
+    """Load & bind fused MTP draft kernels from libqsa_ascendc_310p.so once."""
+    global _MTP_DRAFT_ASCENDC_LIB
+    if not _MTP_DRAFT_ASCENDC_ENABLED:
+        return None
+    if _MTP_DRAFT_ASCENDC_LIB is not _MTP_DRAFT_LIB_UNSET:
+        return _MTP_DRAFT_ASCENDC_LIB
+    if _is_torch_compiling():
+        return None
+
+    loaded: ctypes.CDLL | None = None
+    # Prefer already-loaded handle from qsa_310p if available
+    for mod_name in ("qwen4.patches.qsa_310p", "qsa_310p"):
+        qsa_mod = sys.modules.get(mod_name)
+        if qsa_mod is not None:
+            loader = getattr(qsa_mod, "_load_qsa_ascendc_lib", None)
+            if callable(loader):
+                try:
+                    cand_lib = loader()
+                    if cand_lib is not None:
+                        loaded = _bind_mtp_draft_symbols(cand_lib)
+                        if loaded is not None:
+                            _MTP_DRAFT_ASCENDC_LIB = loaded
+                            return loaded
+                except Exception:
+                    pass
+
+    candidates: list[str] = []
+    env_path = os.environ.get("QWEN4_QSA_ASCENDC_LIB", "").strip()
+    if env_path:
+        candidates.append(env_path)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.normpath(os.path.join(here, "..", "csrc", "libqsa_ascendc_310p.so")))
+    candidates.append("/home/models/qwen4_work/csrc/libqsa_ascendc_310p.so")
+
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            cand_lib = ctypes.CDLL(path)
+            loaded = _bind_mtp_draft_symbols(cand_lib)
+            if loaded is not None:
+                break
+        except Exception:
+            continue
+
+    _MTP_DRAFT_ASCENDC_LIB = loaded
+    return loaded
+
+
+@dataclass
+class _QsaDraftStepPlan:
+    """Cached per-batch_desc captured-buffer layout for 1-launch NPU draft step."""
+
+    num_tokens: int
+    g_main: int
+    g_raw: int
+    g_comp: int
+    main_meta: Any
+    raw_meta: Any
+    comp_meta: Any
+    main_kbs: int
+    raw_circ_size: int
+    comp_stor_blk: int
+    comp_ratio: int
+    comp_kbs: int
+    max_k_work: int
+    main_slot_is_int64: int
+    main_slot_ptr: int
+    main_slot_aux_ptr: int
+    raw_seq_ptr: int
+    raw_qsl_ptr: int
+    raw_t2r_ptr: int
+    raw_lp_ptr: int
+    raw_vis_ptr: int
+    raw_slot_ptr: int
+    comp_seq_ptr: int
+    comp_qsl_ptr: int
+    comp_t2r_ptr: int
+    comp_lp_ptr: int
+    comp_vis_ptr: int
+    comp_slot_ptr: int
+    comp_kw_ptr: int
+
+
+def _resolve_qsa_draft_plan(spec: Any, batch_desc: Any) -> _QsaDraftStepPlan | None:
+    """Resolve and validate captured QSA metadata buffers for ``batch_desc``."""
+    import torch
+
+    mgr = getattr(spec, "decode_cudagraph_manager", None)
+    if mgr is None:
+        return None
+    cap_attn_map = getattr(mgr, "_decode_capture_attn_metadata", None)
+    cap_slot_map = getattr(mgr, "_decode_capture_slot_mappings", None)
+    if not isinstance(cap_attn_map, dict) or batch_desc not in cap_attn_map:
+        return None
+    capture_attn = cap_attn_map[batch_desc]
+    if not isinstance(capture_attn, dict) or len(capture_attn) != 3:
+        return None
+    capture_slots = cap_slot_map.get(batch_desc, {}) if isinstance(cap_slot_map, dict) else {}
+
+    num_tokens = int(batch_desc.num_tokens)
+    num_reqs_padded = int(batch_desc.num_reqs or num_tokens)
+    if num_tokens <= 0 or num_tokens != num_reqs_padded:
+        return None
+
+    main_item: tuple[str, Any] | None = None
+    raw_item: tuple[str, Any] | None = None
+    comp_item: tuple[str, Any] | None = None
+    for lname, meta in capture_attn.items():
+        if meta is None:
+            return None
+        if hasattr(meta, "logical_positions") and hasattr(meta, "compress_ratio"):
+            cr = int(meta.compress_ratio)
+            if cr == 1:
+                if raw_item is not None:
+                    return None
+                raw_item = (lname, meta)
+            elif cr > 1:
+                if comp_item is not None:
+                    return None
+                comp_item = (lname, meta)
+            else:
+                return None
+        elif hasattr(meta, "block_table") and hasattr(meta, "slot_mapping"):
+            if main_item is not None:
+                return None
+            main_item = (lname, meta)
+        else:
+            return None
+
+    if main_item is None or raw_item is None or comp_item is None:
+        return None
+
+    main_name, main_meta = main_item
+    raw_name, raw_meta = raw_item
+    comp_name, comp_meta = comp_item
+
+    kv_cfg = getattr(spec, "kv_cache_config", None)
+    bt_mgr = getattr(spec, "block_tables", None)
+    if kv_cfg is None or bt_mgr is None:
+        return None
+
+    layer_to_group: dict[str, int] = {}
+    for g_idx, grp in enumerate(kv_cfg.kv_cache_groups):
+        for lname in grp.layer_names:
+            layer_to_group[lname] = g_idx
+
+    if main_name not in layer_to_group or raw_name not in layer_to_group or comp_name not in layer_to_group:
+        return None
+    g_main = layer_to_group[main_name]
+    g_raw = layer_to_group[raw_name]
+    g_comp = layer_to_group[comp_name]
+
+    sm_enabled = getattr(bt_mgr, "_slot_mapping_enabled", None)
+    if sm_enabled is not None:
+        if not bool(sm_enabled[g_main]) or not bool(sm_enabled[g_comp]):
+            return None
+
+    raw_spec = kv_cfg.kv_cache_groups[g_raw].kv_cache_spec
+    raw_spec = getattr(raw_spec, "first_spec", raw_spec)
+    raw_circ_size = int(getattr(raw_spec, "block_size", 0))
+    if raw_circ_size <= 0:
+        return None
+
+    main_kbs = int(bt_mgr.kernel_block_sizes[g_main])
+    comp_kbs = int(bt_mgr.kernel_block_sizes[g_comp])
+    comp_stor_blk = int(getattr(comp_meta, "storage_block_size", 0))
+    comp_ratio = int(getattr(comp_meta, "compress_ratio", 0))
+    if main_kbs <= 0 or comp_stor_blk <= 0 or comp_ratio <= 1:
+        return None
+
+    dev = spec.device
+    if dev.type != "npu":
+        return None
+
+    def _ok_1d(t: Any, dtype: Any, min_len: int) -> bool:
+        return (
+            isinstance(t, torch.Tensor)
+            and t.device == dev
+            and t.dtype == dtype
+            and t.ndim == 1
+            and t.is_contiguous()
+            and int(t.shape[0]) >= min_len
+        )
+
+    main_slot = main_meta.slot_mapping
+    if not (
+        isinstance(main_slot, torch.Tensor)
+        and main_slot.device == dev
+        and main_slot.dtype in (torch.int32, torch.int64)
+        and main_slot.ndim == 1
+        and main_slot.is_contiguous()
+        and int(main_slot.shape[0]) >= num_tokens
+    ):
+        return None
+    main_slot_is_int64 = 1 if main_slot.dtype == torch.int64 else 0
+
+    main_slot_aux = capture_slots.get(main_name)
+    main_slot_aux_ptr = 0
+    if isinstance(main_slot_aux, torch.Tensor) and main_slot_aux.data_ptr() != main_slot.data_ptr():
+        if (
+            main_slot_aux.device != dev
+            or main_slot_aux.dtype != main_slot.dtype
+            or main_slot_aux.ndim != 1
+            or not main_slot_aux.is_contiguous()
+            or int(main_slot_aux.shape[0]) < num_tokens
+        ):
+            return None
+        main_slot_aux_ptr = int(main_slot_aux.data_ptr())
+
+    # Validate raw & comp QSAIndexerMetadata tensors
+    for meta in (raw_meta, comp_meta):
+        if not (
+            _ok_1d(meta.seq_lens, torch.int32, num_tokens)
+            and _ok_1d(meta.query_start_loc, torch.int32, num_tokens + 1)
+            and _ok_1d(meta.token_to_req, torch.int32, num_tokens)
+            and _ok_1d(meta.logical_positions, torch.int64, num_tokens)
+            and _ok_1d(meta.visible_blocks, torch.int32, num_tokens)
+            and _ok_1d(meta.slot_mapping, torch.int64, num_tokens)
+            and isinstance(meta.block_table, torch.Tensor)
+            and meta.block_table.device == dev
+            and meta.block_table.dtype == torch.int32
+            and meta.block_table.ndim == 2
+            and meta.block_table.stride(1) == 1
+        ):
+            return None
+
+    if not (
+        isinstance(main_meta.block_table, torch.Tensor)
+        and main_meta.block_table.device == dev
+        and main_meta.block_table.dtype == torch.int32
+        and main_meta.block_table.ndim == 2
+        and main_meta.block_table.stride(1) == 1
+    ):
+        return None
+
+    kw = getattr(comp_meta, "k_work_metadata", None)
+    max_k_work = 0
+    comp_kw_ptr = 0
+    if isinstance(kw, torch.Tensor) and int(kw.shape[0]) > 0:
+        if (
+            kw.device != dev
+            or kw.dtype != torch.int32
+            or kw.ndim != 2
+            or int(kw.shape[1]) != 2
+            or not kw.is_contiguous()
+        ):
+            return None
+        max_k_work = int(kw.shape[0])
+        comp_kw_ptr = int(kw.data_ptr())
+
+    raw_seq_ptr = int(raw_meta.seq_lens.data_ptr())
+    raw_qsl_ptr = int(raw_meta.query_start_loc.data_ptr())
+    raw_t2r_ptr = int(raw_meta.token_to_req.data_ptr())
+    raw_lp_ptr = int(raw_meta.logical_positions.data_ptr())
+    raw_vis_ptr = int(raw_meta.visible_blocks.data_ptr())
+    raw_slot_ptr = int(raw_meta.slot_mapping.data_ptr())
+
+    comp_seq_ptr = int(comp_meta.seq_lens.data_ptr())
+    if comp_seq_ptr == raw_seq_ptr:
+        comp_seq_ptr = 0
+    comp_qsl_ptr = int(comp_meta.query_start_loc.data_ptr())
+    if comp_qsl_ptr == raw_qsl_ptr:
+        comp_qsl_ptr = 0
+    comp_t2r_ptr = int(comp_meta.token_to_req.data_ptr())
+    if comp_t2r_ptr == raw_t2r_ptr:
+        comp_t2r_ptr = 0
+    comp_lp_ptr = int(comp_meta.logical_positions.data_ptr())
+    if comp_lp_ptr == raw_lp_ptr:
+        comp_lp_ptr = 0
+    comp_vis_ptr = int(comp_meta.visible_blocks.data_ptr())
+    comp_slot_ptr = int(comp_meta.slot_mapping.data_ptr())
+
+    return _QsaDraftStepPlan(
+        num_tokens=num_tokens,
+        g_main=g_main,
+        g_raw=g_raw,
+        g_comp=g_comp,
+        main_meta=main_meta,
+        raw_meta=raw_meta,
+        comp_meta=comp_meta,
+        main_kbs=main_kbs,
+        raw_circ_size=raw_circ_size,
+        comp_stor_blk=comp_stor_blk,
+        comp_ratio=comp_ratio,
+        comp_kbs=comp_kbs,
+        max_k_work=max_k_work,
+        main_slot_is_int64=main_slot_is_int64,
+        main_slot_ptr=int(main_slot.data_ptr()),
+        main_slot_aux_ptr=main_slot_aux_ptr,
+        raw_seq_ptr=raw_seq_ptr,
+        raw_qsl_ptr=raw_qsl_ptr,
+        raw_t2r_ptr=raw_t2r_ptr,
+        raw_lp_ptr=raw_lp_ptr,
+        raw_vis_ptr=raw_vis_ptr,
+        raw_slot_ptr=raw_slot_ptr,
+        comp_seq_ptr=comp_seq_ptr,
+        comp_qsl_ptr=comp_qsl_ptr,
+        comp_t2r_ptr=comp_t2r_ptr,
+        comp_lp_ptr=comp_lp_ptr,
+        comp_vis_ptr=comp_vis_ptr,
+        comp_slot_ptr=comp_slot_ptr,
+        comp_kw_ptr=comp_kw_ptr,
+    )
 
 
 def _cached_arange(device: Any, n: int) -> Any:
@@ -198,9 +608,234 @@ def _patch_target_dependent_ar_speculator(mod: types.ModuleType) -> None:
 
 
 def _patch_310p_spec_utils(mod: types.ModuleType) -> None:
+    # Ensure PR #23211 async MTP commit ContextVar helpers exist on spec_utils.
+    if not hasattr(mod, "get_async_mtp_commit"):
+        def _get_async_mtp_commit() -> Callable[[], None] | None:
+            return _ASYNC_MTP_COMMIT.get()
+
+        def _set_async_mtp_commit(
+            commit: Callable[[], None] | None,
+        ) -> Token[Callable[[], None] | None]:
+            return _ASYNC_MTP_COMMIT.set(commit)
+
+        def _reset_async_mtp_commit(
+            token: Token[Callable[[], None] | None],
+        ) -> None:
+            _ASYNC_MTP_COMMIT.reset(token)
+
+        mod.get_async_mtp_commit = _get_async_mtp_commit
+        mod.set_async_mtp_commit = _set_async_mtp_commit
+        mod.reset_async_mtp_commit = _reset_async_mtp_commit
+
+    if not hasattr(mod, "clear_prefill_host_meta"):
+        def _clear_prefill_host_meta() -> None:
+            mod._PREFILL_HOST_META = None
+
+        mod.clear_prefill_host_meta = _clear_prefill_host_meta
+
+    orig_prepare_prefill = getattr(mod, "prepare_prefill_inputs_cpu", None)
+    if orig_prepare_prefill is not None and not getattr(orig_prepare_prefill, "_qwen4_async_mtp_patched", False):
+        @functools.wraps(orig_prepare_prefill)
+        def _prepare_prefill_inputs_async_310p(
+            last_token_indices,
+            current_draft_step,
+            input_buffers,
+            input_batch,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            max_num_reqs: int,
+        ):
+            global _ASYNC_PREFILL_ASCENDC_LOGGED
+            if mod.get_async_mtp_commit() is None:
+                return orig_prepare_prefill(
+                    last_token_indices,
+                    current_draft_step,
+                    input_buffers,
+                    input_batch,
+                    num_sampled,
+                    num_rejected,
+                    last_sampled,
+                    next_prefill_tokens,
+                    max_num_reqs,
+                )
+
+            import numpy as np
+            import torch
+
+            n = int(input_batch.num_reqs)
+            num_tokens = int(input_batch.query_start_loc_np[n]) if n > 0 else 0
+            device = input_buffers.input_ids.device
+
+            # Fast 1-launch Ascend C++ kernel path (zero 32B copy spill, ~10us)
+            lib = _get_sampling_ascendc_lib_for_mtp()
+            if (
+                lib is not None
+                and not _is_torch_compiling()
+                and device.type == "npu"
+                and input_buffers.input_ids.dtype == torch.int32
+                and input_buffers.input_ids.is_contiguous()
+                and input_buffers.positions.dtype == torch.int64
+                and input_buffers.positions.is_contiguous()
+                and input_buffers.query_start_loc.dtype == torch.int32
+                and input_buffers.query_start_loc.is_contiguous()
+                and input_buffers.seq_lens.dtype == torch.int32
+                and input_buffers.seq_lens.is_contiguous()
+                and last_token_indices.dtype == torch.int64
+                and last_token_indices.is_contiguous()
+                and current_draft_step.dtype == torch.int64
+                and (
+                    n == 0
+                    or num_tokens == 0
+                    or (
+                        input_batch.input_ids.device == device
+                        and input_batch.input_ids.dtype == torch.int32
+                        and input_batch.input_ids.is_contiguous()
+                        and input_batch.positions.device == device
+                        and input_batch.positions.dtype == torch.int64
+                        and input_batch.positions.is_contiguous()
+                        and input_batch.query_start_loc.device == device
+                        and input_batch.query_start_loc.dtype == torch.int32
+                        and input_batch.query_start_loc.is_contiguous()
+                        and input_batch.seq_lens.device == device
+                        and input_batch.seq_lens.dtype == torch.int32
+                        and input_batch.seq_lens.is_contiguous()
+                        and input_batch.idx_mapping.device == device
+                        and input_batch.idx_mapping.dtype == torch.int32
+                        and input_batch.idx_mapping.is_contiguous()
+                        and num_sampled.device == device
+                        and num_sampled.dtype == torch.int32
+                        and num_sampled.is_contiguous()
+                        and num_rejected.device == device
+                        and num_rejected.dtype == torch.int32
+                        and num_rejected.is_contiguous()
+                        and last_sampled.device == device
+                        and last_sampled.dtype in (torch.int32, torch.int64)
+                        and last_sampled.is_contiguous()
+                        and next_prefill_tokens.device == device
+                        and next_prefill_tokens.dtype in (torch.int32, torch.int64)
+                        and next_prefill_tokens.is_contiguous()
+                    )
+                )
+            ):
+                ls_stride0 = int(last_sampled.stride(0)) if last_sampled.ndim >= 2 else 1
+                rc = lib.launch_prepare_prefill_inputs_310p(
+                    int(torch.npu.current_stream().npu_stream),
+                    int(input_batch.input_ids.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(input_batch.positions.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(input_batch.query_start_loc.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(input_batch.seq_lens.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(input_batch.idx_mapping.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(num_sampled.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(num_rejected.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(last_sampled.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(next_prefill_tokens.data_ptr()) if (n > 0 and num_tokens > 0) else 0,
+                    int(input_buffers.input_ids.data_ptr()),
+                    int(input_buffers.positions.data_ptr()),
+                    int(input_buffers.query_start_loc.data_ptr()),
+                    int(input_buffers.seq_lens.data_ptr()),
+                    int(last_token_indices.data_ptr()),
+                    int(current_draft_step.data_ptr()),
+                    int(n),
+                    int(num_tokens),
+                    int(input_buffers.query_start_loc.shape[0]),
+                    int(input_buffers.seq_lens.shape[0]),
+                    int(last_token_indices.shape[0]),
+                    int(ls_stride0),
+                    1 if last_sampled.dtype == torch.int64 else 0,
+                    1 if next_prefill_tokens.dtype == torch.int64 else 0,
+                )
+                if rc == 0:
+                    if not _ASYNC_PREFILL_ASCENDC_LOGGED:
+                        _ASYNC_PREFILL_ASCENDC_LOGGED = True
+                        print(
+                            "[mtp_qwen4_310p] Activated Ascend C++ 1-launch async MTP step-0 prepare_prefill_inputs.",
+                            flush=True,
+                        )
+                    return last_token_indices
+
+            # Pure on-device PyTorch fallback (exact PR #23211 semantics, 32B-safe copies)
+            if num_tokens > 0 and n > 0:
+                offsets = _cached_arange(device, num_tokens)
+                qsl = input_batch.query_start_loc[: n + 1]
+                qsl_long = qsl.to(dtype=torch.long)
+                starts = qsl_long[:-1]
+                ends = qsl_long[1:]
+                counts = ends - starts
+                rejected = num_rejected[:n].to(dtype=torch.long)
+                kept_end = ends - rejected
+                kept_len = (kept_end - starts).clamp_min(0)
+                kept_last = (kept_end - 1).clamp_min(0)
+
+                qsl_np = input_batch.query_start_loc_np[: n + 1]
+                width = num_tokens // n if num_tokens % n == 0 else 0
+                if width > 0 and int(qsl_np[0]) == 0 and bool(np.all(np.diff(qsl_np) == width)):
+                    req_of_tok = _cached_uniform_req_of_tok(device, n, width)
+                else:
+                    req_of_tok = torch.repeat_interleave(
+                        _cached_arange(device, n), counts, output_size=num_tokens
+                    )
+
+                req_idx = input_batch.idx_mapping[:n].to(dtype=torch.long)
+                last_tok = last_sampled.reshape(-1).index_select(0, req_idx)
+                next_prefill = next_prefill_tokens.reshape(-1).index_select(0, req_idx).to(last_tok.dtype)
+                next_tok = torch.where(num_sampled[:n] > 0, last_tok, next_prefill)
+
+                kept_end_tok = kept_end.index_select(0, req_of_tok)
+                kept_len_tok = kept_len.index_select(0, req_of_tok)
+                has_kept = kept_len_tok > 0
+                is_shift = has_kept & (offsets < kept_end_tok - 1)
+                is_last = has_kept & (offsets == kept_end_tok - 1)
+
+                shift_ids = input_batch.input_ids.index_select(0, (offsets + 1).clamp_max(num_tokens - 1))
+                next_tok_per_tok = next_tok.index_select(0, req_of_tok)
+                old_ids = input_buffers.input_ids[:num_tokens]
+                new_ids = torch.where(
+                    is_shift,
+                    shift_ids.to(old_ids.dtype),
+                    torch.where(is_last, next_tok_per_tok.to(old_ids.dtype), old_ids),
+                )
+                _safe_copy_1d_npu(input_buffers.input_ids, new_ids, num_tokens)
+
+                old_pos = input_buffers.positions[:num_tokens]
+                new_pos = torch.where(
+                    is_shift | is_last,
+                    input_batch.positions[:num_tokens].to(old_pos.dtype),
+                    old_pos,
+                )
+                _safe_copy_1d_npu(input_buffers.positions, new_pos, num_tokens)
+
+                current_draft_step.zero_()
+                input_buffers.query_start_loc.fill_(num_tokens)
+                _safe_copy_1d_npu(input_buffers.query_start_loc, qsl, n + 1)
+                input_buffers.seq_lens.zero_()
+                _safe_copy_1d_npu(input_buffers.seq_lens, input_batch.seq_lens[:n], n)
+                last_token_indices.zero_()
+                _safe_copy_1d_npu(last_token_indices, kept_last, n)
+            else:
+                current_draft_step.zero_()
+                input_buffers.query_start_loc.zero_()
+                input_buffers.seq_lens.zero_()
+                last_token_indices.zero_()
+            return last_token_indices
+
+        _prepare_prefill_inputs_async_310p._qwen4_async_mtp_patched = True  # type: ignore[attr-defined]
+        mod.prepare_prefill_inputs_cpu = _prepare_prefill_inputs_async_310p
+        # Keep already-imported binding in target_dependent_ar.speculator in sync!
+        ar_mod = sys.modules.get("vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator")
+        if ar_mod is not None and getattr(ar_mod, "prepare_prefill_inputs", None) is orig_prepare_prefill:
+            ar_mod.prepare_prefill_inputs = _prepare_prefill_inputs_async_310p
+        patch_sd = sys.modules.get("vllm_ascend.patch.worker.patch_spec_decode_310")
+        if patch_sd is not None:
+            patch_sd.prepare_prefill_inputs_cpu = _prepare_prefill_inputs_async_310p
+        logger.info("Patched 310P prepare_prefill_inputs_cpu for async MTP step-0 (AscendC + NPU fallback).")
+
     orig_update = getattr(mod, "update_draft_inputs_cpu", None)
     if orig_update is None or getattr(orig_update, "_qwen4_mtp_310p_patched", False):
         return
+
+    _ascendc_lib = _get_mtp_draft_ascendc_lib()
 
     @functools.wraps(orig_update)
     def _update_draft_inputs_310p_safe(
@@ -217,7 +852,96 @@ def _patch_310p_spec_utils(mod: types.ModuleType) -> None:
         advance_draft_positions: bool = True,
     ) -> None:
         del current_draft_step
+        import torch
+
         step = int(getattr(mod, "_DRAFT_STEP_HOST", 0))
+        lib = _ascendc_lib
+        if (
+            lib is not None
+            and num_reqs > 0
+            and not _is_torch_compiling()
+            and output_draft_tokens.device.type == "npu"
+            and draft_tokens.device == output_draft_tokens.device
+            and draft_tokens.dtype == torch.int32
+            and output_draft_tokens.dtype == torch.int32
+            and draft_tokens.ndim == 1
+            and draft_tokens.is_contiguous()
+            and int(draft_tokens.shape[0]) >= num_reqs
+            and output_draft_tokens.ndim == 2
+            and output_draft_tokens.stride(1) == 1
+            and int(output_draft_tokens.shape[0]) >= num_reqs
+            and step < int(output_draft_tokens.shape[1])
+        ):
+            advance_next = 1 if step < num_speculative_steps - 1 else 0
+            dev = output_draft_tokens.device
+            can_cpp = True
+            h_dim = 0
+            if advance_next:
+                h_dim = int(next_input_hidden_states.shape[1]) if next_input_hidden_states.ndim == 2 else 0
+                can_cpp = (
+                    input_buffers.input_ids.device == dev
+                    and input_buffers.input_ids.dtype == torch.int32
+                    and input_buffers.input_ids.ndim == 1
+                    and input_buffers.input_ids.is_contiguous()
+                    and int(input_buffers.input_ids.shape[0]) >= num_reqs
+                    and sample_src_positions.device == dev
+                    and sample_src_positions.dtype == torch.int64
+                    and sample_src_positions.ndim == 1
+                    and sample_src_positions.is_contiguous()
+                    and int(sample_src_positions.shape[0]) >= num_reqs
+                    and hidden_states.device == dev
+                    and next_input_hidden_states.device == dev
+                    and hidden_states.dtype == torch.float16
+                    and next_input_hidden_states.dtype == torch.float16
+                    and hidden_states.ndim == 2
+                    and next_input_hidden_states.ndim == 2
+                    and hidden_states.is_contiguous()
+                    and next_input_hidden_states.is_contiguous()
+                    and int(hidden_states.shape[0]) >= num_reqs
+                    and int(next_input_hidden_states.shape[0]) >= num_reqs
+                    and int(hidden_states.shape[1]) == h_dim
+                    and h_dim > 0
+                    and (h_dim % 16) == 0
+                    and (int(hidden_states.data_ptr()) & 31) == 0
+                    and (int(next_input_hidden_states.data_ptr()) & 31) == 0
+                    and (
+                        not advance_draft_positions
+                        or (
+                            input_buffers.positions.device == dev
+                            and input_buffers.positions.dtype == torch.int64
+                            and input_buffers.positions.ndim == 1
+                            and input_buffers.positions.is_contiguous()
+                            and int(input_buffers.positions.shape[0]) >= num_reqs
+                            and input_buffers.seq_lens.device == dev
+                            and input_buffers.seq_lens.dtype == torch.int32
+                            and input_buffers.seq_lens.ndim == 1
+                            and input_buffers.seq_lens.is_contiguous()
+                            and int(input_buffers.seq_lens.shape[0]) >= num_reqs
+                        )
+                    )
+                )
+            if can_cpp:
+                rc = lib.launch_qsa_mtp_commit_draft_step_310p(
+                    int(torch.npu.current_stream().npu_stream),
+                    int(draft_tokens.data_ptr()),
+                    int(hidden_states.data_ptr()) if advance_next else 0,
+                    int(output_draft_tokens.data_ptr()),
+                    int(next_input_hidden_states.data_ptr()) if advance_next else 0,
+                    int(input_buffers.input_ids.data_ptr()) if advance_next else 0,
+                    int(sample_src_positions.data_ptr()) if advance_next else 0,
+                    int(input_buffers.positions.data_ptr()) if (advance_next and advance_draft_positions) else 0,
+                    int(input_buffers.seq_lens.data_ptr()) if (advance_next and advance_draft_positions) else 0,
+                    int(num_reqs),
+                    int(step),
+                    int(output_draft_tokens.stride(0)),
+                    int(h_dim),
+                    int(advance_next),
+                    1 if advance_draft_positions else 0,
+                    int(max_model_len),
+                )
+                if rc == 0:
+                    return
+
         tokens = draft_tokens[:num_reqs]
         _safe_copy_col_2d_npu(output_draft_tokens, step, tokens, num_reqs)
         if step >= num_speculative_steps - 1:
@@ -237,7 +961,24 @@ def _patch_310p_spec_utils(mod: types.ModuleType) -> None:
 
     _update_draft_inputs_310p_safe._qwen4_mtp_310p_patched = True  # type: ignore[attr-defined]
     mod.update_draft_inputs_cpu = _update_draft_inputs_310p_safe
+    ar_mod = sys.modules.get("vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator")
+    if ar_mod is not None and getattr(ar_mod, "update_draft_inputs", None) is orig_update:
+        ar_mod.update_draft_inputs = _update_draft_inputs_310p_safe
     logger.info("Patched 310P update_draft_inputs_cpu for 32B-safe draft token writes.")
+
+
+def _patch_spec_decode_310_rebind(mod: types.ModuleType) -> None:
+    """Ensure target_dependent_ar.speculator uses our patched 310P spec_utils functions."""
+    spec_utils_mod = sys.modules.get("vllm_ascend._310p.worker.v2.spec_utils")
+    if spec_utils_mod is None:
+        return
+    _patch_310p_spec_utils(spec_utils_mod)
+    ar_mod = sys.modules.get("vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator")
+    if ar_mod is not None:
+        ar_mod.prepare_prefill_inputs = spec_utils_mod.prepare_prefill_inputs_cpu
+        ar_mod.update_draft_inputs = spec_utils_mod.update_draft_inputs_cpu
+    mod.prepare_prefill_inputs_cpu = spec_utils_mod.prepare_prefill_inputs_cpu
+    mod.update_draft_inputs_cpu = spec_utils_mod.update_draft_inputs_cpu
 
 
 # ---------------------------------------------------------------------------
@@ -283,9 +1024,15 @@ def _neutralize_tail_1d_npu(dst: Any, n: int, fill_val: int) -> None:
         return
     import torch
 
-    idx = torch.arange(n, total, dtype=torch.long, device=dst.device)
-    vals = torch.full((rem,), fill_val, dtype=dst.dtype, device=dst.device)
-    dst.index_copy_(0, idx, vals)
+    key = (dst.device, dst.dtype, n, total, int(fill_val))
+    pair = _TAIL_FILL_CACHE.get(key)
+    if pair is None:
+        idx = torch.arange(n, total, dtype=torch.long, device=dst.device)
+        vals = torch.full((rem,), fill_val, dtype=dst.dtype, device=dst.device)
+        pair = (idx, vals)
+        if not (dst.device.type == "npu" and torch.npu.is_current_stream_capturing()):
+            _TAIL_FILL_CACHE[key] = pair
+    dst.index_copy_(0, pair[0], pair[1])
 
 
 def _sync_captured_metadata_tensors(captured: Any, runtime: Any) -> None:
@@ -373,6 +1120,7 @@ def _patch_310p_spec_aclgraph(mod: types.ModuleType) -> None:
         # Allocate capture-stable scratch buffers for single-step outputs so
         # K=2,3,... can safely feed step s outputs into step s+1.
         spec = self.speculator
+        spec._qsa_draft_plans_310p = {}
         if not hasattr(spec, "_step_draft_tokens_310p"):
             spec._step_draft_tokens_310p = torch.zeros(
                 spec.max_num_reqs,
@@ -527,6 +1275,8 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
     from vllm_ascend._310p.worker.v2 import spec_utils as spec_utils_310p
     from vllm_ascend.worker.v2.spec_decode.mtp import get_mtp_draft_parallel_config
 
+    _mtp_ascendc_lib = _get_mtp_draft_ascendc_lib()
+
     def _create_draft_vllm_config_qwen4(self):
         draft_model_config = self.speculative_config.draft_model_config
         model_config_for_vllm = draft_model_config
@@ -566,10 +1316,90 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
         batch_desc,
     ) -> None:
         """Pure on-device Triton-free replacement for `_prepare_decode_inputs_kernel`."""
-        del skip_attn, batch_desc
+        del skip_attn
         import torch
 
+        num_tokens_padded = (
+            int(getattr(batch_desc, "num_tokens", num_reqs)) if batch_desc is not None else int(num_reqs)
+        )
+        num_tokens_padded = min(num_tokens_padded, int(self.input_buffers.input_ids.shape[0]))
         device = self.input_buffers.input_ids.device
+        lib = _mtp_ascendc_lib
+        if (
+            lib is not None
+            and not _is_torch_compiling()
+            and device.type == "npu"
+            and self.input_buffers.input_ids.dtype == torch.int32
+            and self.input_buffers.input_ids.ndim == 1
+            and self.input_buffers.input_ids.is_contiguous()
+            and int(self.input_buffers.input_ids.shape[0]) >= num_reqs
+            and self.input_buffers.seq_lens.device == device
+            and self.input_buffers.seq_lens.dtype == torch.int32
+            and self.input_buffers.seq_lens.ndim == 1
+            and self.input_buffers.seq_lens.is_contiguous()
+            and self.input_buffers.query_start_loc.device == device
+            and self.input_buffers.query_start_loc.dtype == torch.int32
+            and self.input_buffers.query_start_loc.ndim == 1
+            and self.input_buffers.query_start_loc.is_contiguous()
+            and (
+                num_reqs == 0
+                or (
+                    self.draft_tokens.device == device
+                    and self.draft_tokens.dtype == torch.int32
+                    and self.draft_tokens.ndim == 2
+                    and self.draft_tokens.stride(1) == 1
+                    and int(self.draft_tokens.shape[0]) >= num_reqs
+                    and int(self.draft_tokens.shape[1]) >= 1
+                    and input_batch.seq_lens.device == device
+                    and input_batch.seq_lens.dtype == torch.int32
+                    and input_batch.seq_lens.ndim == 1
+                    and input_batch.seq_lens.is_contiguous()
+                    and int(input_batch.seq_lens.shape[0]) >= num_reqs
+                    and num_rejected.device == device
+                    and num_rejected.dtype == torch.int32
+                    and num_rejected.ndim == 1
+                    and num_rejected.is_contiguous()
+                    and int(num_rejected.shape[0]) >= num_reqs
+                    and self.sample_src_positions.device == device
+                    and self.sample_src_positions.dtype == torch.int64
+                    and self.sample_src_positions.ndim == 1
+                    and self.sample_src_positions.is_contiguous()
+                    and int(self.sample_src_positions.shape[0]) >= num_reqs
+                    and (
+                        not self.advance_draft_positions
+                        or (
+                            self.input_buffers.positions.device == device
+                            and self.input_buffers.positions.dtype == torch.int64
+                            and self.input_buffers.positions.ndim == 1
+                            and self.input_buffers.positions.is_contiguous()
+                            and int(self.input_buffers.positions.shape[0]) >= num_reqs
+                        )
+                    )
+                )
+            )
+        ):
+            rc = lib.launch_qsa_mtp_prepare_decode_inputs_310p(
+                int(torch.npu.current_stream().npu_stream),
+                int(self.draft_tokens.data_ptr()) if num_reqs > 0 else 0,
+                int(input_batch.seq_lens.data_ptr()) if num_reqs > 0 else 0,
+                int(num_rejected.data_ptr()) if num_reqs > 0 else 0,
+                int(self.input_buffers.input_ids.data_ptr()) if num_reqs > 0 else 0,
+                int(self.sample_src_positions.data_ptr()) if num_reqs > 0 else 0,
+                int(self.input_buffers.positions.data_ptr()) if (num_reqs > 0 and self.advance_draft_positions) else 0,
+                int(self.input_buffers.seq_lens.data_ptr()),
+                int(self.input_buffers.query_start_loc.data_ptr()),
+                int(num_reqs),
+                int(self.draft_tokens.stride(0)) if num_reqs > 0 else 0,
+                int(self.input_buffers.seq_lens.shape[0]),
+                int(self.input_buffers.query_start_loc.shape[0]),
+                1 if self.advance_draft_positions else 0,
+                int(self.max_model_len),
+            )
+            if rc == 0:
+                if num_tokens_padded > num_reqs:
+                    _neutralize_tail_1d_npu(self.input_buffers.input_ids[:num_tokens_padded], num_reqs, 0)
+                return
+
         if num_reqs > 0:
             draft0 = self.draft_tokens[:num_reqs, 0].to(dtype=self.input_buffers.input_ids.dtype)
             _safe_copy_1d_npu(self.input_buffers.input_ids, draft0, num_reqs)
@@ -578,6 +1408,8 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
                 pos = self.input_buffers.positions[:num_reqs]
                 pos.add_(1)
                 pos.clamp_max_(self.max_model_len - 1)
+        if num_tokens_padded > num_reqs:
+            _neutralize_tail_1d_npu(self.input_buffers.input_ids[:num_tokens_padded], num_reqs, 0)
 
         seq_len_buf = self.input_buffers.seq_lens
         seq_len_buf.zero_()
@@ -602,6 +1434,20 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
 
     cls._prepare_decode_inputs = _prepare_decode_inputs_qwen4
 
+    orig_propose = getattr(cls, "propose", None)
+    if callable(orig_propose) and not getattr(orig_propose, "_qwen4_async_mtp_patched", False):
+        @functools.wraps(orig_propose)
+        def _propose_async_310p(self, *args, **kwargs):
+            get_commit = getattr(spec_utils_310p, "get_async_mtp_commit", None)
+            if callable(get_commit) and get_commit() is not None:
+                # Async MTP step 0 prepares inputs on device; skip AscendMTPSpeculator310's
+                # pre-step0 blocking num_rejected.detach().to("cpu")!
+                return super(cls, self).propose(*args, **kwargs)
+            return orig_propose(self, *args, **kwargs)
+
+        _propose_async_310p._qwen4_async_mtp_patched = True  # type: ignore[attr-defined]
+        cls.propose = _propose_async_310p
+
     def _multi_step_decode_qwen4(
         self,
         num_reqs: int,
@@ -611,11 +1457,183 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
         seq_lens_cpu_upper_bound=None,
         num_speculative_steps: int | None = None,
     ) -> None:
+        global _MTP_DRAFT_FASTPATH_LOGGED
         import numpy as np
+        import torch
         from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 
         assert seq_lens_cpu_upper_bound is not None
         assert num_speculative_steps is not None
+        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL
+
+        # Obtain host idx_mapping_np without D2H sync (already on host in input_batch).
+        idx_mapping_np = None
+        if getattr(self, "input_batch", None) is not None:
+            ib_idx = getattr(self.input_batch, "idx_mapping_np", None)
+            if ib_idx is not None and len(ib_idx) >= num_reqs:
+                idx_mapping_np = np.asarray(ib_idx[:num_reqs], dtype=np.int32)
+
+        # Fast 100% lossless Ascend C++ path for FULL ACLGraph QSA draft decode:
+        # replaces per-step compute_slot_mappings + 3x _build_qsa_metadata_torch +
+        # _sync_captured_metadata_tensors (~35 ops) + update_draft_inputs_cpu (~9 ops)
+        # with 2 single-launch Ascend C++ kernels around each ACLGraph replay!
+        lib = _mtp_ascendc_lib
+        is_dummy_run = bool(getattr(getattr(self, "input_batch", None), "is_dummy_run", False))
+        if (
+            lib is not None
+            and use_full
+            and not skip_attn
+            and not is_dummy_run
+            and self.advance_draft_positions
+            and num_reqs > 0
+            and not _is_torch_compiling()
+            and self.device.type == "npu"
+            and self.input_buffers.positions.device == self.device
+            and self.input_buffers.positions.dtype == torch.int64
+            and self.input_buffers.positions.ndim == 1
+            and self.input_buffers.positions.is_contiguous()
+            and int(self.input_buffers.positions.shape[0]) >= num_reqs
+            and self.input_buffers.seq_lens.device == self.device
+            and self.input_buffers.seq_lens.dtype == torch.int32
+            and self.input_buffers.seq_lens.ndim == 1
+            and self.input_buffers.seq_lens.is_contiguous()
+            and int(self.input_buffers.seq_lens.shape[0]) >= num_reqs
+            and self.current_draft_step.device == self.device
+            and self.current_draft_step.dtype == torch.int64
+            and hasattr(self, "_step_draft_tokens_310p")
+            and hasattr(self, "_step_hidden_states_310p")
+        ):
+            plans = getattr(self, "_qsa_draft_plans_310p", None)
+            if plans is None:
+                plans = {}
+                self._qsa_draft_plans_310p = plans
+            if batch_desc not in plans:
+                plans[batch_desc] = _resolve_qsa_draft_plan(self, batch_desc)
+            plan: _QsaDraftStepPlan | None = plans[batch_desc]
+            if plan is not None and num_reqs <= plan.num_tokens:
+                if idx_mapping_np is None:
+                    idx_mapping_np = self._as_numpy_host(self.idx_mapping[:num_reqs])
+            if (
+                plan is not None
+                and num_reqs <= plan.num_tokens
+                and idx_mapping_np is not None
+                and int(idx_mapping_np.min()) >= 0
+            ):
+                # Gather live block tables ONCE before step loop (cached ~2us when unchanged).
+                live_bts = self.block_tables.gather_block_tables(idx_mapping_np, plan.num_tokens)
+                bt_main = plan.main_meta.block_table
+                bt_raw = plan.raw_meta.block_table
+                bt_comp = plan.comp_meta.block_table
+                for cap_bt, live_bt in (
+                    (bt_main, live_bts[plan.g_main]),
+                    (bt_raw, live_bts[plan.g_raw]),
+                    (bt_comp, live_bts[plan.g_comp]),
+                ):
+                    if cap_bt.data_ptr() != live_bt.data_ptr():
+                        r_n = plan.num_tokens
+                        src_2d = live_bt[:r_n]
+                        if (r_n * int(cap_bt.shape[1]) * cap_bt.element_size()) % 32 == 0 or r_n == int(cap_bt.shape[0]):
+                            cap_bt[:r_n].copy_(src_2d, non_blocking=True)
+                        else:
+                            cap_bt.index_copy_(0, _cached_arange(cap_bt.device, r_n), src_2d)
+
+                if not _MTP_DRAFT_FASTPATH_LOGGED:
+                    _MTP_DRAFT_FASTPATH_LOGGED = True
+                    print(
+                        "[mtp_qwen4_310p] Activated Ascend C++ fused MTP QSA draft step "
+                        f"(T={plan.num_tokens}, main_kbs={plan.main_kbs}, raw_circ={plan.raw_circ_size}, "
+                        f"comp_stor={plan.comp_stor_blk}, comp_ratio={plan.comp_ratio}, comp_kbs={plan.comp_kbs})",
+                        flush=True,
+                    )
+
+                stream_ptr = 0
+                seq_in_ptr = int(self.input_buffers.seq_lens.data_ptr())
+                pos_in_ptr = int(self.input_buffers.positions.data_ptr())
+                cur_step_ptr = int(self.current_draft_step.data_ptr())
+                bt_main_ptr = int(bt_main.data_ptr()) if bt_main.numel() > 0 else 0
+                bt_raw_ptr = int(bt_raw.data_ptr()) if bt_raw.numel() > 0 else 0
+                bt_comp_ptr = int(bt_comp.data_ptr()) if bt_comp.numel() > 0 else 0
+                bt_main_s0, bt_main_c = (int(bt_main.stride(0)), int(bt_main.shape[1])) if bt_main_ptr else (0, 0)
+                bt_raw_s0, bt_raw_c = (int(bt_raw.stride(0)), int(bt_raw.shape[1])) if bt_raw_ptr else (0, 0)
+                bt_comp_s0, bt_comp_c = (int(bt_comp.stride(0)), int(bt_comp.shape[1])) if bt_comp_ptr else (0, 0)
+
+                assert self.decode_cudagraph_manager is not None
+                self._pending_draft_attn_metadata = None
+                self._pending_draft_slot_mappings = None
+
+                for step in range(1, num_speculative_steps):
+                    spec_utils_310p.set_draft_step_host(step)
+                    update_meta = 1 if (self.advance_draft_positions or step == 1) else 0
+                    # Drain torch_npu async task queue before raw C++ stream launch.
+                    stream_ptr = int(torch.npu.current_stream().npu_stream)
+                    rc = lib.launch_qsa_mtp_prepare_draft_step_310p(
+                        stream_ptr,
+                        seq_in_ptr,
+                        pos_in_ptr,
+                        bt_main_ptr,
+                        bt_raw_ptr,
+                        bt_comp_ptr,
+                        cur_step_ptr,
+                        plan.main_slot_ptr,
+                        plan.main_slot_aux_ptr,
+                        plan.raw_seq_ptr,
+                        plan.raw_qsl_ptr,
+                        plan.raw_t2r_ptr,
+                        plan.raw_lp_ptr,
+                        plan.raw_vis_ptr,
+                        plan.raw_slot_ptr,
+                        plan.comp_seq_ptr,
+                        plan.comp_qsl_ptr,
+                        plan.comp_t2r_ptr,
+                        plan.comp_lp_ptr,
+                        plan.comp_vis_ptr,
+                        plan.comp_slot_ptr,
+                        plan.comp_kw_ptr,
+                        int(num_reqs),
+                        plan.num_tokens,
+                        int(step),
+                        update_meta,
+                        bt_main_s0,
+                        bt_main_c,
+                        plan.main_kbs,
+                        bt_raw_s0,
+                        bt_raw_c,
+                        plan.raw_circ_size,
+                        bt_comp_s0,
+                        bt_comp_c,
+                        plan.comp_stor_blk,
+                        plan.comp_ratio,
+                        plan.comp_kbs,
+                        plan.max_k_work,
+                        plan.main_slot_is_int64,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"launch_qsa_mtp_prepare_draft_step_310p failed with rc={rc}")
+                    self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+                    spec_utils_310p.update_draft_inputs_cpu(
+                        self._step_draft_tokens_310p,
+                        self.current_draft_step,
+                        self._step_hidden_states_310p,
+                        self.draft_tokens,
+                        self.hidden_states,
+                        self.input_buffers,
+                        self.sample_src_positions,
+                        num_reqs,
+                        self.max_model_len,
+                        num_speculative_steps,
+                        advance_draft_positions=self.advance_draft_positions,
+                    )
+                return
+
+        # Fallback non-AscendC multi-step decode path reads _last_num_rejected_cpu;
+        # flush deferred postprocess_sampled commit now (step 0 already enqueued!).
+        get_commit = getattr(spec_utils_310p, "get_async_mtp_commit", None)
+        if callable(get_commit):
+            commit = get_commit()
+            if commit is not None:
+                commit()
+                spec_utils_310p.set_async_mtp_commit(None)
+
         positions = self.input_buffers.positions[:num_reqs]
         idx_mapping = self.idx_mapping[:num_reqs]
         seq_ub = seq_lens_cpu_upper_bound
@@ -631,11 +1649,6 @@ def _patch_310p_mtp_speculator(mod: types.ModuleType) -> None:
         #   (or seq_ub - 1 when advance_draft_positions=False) without blocking on
         #   NPU stream via _as_numpy_host(positions)!
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
-        idx_mapping_np = None
-        if getattr(self, "input_batch", None) is not None:
-            ib_idx = getattr(self.input_batch, "idx_mapping_np", None)
-            if ib_idx is not None and len(ib_idx) >= num_reqs:
-                idx_mapping_np = np.asarray(ib_idx[:num_reqs], dtype=np.int32)
         if idx_mapping_np is None:
             idx_mapping_np = self._as_numpy_host(idx_mapping)
 
@@ -989,6 +2002,10 @@ def install_mtp_qwen4_310p_patches(*, eager: bool = False) -> dict[str, str]:
         (
             "vllm_ascend._310p.worker.v2.spec_utils",
             _patch_310p_spec_utils,
+        ),
+        (
+            "vllm_ascend.patch.worker.patch_spec_decode_310",
+            _patch_spec_decode_310_rebind,
         ),
         (
             "vllm_ascend._310p.worker.v2.spec_decode.aclgraph",

@@ -764,32 +764,67 @@ def _build_ascend_310p_qwen4_model_state_cls():
             self.ngram_eos_token_id = int(eos_id)
 
             pin = is_pin_memory_available()
-            self._ngram_context_cpu = torch.full(
-                (self.max_num_reqs, self.ngram_context_len),
-                self.ngram_eos_token_id,
-                dtype=torch.int32,
-                device="cpu",
-                pin_memory=pin,
-            )
-            self._ngram_context_np = self._ngram_context_cpu.numpy()
+            self._ple_ring_size = 4
+            self._ple_ring_cursor = 0
+            self._ngram_context_cpu_ring = [
+                torch.full(
+                    (self.max_num_reqs, self.ngram_context_len),
+                    self.ngram_eos_token_id,
+                    dtype=torch.int32,
+                    device="cpu",
+                    pin_memory=pin,
+                )
+                for _ in range(self._ple_ring_size)
+            ]
+            self._ngram_context_np_ring = [t.numpy() for t in self._ngram_context_cpu_ring]
+            self._ngram_context_cpu = self._ngram_context_cpu_ring[0]
+            self._ngram_context_np = self._ngram_context_np_ring[0]
             self.ngram_context = torch.full(
                 (self.max_num_reqs, self.ngram_context_len),
                 self.ngram_eos_token_id,
                 dtype=torch.int32,
                 device=self.device,
             )
-            self._ple_qsl_cpu = torch.zeros(
-                self.max_num_reqs + 1,
-                dtype=torch.int32,
-                device="cpu",
-                pin_memory=pin,
-            )
-            self._ple_qsl_np = self._ple_qsl_cpu.numpy()
+            self._ple_qsl_cpu_ring = [
+                torch.zeros(
+                    self.max_num_reqs + 1,
+                    dtype=torch.int32,
+                    device="cpu",
+                    pin_memory=pin,
+                )
+                for _ in range(self._ple_ring_size)
+            ]
+            self._ple_qsl_np_ring = [t.numpy() for t in self._ple_qsl_cpu_ring]
+            self._ple_qsl_cpu = self._ple_qsl_cpu_ring[0]
+            self._ple_qsl_np = self._ple_qsl_np_ring[0]
             self.ple_query_start_loc = torch.zeros(
                 self.max_num_reqs + 1,
                 dtype=torch.int32,
                 device=self.device,
             )
+            self._ple_h2d_events = (
+                [torch.npu.Event() for _ in range(self._ple_ring_size)]
+                if self.device.type == "npu"
+                else None
+            )
+            self._ple_h2d_recorded = [False] * self._ple_ring_size
+
+        def _acquire_ple_ring_slot(self) -> int:
+            slot = self._ple_ring_cursor
+            self._ple_ring_cursor = (slot + 1) % self._ple_ring_size
+            if self._ple_h2d_events is not None and self._ple_h2d_recorded[slot]:
+                self._ple_h2d_events[slot].synchronize()
+                self._ple_h2d_recorded[slot] = False
+            self._ngram_context_cpu = self._ngram_context_cpu_ring[slot]
+            self._ngram_context_np = self._ngram_context_np_ring[slot]
+            self._ple_qsl_cpu = self._ple_qsl_cpu_ring[slot]
+            self._ple_qsl_np = self._ple_qsl_np_ring[slot]
+            return slot
+
+        def _record_ple_ring_slot(self, slot: int) -> None:
+            if self._ple_h2d_events is not None and not torch.npu.is_current_stream_capturing():
+                self._ple_h2d_events[slot].record()
+                self._ple_h2d_recorded[slot] = True
 
         def _prepare_ngram_context_cpu(self, input_batch, req_states) -> torch.Tensor:
             num_reqs = int(input_batch.num_reqs)
@@ -820,6 +855,7 @@ def _build_ascend_310p_qwen4_model_state_cls():
             if not self.uses_ngram_embedding:
                 return model_inputs
 
+            slot = self._acquire_ple_ring_slot()
             num_reqs_padded = int(input_batch.num_reqs_after_padding)
             qsl_np = input_batch.query_start_loc_np
             n_copy = min(num_reqs_padded + 1, int(qsl_np.shape[0]), int(self._ple_qsl_np.shape[0]))
@@ -828,9 +864,11 @@ def _build_ascend_310p_qwen4_model_state_cls():
                 self._ple_qsl_np[n_copy:] = int(input_batch.num_tokens)
             self.ple_query_start_loc.copy_(self._ple_qsl_cpu, non_blocking=True)
 
+            ngram_ctx = self._prepare_ngram_context_cpu(input_batch, req_states)
+            self._record_ple_ring_slot(slot)
             model_inputs.update(
                 query_start_loc=self.ple_query_start_loc[: num_reqs_padded + 1],
-                ngram_context=self._prepare_ngram_context_cpu(input_batch, req_states),
+                ngram_context=ngram_ctx,
             )
             return model_inputs
 
@@ -839,6 +877,7 @@ def _build_ascend_310p_qwen4_model_state_cls():
             if not self.uses_ngram_embedding:
                 return model_inputs
 
+            slot = self._acquire_ple_ring_slot()
             self._ple_qsl_np[0] = 0
             tokens_per_req, extra = divmod(int(num_tokens), int(num_reqs))
             q_lens = np.full(num_reqs, tokens_per_req, dtype=np.int32)
@@ -851,6 +890,7 @@ def _build_ascend_310p_qwen4_model_state_cls():
 
             self._ngram_context_np.fill(self.ngram_eos_token_id)
             self.ngram_context.copy_(self._ngram_context_cpu, non_blocking=True)
+            self._record_ple_ring_slot(slot)
             model_inputs.update(
                 query_start_loc=self.ple_query_start_loc[: num_reqs + 1],
                 ngram_context=self.ngram_context,
@@ -859,6 +899,10 @@ def _build_ascend_310p_qwen4_model_state_cls():
 
         def initialize_spec_cpu_length_sync(self, runner: Any) -> None:
             del runner
+            # PR #24091 audited for 310P: NPUModelRunner310V2 does NOT run the
+            # 910B num_computed_tokens_event D2H snapshot; it updates CPU counts
+            # directly in _post_update_cpu, which PLE _prepare_ngram_context_cpu
+            # and GDN _align_mode rely on. Keep False on 310P.
             self._skip_spec_cpu_length_sync = False
 
         def can_skip_spec_cpu_length_sync(self) -> bool:
@@ -1010,13 +1054,85 @@ def _patch_ascend_qwen4_model_state_module(ascend_qwen4_ms: types.ModuleType) ->
 
 
 def _patch_310p_kv_block_zeroer_module(zeroer_mod: types.ModuleType) -> None:
-    """Allow Qwen4 multi-tensor / single-tensor QSA/indexer KV caches in 310P zeroer."""
+    """Allow Qwen4 multi-tensor / single-tensor QSA/indexer KV caches in 310P zeroer
+    with PR #24229 coalesced ``aclrtMemsetAsync`` fast path (toggled by ``QWEN4_KV_MEMSET_ASYNC=1``).
+    """
+    import ctypes
     import torch
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 
     zeroer_cls = getattr(zeroer_mod, "AscendKVBlockZeroer310", None)
     if zeroer_cls is None or getattr(zeroer_cls, "_qwen4_310p_patched", False):
         return
+
+    _ACL_FORMAT_ND = 2
+    _ACL_FORMAT_FRACTAL_NZ = 29
+    _acl_memset_cache: list[Any] = [False, None]  # [initialized, fn]
+
+    def _get_acl_memset():
+        if _acl_memset_cache[0]:
+            return _acl_memset_cache[1]
+        _acl_memset_cache[0] = True
+        if os.getenv("QWEN4_KV_MEMSET_ASYNC", "1") != "1":
+            return None
+        try:
+            fn = ctypes.CDLL("libascendcl.so").aclrtMemsetAsync
+            fn.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int32,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+            )
+            fn.restype = ctypes.c_int
+            _acl_memset_cache[1] = fn
+            return fn
+        except (AttributeError, OSError) as exc:
+            logger.warning("aclrtMemsetAsync unavailable; using slice zero_(): %s", exc)
+            return None
+
+    def _can_use_direct_memset(kv: torch.Tensor) -> tuple[bool, int, int]:
+        """Return (eligible, base_ptr, block_bytes) only when dim-0 physical layout is proven contiguous."""
+        if kv.device.type != "npu" or kv.ndim < 2 or kv.shape[0] <= 0 or not kv.is_contiguous():
+            return False, 0, 0
+        try:
+            import torch_npu
+        except ImportError:
+            return False, 0, 0
+        fmt = int(torch_npu.get_npu_format(kv))
+        block_bytes = (kv.numel() // int(kv.shape[0])) * kv.element_size()
+        if block_bytes <= 0:
+            return False, 0, 0
+        byte_offset = int(kv.storage_offset()) * kv.element_size()
+        total_bytes = int(kv.shape[0]) * block_bytes
+        if fmt == _ACL_FORMAT_FRACTAL_NZ:
+            if (
+                byte_offset != 0
+                or kv.ndim != 4
+                or kv.shape[-1] % 16 != 0
+                or kv.shape[-2] % 16 != 0
+                or int(kv.untyped_storage().nbytes()) != total_bytes
+            ):
+                return False, 0, 0
+        elif fmt == _ACL_FORMAT_ND:
+            if byte_offset + total_bytes > int(kv.untyped_storage().nbytes()):
+                return False, 0, 0
+        else:
+            return False, 0, 0
+        return True, int(kv.data_ptr()), int(block_bytes)
+
+    def _coalesce_block_ranges(block_ids: list[int], ratio: int) -> list[tuple[int, int]]:
+        sorted_ids = sorted(set(int(b) for b in block_ids))
+        ranges: list[tuple[int, int]] = []
+        run_start = run_prev = sorted_ids[0]
+        for bid in sorted_ids[1:]:
+            if bid == run_prev + 1:
+                run_prev = bid
+            else:
+                ranges.append((run_start * ratio, (run_prev + 1) * ratio))
+                run_start = run_prev = bid
+        ranges.append((run_start * ratio, (run_prev + 1) * ratio))
+        return ranges
 
     def _init_meta_qwen4(
         self,
@@ -1030,6 +1146,7 @@ def _patch_310p_kv_block_zeroer_module(zeroer_mod: types.ModuleType) -> None:
         seen_views: set[tuple[int, int, tuple[int, ...]]] = set()
         self._kv_tensors = []
         self._kv_tensor_ratios = []
+        self._kv_meta = []
         self._logical_page_ratio = 1
 
         for group in attn_groups_iter:
@@ -1071,20 +1188,46 @@ def _patch_310p_kv_block_zeroer_module(zeroer_mod: types.ModuleType) -> None:
                     seen_views.add(key)
                     self._kv_tensors.append(kv)
                     self._kv_tensor_ratios.append((kv, ratio))
+                    can_memset, base_ptr, block_bytes = _can_use_direct_memset(kv)
+                    self._kv_meta.append((kv, ratio, base_ptr, block_bytes, can_memset))
 
     def _zero_block_ids_qwen4(self, block_ids: list[int]) -> None:
         if not block_ids or not self._kv_tensors:
             return
-        pairs = getattr(self, "_kv_tensor_ratios", None)
-        if not pairs:
-            ratio = self._logical_page_ratio
-            pairs = [(kv, ratio) for kv in self._kv_tensors]
-        for block_id in block_ids:
-            for kv, ratio in pairs:
-                start = block_id * ratio
-                end = min(start + ratio, kv.shape[0])
-                if start < end:
-                    kv[start:end].zero_()
+        meta_list = getattr(self, "_kv_meta", None)
+        if not meta_list:
+            pairs = getattr(self, "_kv_tensor_ratios", None) or [
+                (kv, self._logical_page_ratio) for kv in self._kv_tensors
+            ]
+            meta_list = [(kv, ratio, 0, 0, False) for kv, ratio in pairs]
+
+        memset_fn = _get_acl_memset()
+        stream_ptr = None
+        ranges_by_ratio: dict[int, list[tuple[int, int]]] = {}
+
+        for kv, ratio, base_ptr, block_bytes, can_memset in meta_list:
+            ranges = ranges_by_ratio.get(ratio)
+            if ranges is None:
+                ranges = _coalesce_block_ranges(block_ids, ratio)
+                ranges_by_ratio[ratio] = ranges
+            num_pages = int(kv.shape[0])
+            if memset_fn is not None and can_memset:
+                if stream_ptr is None:
+                    stream_ptr = int(torch.npu.current_stream(kv.device).npu_stream)
+                for start, end in ranges:
+                    end_clamped = min(end, num_pages)
+                    if start >= end_clamped:
+                        continue
+                    nbytes = (end_clamped - start) * block_bytes
+                    max_bytes = (num_pages - start) * block_bytes
+                    rc = memset_fn(base_ptr + start * block_bytes, max_bytes, 0, nbytes, stream_ptr)
+                    if rc != 0:
+                        kv[start:end_clamped].zero_()
+            else:
+                for start, end in ranges:
+                    end_clamped = min(end, num_pages)
+                    if start < end_clamped:
+                        kv[start:end_clamped].zero_()
 
     zeroer_cls.init_meta = _init_meta_qwen4
     zeroer_cls.zero_block_ids = _zero_block_ids_qwen4

@@ -32,6 +32,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import mmap
+import os
 import sys
 import types
 from functools import cache
@@ -53,12 +54,23 @@ except ImportError:
         _hc_grouped_gemma_rmsnorm = None  # type: ignore[assignment]
 
 try:
-    from qwen4.patches.moe_gdn_310p import ple_gate_ascendc as _ple_gate_ascendc
+    from qwen4.patches.moe_gdn_310p import (
+        ple_conv_spec_ascendc as _ple_conv_spec_ascendc,
+        ple_gate_ascendc as _ple_gate_ascendc,
+    )
 except ImportError:
     try:
-        from moe_gdn_310p import ple_gate_ascendc as _ple_gate_ascendc  # type: ignore[no-redef]
+        from moe_gdn_310p import (  # type: ignore[no-redef]
+            ple_conv_spec_ascendc as _ple_conv_spec_ascendc,
+            ple_gate_ascendc as _ple_gate_ascendc,
+        )
     except ImportError:
         _ple_gate_ascendc = None  # type: ignore[assignment]
+        _ple_conv_spec_ascendc = None  # type: ignore[assignment]
+
+_PLE_CONV_ASCENDC_ENABLED: bool = (
+    os.getenv("QWEN4_PLE_CONV_ASCENDC", "1").strip().lower() not in ("0", "false", "no", "off")
+)
 
 try:
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -566,6 +578,28 @@ def ple_conv_spec(
     if T == 0 or num_reqs == 0:
         return
 
+    if (
+        _PLE_CONV_ASCENDC_ENABLED
+        and _ple_conv_spec_ascendc is not None
+        and inputs.device.type == "npu"
+        and not torch.compiler.is_compiling()
+    ):
+        if _ple_conv_spec_ascendc(
+            inputs,
+            residual,
+            conv_state,
+            conv_weights,
+            state_indices,
+            outer_residual,
+            dilation=dilation,
+            query_start_loc=query_start_loc,
+            num_accepted_tokens=num_accepted_tokens,
+            spec_query_len=spec_query_len,
+            token_indices=token_indices,
+            null_block_id=int(NULL_BLOCK_ID),
+        ):
+            return
+
     device = inputs.device
     tok_map = token_indices.to(device=device, dtype=torch.int64) if token_indices is not None else None
     qsl64 = query_start_loc.to(device=device, dtype=torch.int64)
@@ -853,12 +887,31 @@ class HostPleLookup310P:
             self._fp8_lut_cpu = fp8_vals.to(dtype=self.output_dtype).contiguous()
         return self._fp8_lut_cpu
 
+    @staticmethod
+    def _skip_unowned_enabled() -> bool:
+        return os.environ.get("QWEN4_PLE_SKIP_UNOWNED", "1").strip().lower() not in ("0", "false", "off", "no")
+
     def _gather_numpy_i16_fast(self, ids_np: np.ndarray, out_i16_np: np.ndarray) -> None:
         """Ultra-fast pure-NumPy C gather directly into pinned host buffer (~20 us for B=1)."""
         w_np = self._w_i16_np
         assert w_np is not None
         local = ids_np - self.vocab_start
         owned = (local >= 0) & (local < self._local_rows)
+        if self._skip_unowned_enabled():
+            owned_idx = np.flatnonzero(owned)
+            n_owned = int(owned_idx.size)
+            if n_owned == int(ids_np.size):
+                np.take(w_np, local, axis=0, out=out_i16_np)
+                return
+            out_i16_np.fill(0)
+            if n_owned == 0:
+                return
+            if n_owned <= 32:
+                for idx in owned_idx:
+                    out_i16_np[idx] = w_np[local[idx]]
+            else:
+                out_i16_np[owned_idx] = w_np[local[owned_idx]]
+            return
         safe_local = np.where(owned, local, 0)
         np.take(w_np, safe_local, axis=0, out=out_i16_np)
         if not owned.all():
@@ -882,35 +935,46 @@ class HostPleLookup310P:
 
         with torch.inference_mode(True):
             owned = (flat_ids_cpu >= self.vocab_start) & (flat_ids_cpu < self.vocab_end)
-            local = torch.where(owned, flat_ids_cpu - self.vocab_start, torch.zeros_like(flat_ids_cpu))
-
+            all_owned = bool(owned.all())
             w = self.weight_cpu
-            if w.dtype == torch.int8 and self.scale_cpu is not None:
-                # Group-32 INT8 dequantize in FP32 -> output_dtype (FP16) on CPU.
-                codes = w.index_select(0, local).float()
-                scales = self.scale_cpu.index_select(0, local).float()
-                num_groups = self.embedding_dim // self.group_size
-                deq = (codes.reshape(n, num_groups, self.group_size) * scales.unsqueeze(-1)).reshape(
-                    n, self.embedding_dim
-                )
-                gathered = deq.to(dtype=self.output_dtype)
-            elif w.dtype == torch.float8_e4m3fn:
-                # 256-entry L1-resident LUT lookup (zero float math at runtime!).
-                lut = self._get_fp8_lut()
-                raw = w.view(torch.uint8).index_select(0, local).to(dtype=torch.int64)
-                gathered = lut[raw]
-            else:
-                # FP16 (or BF16): pure 16-bit integer copy avoids ARM64 scalar float conversion.
+
+            def _gather_local(local_ids: torch.Tensor) -> torch.Tensor:
+                m = int(local_ids.numel())
+                if w.dtype == torch.int8 and self.scale_cpu is not None:
+                    codes = w.index_select(0, local_ids).float()
+                    scales = self.scale_cpu.index_select(0, local_ids).float()
+                    num_groups = self.embedding_dim // self.group_size
+                    deq = (codes.reshape(m, num_groups, self.group_size) * scales.unsqueeze(-1)).reshape(
+                        m, self.embedding_dim
+                    )
+                    return deq.to(dtype=self.output_dtype)
+                if w.dtype == torch.float8_e4m3fn:
+                    lut = self._get_fp8_lut()
+                    raw = w.view(torch.uint8).index_select(0, local_ids).to(dtype=torch.int64)
+                    return lut[raw]
                 if w.element_size() == 2:
-                    gathered = w.view(torch.int16).index_select(0, local).view(w.dtype)
+                    gathered_t = w.view(torch.int16).index_select(0, local_ids).view(w.dtype)
                 else:
-                    gathered = w.index_select(0, local)
-                if gathered.dtype != self.output_dtype:
-                    gathered = gathered.to(dtype=self.output_dtype)
+                    gathered_t = w.index_select(0, local_ids)
+                if gathered_t.dtype != self.output_dtype:
+                    gathered_t = gathered_t.to(dtype=self.output_dtype)
+                return gathered_t
 
-            if not bool(owned.all()):
-                gathered = torch.where(owned.unsqueeze(-1), gathered, torch.zeros_like(gathered))
+            if all_owned:
+                out_cpu.copy_(_gather_local(flat_ids_cpu - self.vocab_start))
+                return
 
+            if self._skip_unowned_enabled():
+                out_cpu.zero_()
+                owned_idx = torch.nonzero(owned, as_tuple=False).squeeze(-1)
+                if int(owned_idx.numel()) > 0:
+                    local_owned = flat_ids_cpu.index_select(0, owned_idx) - self.vocab_start
+                    out_cpu.index_copy_(0, owned_idx, _gather_local(local_owned))
+                return
+
+            local = torch.where(owned, flat_ids_cpu - self.vocab_start, torch.zeros_like(flat_ids_cpu))
+            gathered = _gather_local(local)
+            gathered = torch.where(owned.unsqueeze(-1), gathered, torch.zeros_like(gathered))
             out_cpu.copy_(gathered)
 
     def lookup(self, input_ids: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:

@@ -60,6 +60,55 @@ def _is_enabled() -> bool:
     return os.getenv("QWEN4_MOE_GDN_ASCENDC", "1") == "1"
 
 
+def _is_moe_shared_cube_enabled() -> bool:
+    return os.getenv("QWEN4_MOE_SHARED_CUBE", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _get_moe_shared_cube_max_t() -> int:
+    try:
+        return max(0, int(os.getenv("QWEN4_MOE_SHARED_CUBE_MAX_T", "2")))
+    except ValueError:
+        return 2
+
+
+def _is_moe_shared_overlap_enabled() -> bool:
+    return os.getenv("QWEN4_MOE_SHARED_OVERLAP", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _is_gdn_merge_ba_enabled() -> bool:
+    # Default 0: INT8 quantization on GDN gating projection in_proj_ba (16 ch across
+    # 30 recurrent layers) shifts tool-calling Token-0 logprobs by +2.71 nats on
+    # smoke_test_qwen4.py deploy_service (reverted per accuracy gate; toggleable via =1).
+    return os.getenv("QWEN4_GDN_MERGE_BA", "0").strip().lower() not in ("0", "false", "off", "no")
+
+
+_SHARED_AUX_STREAMS: dict[int, Any] = {}
+
+
+def _get_shared_overlap_events(runner: Any) -> tuple[Any, Any]:
+    evs = getattr(runner, "_qwen4_shared_overlap_events", None)
+    if evs is None:
+        evs = (torch.npu.Event(), torch.npu.Event())
+        runner._qwen4_shared_overlap_events = evs
+    return evs
+
+
+def _get_shared_aux_stream(device: torch.device) -> Any:
+    dev_idx = device.index if device.index is not None else int(torch.npu.current_device())
+    s = _SHARED_AUX_STREAMS.get(dev_idx)
+    if s is None:
+        try:
+            from vllm_ascend.utils import shared_experts_calculation_stream
+
+            s = shared_experts_calculation_stream()
+        except Exception:
+            s = None
+        if s is None:
+            s = torch.npu.Stream(device=device)
+        _SHARED_AUX_STREAMS[dev_idx] = s
+    return s
+
+
 def _find_lib_path() -> str | None:
     env_path = os.getenv("QWEN4_MOE_GDN_LIB", "")
     here = os.path.dirname(os.path.abspath(__file__))
@@ -108,6 +157,13 @@ def get_moe_gdn_lib() -> ctypes.CDLL | None:
             ctypes.c_float,
         ]
         lib.launch_gdn_post_conv_prep_fp16.restype = ctypes.c_int
+
+        if hasattr(lib, "launch_gdn_post_conv_prep_strided_fp16"):
+            lib.launch_gdn_post_conv_prep_strided_fp16.argtypes = [
+                *lib.launch_gdn_post_conv_prep_fp16.argtypes,
+                ctypes.c_uint32,
+            ]
+            lib.launch_gdn_post_conv_prep_strided_fp16.restype = ctypes.c_int
 
         lib.launch_gdn_rmsnorm_gated_fp16.argtypes = [
             ctypes.c_void_p,
@@ -162,6 +218,39 @@ def get_moe_gdn_lib() -> ctypes.CDLL | None:
         ]
         lib.launch_moe_unpermute_shared_add_fp16.restype = ctypes.c_int
 
+        if hasattr(lib, "launch_moe_shared_gate_up_silu_w8a8_cube"):
+            lib.launch_moe_shared_gate_up_silu_w8a8_cube.argtypes = [
+                ctypes.c_void_p,  # stream
+                ctypes.c_void_p,  # x
+                ctypes.c_void_p,  # w_gate_up_nz
+                ctypes.c_void_p,  # w_gate_up_scale
+                ctypes.c_void_p,  # act_out
+                ctypes.c_uint32,  # num_tokens
+                ctypes.c_uint32,  # hidden_size
+                ctypes.c_uint32,  # inter_size
+            ]
+            lib.launch_moe_shared_gate_up_silu_w8a8_cube.restype = ctypes.c_int
+
+        if hasattr(lib, "launch_moe_shared_down_unpermute_add_w8a8_cube"):
+            lib.launch_moe_shared_down_unpermute_add_w8a8_cube.argtypes = [
+                ctypes.c_void_p,  # stream
+                ctypes.c_void_p,  # act_in
+                ctypes.c_void_p,  # w_down_nz
+                ctypes.c_void_p,  # w_down_scale
+                ctypes.c_void_p,  # gmm2_out
+                ctypes.c_void_p,  # expanded_row_idx
+                ctypes.c_void_p,  # topk_weights
+                ctypes.c_void_p,  # x
+                ctypes.c_void_p,  # w_shared_gate
+                ctypes.c_void_p,  # out
+                ctypes.c_uint32,  # num_tokens
+                ctypes.c_uint32,  # inter_size
+                ctypes.c_uint32,  # hidden_size
+                ctypes.c_uint32,  # top_k
+                ctypes.c_uint32,  # has_shared_gate
+            ]
+            lib.launch_moe_shared_down_unpermute_add_w8a8_cube.restype = ctypes.c_int
+
         lib.launch_ple_gate_fp16.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -179,6 +268,33 @@ def get_moe_gdn_lib() -> ctypes.CDLL | None:
             ctypes.c_float,
         ]
         lib.launch_ple_gate_fp16.restype = ctypes.c_int
+
+        if hasattr(lib, "launch_ple_conv_spec_fp16"):
+            lib.launch_ple_conv_spec_fp16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_int64,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+            ]
+            lib.launch_ple_conv_spec_fp16.restype = ctypes.c_int
 
         logger.info("Loaded native Ascend C++ MoE/GDN/PLE library: %s", path)
         return lib
@@ -236,6 +352,7 @@ def gdn_post_conv_prep_ascendc(
     eps: float = 1e-6,
     softplus_beta: float = 1.0,
     softplus_threshold: float = 20.0,
+    ba_row_stride: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     lib = get_moe_gdn_lib()
     assert lib is not None
@@ -248,26 +365,49 @@ def gdn_post_conv_prep_ascendc(
     beta_aligned = ((T * num_v_heads + 15) // 16) * 16
     beta_buf = torch.empty((beta_aligned,), dtype=torch.float16, device=device)
     stream = torch.npu.current_stream().npu_stream
-    rc = lib.launch_gdn_post_conv_prep_fp16(
-        stream,
-        mixed_qkv.data_ptr(),
-        ba.data_ptr(),
-        neg_exp_a.data_ptr(),
-        dt_bias.data_ptr(),
-        q_out.data_ptr(),
-        k_out.data_ptr(),
-        v_out.data_ptr(),
-        g_out.data_ptr(),
-        beta_buf.data_ptr(),
-        T,
-        num_k_heads,
-        num_v_heads,
-        head_dim,
-        beta_aligned,
-        float(eps),
-        float(softplus_beta),
-        float(softplus_threshold),
-    )
+    if ba_row_stride > 0 and hasattr(lib, "launch_gdn_post_conv_prep_strided_fp16"):
+        rc = lib.launch_gdn_post_conv_prep_strided_fp16(
+            stream,
+            mixed_qkv.data_ptr(),
+            ba.data_ptr(),
+            neg_exp_a.data_ptr(),
+            dt_bias.data_ptr(),
+            q_out.data_ptr(),
+            k_out.data_ptr(),
+            v_out.data_ptr(),
+            g_out.data_ptr(),
+            beta_buf.data_ptr(),
+            T,
+            num_k_heads,
+            num_v_heads,
+            head_dim,
+            beta_aligned,
+            float(eps),
+            float(softplus_beta),
+            float(softplus_threshold),
+            int(ba_row_stride),
+        )
+    else:
+        rc = lib.launch_gdn_post_conv_prep_fp16(
+            stream,
+            mixed_qkv.data_ptr(),
+            ba.data_ptr(),
+            neg_exp_a.data_ptr(),
+            dt_bias.data_ptr(),
+            q_out.data_ptr(),
+            k_out.data_ptr(),
+            v_out.data_ptr(),
+            g_out.data_ptr(),
+            beta_buf.data_ptr(),
+            T,
+            num_k_heads,
+            num_v_heads,
+            head_dim,
+            beta_aligned,
+            float(eps),
+            float(softplus_beta),
+            float(softplus_threshold),
+        )
     if rc != 0:
         raise RuntimeError(f"launch_gdn_post_conv_prep_fp16 failed with rc={rc}")
     return q_out, k_out, v_out, g_out, beta_buf[: T * num_v_heads].view(T, num_v_heads)
@@ -420,6 +560,103 @@ def moe_unpermute_shared_add_ascendc(
     return out
 
 
+def moe_shared_gate_up_silu_w8a8_cube_ascendc(
+    x: torch.Tensor,
+    w_gate_up_nz: torch.Tensor,
+    w_gate_up_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Kernel 1 of fused Ascend C++ Cube W8A8 shared_expert: dynamic_quant + gate_up + SiLU*mul."""
+    lib = get_moe_gdn_lib()
+    assert lib is not None
+    T = int(x.shape[0])
+    H = int(x.shape[1])
+    I = int(w_gate_up_scale.shape[0]) // 2
+    x_c = x if x.is_contiguous() else x.contiguous()
+    act_buf = torch.empty((T, I), dtype=torch.float16, device=x.device)
+    stream = torch.npu.current_stream().npu_stream
+    rc1 = lib.launch_moe_shared_gate_up_silu_w8a8_cube(
+        stream,
+        x_c.data_ptr(),
+        w_gate_up_nz.data_ptr(),
+        w_gate_up_scale.data_ptr(),
+        act_buf.data_ptr(),
+        T,
+        H,
+        I,
+    )
+    if rc1 != 0:
+        raise RuntimeError(f"launch_moe_shared_gate_up_silu_w8a8_cube failed with rc={rc1}")
+    return act_buf
+
+
+def moe_shared_down_unpermute_add_w8a8_cube_ascendc(
+    act_buf: torch.Tensor,
+    w_down_nz: torch.Tensor,
+    w_down_scale: torch.Tensor,
+    gmm2_out: torch.Tensor,
+    expanded_row_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    x: torch.Tensor | None = None,
+    w_shared_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Kernel 2 of fused Ascend C++ Cube W8A8 shared_expert: down_proj + gate + routed unpermute/add."""
+    lib = get_moe_gdn_lib()
+    assert lib is not None
+    T, K = int(topk_weights.shape[0]), int(topk_weights.shape[1])
+    I = int(act_buf.shape[1])
+    H = int(w_down_scale.shape[0])
+    g2_c = gmm2_out if gmm2_out.is_contiguous() else gmm2_out.contiguous()
+    has_gate = 1 if (w_shared_gate is not None and x is not None) else 0
+    x_c = (x if x.is_contiguous() else x.contiguous()) if has_gate and x is not None else None
+    out = torch.empty((T, H), dtype=torch.float16, device=act_buf.device)
+    stream = torch.npu.current_stream().npu_stream
+    rc2 = lib.launch_moe_shared_down_unpermute_add_w8a8_cube(
+        stream,
+        act_buf.data_ptr(),
+        w_down_nz.data_ptr(),
+        w_down_scale.data_ptr(),
+        g2_c.data_ptr(),
+        expanded_row_idx.data_ptr(),
+        topk_weights.data_ptr(),
+        x_c.data_ptr() if x_c is not None else 0,
+        w_shared_gate.data_ptr() if w_shared_gate is not None else 0,
+        out.data_ptr(),
+        T,
+        I,
+        H,
+        K,
+        has_gate,
+    )
+    if rc2 != 0:
+        raise RuntimeError(f"launch_moe_shared_down_unpermute_add_w8a8_cube failed with rc={rc2}")
+    return out
+
+
+def moe_shared_w8a8_cube_unpermute_add_ascendc(
+    x: torch.Tensor,
+    w_gate_up_nz: torch.Tensor,
+    w_gate_up_scale: torch.Tensor,
+    w_down_nz: torch.Tensor,
+    w_down_scale: torch.Tensor,
+    gmm2_out: torch.Tensor,
+    expanded_row_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w_shared_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """2-kernel Fused Ascend C++ Cube W8A8 shared_expert + gate + routed unpermute/add."""
+    act_buf = moe_shared_gate_up_silu_w8a8_cube_ascendc(x, w_gate_up_nz, w_gate_up_scale)
+    return moe_shared_down_unpermute_add_w8a8_cube_ascendc(
+        act_buf,
+        w_down_nz,
+        w_down_scale,
+        gmm2_out,
+        expanded_row_idx,
+        topk_weights,
+        x,
+        w_shared_gate,
+    )
+
+
 def ple_gate_ascendc(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -481,6 +718,149 @@ def ple_gate_ascendc(
     if rc != 0:
         return None
     return gated, normed
+
+
+_PLE_CONV_WT_CACHE: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+
+
+def ple_conv_spec_ascendc(
+    inputs: torch.Tensor,
+    residual: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weights: torch.Tensor,
+    state_indices: torch.Tensor,
+    outer_residual: torch.Tensor | None,
+    *,
+    dilation: int,
+    query_start_loc: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    spec_query_len: int = 1,
+    token_indices: torch.Tensor | None = None,
+    null_block_id: int = 0,
+) -> bool:
+    """Fast Ascend C++ PLE speculative short-conv; returns True if executed."""
+    lib = get_moe_gdn_lib()
+    if lib is None or not hasattr(lib, "launch_ple_conv_spec_fp16"):
+        return False
+    if (
+        inputs.device.type != "npu"
+        or inputs.dtype != torch.float16
+        or residual.dtype != torch.float16
+        or conv_state.dtype != torch.float16
+        or residual.device != inputs.device
+        or conv_state.device != inputs.device
+        or inputs.ndim != 2
+        or residual.shape != inputs.shape
+        or conv_state.ndim != 3
+        or conv_weights.ndim != 2
+        or state_indices.ndim != 1
+        or query_start_loc.ndim != 1
+        or num_accepted_tokens.ndim != 1
+        or (token_indices is not None and token_indices.ndim != 1)
+        or not residual.is_contiguous()
+        or not conv_state.is_contiguous()
+    ):
+        return False
+    if outer_residual is not None and (
+        outer_residual.device != inputs.device
+        or outer_residual.dtype != torch.float16
+        or outer_residual.shape != inputs.shape
+    ):
+        return False
+
+    C = int(inputs.shape[1])
+    total_phys = int(inputs.shape[0])
+    T = int(token_indices.numel()) if token_indices is not None else total_phys
+    K = int(conv_weights.shape[1])
+    num_reqs = int(state_indices.numel())
+    if T == 0 or num_reqs == 0:
+        return True
+    if (
+        int(conv_weights.shape[0]) != C
+        or int(query_start_loc.shape[0]) < num_reqs + 1
+        or int(num_accepted_tokens.shape[0]) < num_reqs
+    ):
+        return False
+    state_len = (K - 1) * int(dilation)
+    state_width = state_len + int(spec_query_len) - 1
+    if (
+        C == 0
+        or (C % 16) != 0
+        or K == 0
+        or K > 8
+        or int(dilation) <= 0
+        or int(spec_query_len) <= 0
+        or state_width > 16
+        or int(conv_state.shape[1]) < state_width
+        or int(conv_state.shape[2]) != C
+        or (int(residual.data_ptr()) & 31) != 0
+        or (int(conv_state.data_ptr()) & 31) != 0
+    ):
+        return False
+
+    if inputs.data_ptr() == residual.data_ptr():
+        in_c = inputs.clone()
+    elif inputs.is_contiguous() and (int(inputs.data_ptr()) & 31) == 0:
+        in_c = inputs
+    else:
+        in_c = inputs.contiguous()
+    if (int(in_c.data_ptr()) & 31) != 0:
+        return False
+
+    outer_c = None
+    if outer_residual is not None:
+        if outer_residual.data_ptr() == residual.data_ptr():
+            outer_c = outer_residual.clone()
+        elif outer_residual.is_contiguous() and (int(outer_residual.data_ptr()) & 31) == 0:
+            outer_c = outer_residual
+        else:
+            outer_c = outer_residual.contiguous()
+        if (int(outer_c.data_ptr()) & 31) != 0:
+            return False
+
+    dev = inputs.device
+    w_key = (id(conv_weights), int(getattr(conv_weights, "_version", -1)), dev)
+    w_t = _PLE_CONV_WT_CACHE.get(w_key)
+    if w_t is None:
+        w_t = conv_weights.detach().transpose(0, 1).to(device=dev, dtype=torch.float16).contiguous()
+        if not _is_npu_capturing(dev):
+            if len(_PLE_CONV_WT_CACHE) >= 32:
+                _PLE_CONV_WT_CACHE.clear()
+            _PLE_CONV_WT_CACHE[w_key] = w_t
+    if (int(w_t.data_ptr()) & 31) != 0:
+        return False
+
+    sid_c = state_indices.to(device=dev, dtype=torch.int64).contiguous()
+    qsl_c = query_start_loc.to(device=dev, dtype=torch.int64).contiguous()
+    acc_c = num_accepted_tokens[:num_reqs].to(device=dev, dtype=torch.int64).contiguous()
+    tok_c = token_indices.to(device=dev, dtype=torch.int64).contiguous() if token_indices is not None else None
+
+    stream = int(torch.npu.current_stream().npu_stream)
+    rc = lib.launch_ple_conv_spec_fp16(
+        stream,
+        int(in_c.data_ptr()),
+        int(residual.data_ptr()),
+        int(conv_state.data_ptr()),
+        int(w_t.data_ptr()),
+        int(sid_c.data_ptr()),
+        int(outer_c.data_ptr()) if outer_c is not None else 0,
+        int(qsl_c.data_ptr()),
+        int(acc_c.data_ptr()),
+        int(tok_c.data_ptr()) if tok_c is not None else 0,
+        int(T),
+        int(total_phys),
+        int(num_reqs),
+        int(C),
+        int(K),
+        int(dilation),
+        int(spec_query_len),
+        int(conv_state.shape[0]),
+        int(conv_state.shape[1]),
+        int(null_block_id),
+        1 if outer_c is not None else 0,
+        1 if tok_c is not None else 0,
+    )
+    return rc == 0
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +951,30 @@ def _register_custom_ops_if_vllm_available() -> None:
             tags=(torch.Tag.needs_fixed_stride_order,),
         )
 
+    if not hasattr(torch.ops.vllm, "qwen4_gdn_w8a8_linear_310p"):
+        def _gdn_w8a8_linear_op(
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            weight_scale: torch.Tensor,
+        ) -> torch.Tensor:
+            return _gdn_w8a8_linear_impl(x, weight, weight_scale)
+
+        def _gdn_w8a8_linear_fake(
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            weight_scale: torch.Tensor,
+        ) -> torch.Tensor:
+            del weight
+            return x.new_empty((*x.shape[:-1], weight_scale.shape[0]))
+
+        direct_register_custom_op(
+            op_name="qwen4_gdn_w8a8_linear_310p",
+            op_func=_gdn_w8a8_linear_op,
+            fake_impl=_gdn_w8a8_linear_fake,
+            mutates_args=[],
+            dispatch_key="PrivateUse1",
+        )
+
 
 # ---------------------------------------------------------------------------
 # 1. GDN Runtime Patch (30 layers/step): step-cached meta + C++ post-conv prep
@@ -624,23 +1028,24 @@ def _get_or_cache_gdn_params(layer: Any) -> tuple[torch.Tensor, torch.Tensor, to
     return neg_exp_a, dt_bias_f, conv_w_t
 
 
-def _pack_ba_zero_copy(b: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+def _pack_ba_zero_copy(b: torch.Tensor, a: torch.Tensor) -> tuple[torch.Tensor, int]:
     Hv = int(b.shape[-1])
     if (
         b.dtype == torch.float16
         and a.dtype == torch.float16
         and b.ndim == 2
         and a.ndim == 2
-        and b.stride(0) == 2 * Hv
         and b.stride(1) == 1
-        and a.stride(0) == 2 * Hv
         and a.stride(1) == 1
+        and b.stride(0) == a.stride(0)
+        and b.stride(0) >= 2 * Hv
         and b.untyped_storage().data_ptr() == a.untyped_storage().data_ptr()
         and a.storage_offset() == b.storage_offset() + Hv
     ):
-        # Zero-copy view of the underlying contiguous [T, 2*Hv] ba tensor!
-        return b
-    return torch.cat((b.to(torch.float16), a.to(torch.float16)), dim=-1).contiguous()
+        # Zero-copy view of contiguous [T, 2*Hv] OR strided merged [T, 3088] ba slice!
+        stride0 = int(b.stride(0))
+        return b, (0 if stride0 == 2 * Hv else stride0)
+    return torch.cat((b.to(torch.float16), a.to(torch.float16)), dim=-1).contiguous(), 0
 
 
 def _get_cached_rgdr_meta(
@@ -765,9 +1170,9 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
                 pad_slot_id=PAD_SLOT_ID,
                 run_mode=1,
             )
-            ba_in = _pack_ba_zero_copy(b[:num_actual_tokens], a[:num_actual_tokens])
+            ba_in, ba_stride = _pack_ba_zero_copy(b[:num_actual_tokens], a[:num_actual_tokens])
             q_in, k_in, v_in, g_in, beta_in = gdn_post_conv_prep_ascendc(
-                mq, ba_in, neg_exp_a, dt_bias_f, num_k_heads, num_v_heads, head_dim
+                mq, ba_in, neg_exp_a, dt_bias_f, num_k_heads, num_v_heads, head_dim, ba_row_stride=ba_stride
             )
             fs, asl, ac = _get_cached_rgdr_meta(
                 step_cache,
@@ -806,9 +1211,9 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
                 pad_slot_id=PAD_SLOT_ID,
                 run_mode=1,
             )
-            ba_in = _pack_ba_zero_copy(b[:num_decodes], a[:num_decodes])
+            ba_in, ba_stride = _pack_ba_zero_copy(b[:num_decodes], a[:num_decodes])
             q_in, k_in, v_in, g_in, beta_in = gdn_post_conv_prep_ascendc(
-                mq, ba_in, neg_exp_a, dt_bias_f, num_k_heads, num_v_heads, head_dim
+                mq, ba_in, neg_exp_a, dt_bias_f, num_k_heads, num_v_heads, head_dim, ba_row_stride=ba_stride
             )
             fs, asl, ac = _get_cached_rgdr_meta(
                 step_cache,
@@ -845,12 +1250,16 @@ def _patch_310p_layernorm_module(ln_mod: types.ModuleType) -> None:
         return
 
     _register_custom_ops_if_vllm_available()
+    has_lib = get_moe_gdn_lib() is not None
+    has_op = hasattr(torch.ops.vllm, "qwen4_gdn_rmsnorm_gated_310p")
     orig_forward_oot = cls.forward_oot
 
     @functools.wraps(orig_forward_oot)
     def _forward_oot_ascendc(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         if (
-            z is not None
+            has_lib
+            and has_op
+            and z is not None
             and self.group_size is None
             and self.norm_before_gate
             and x.device.type == "npu"
@@ -859,8 +1268,6 @@ def _patch_310p_layernorm_module(ln_mod: types.ModuleType) -> None:
             and x.ndim in (2, 3)
             and (int(x.shape[-1]) % 16 == 0)
             and self.activation in ("sigmoid", "silu", "swish")
-            and get_moe_gdn_lib() is not None
-            and hasattr(torch.ops.vllm, "qwen4_gdn_rmsnorm_gated_310p")
         ):
             act_mode = 0 if self.activation == "sigmoid" else 1
             return torch.ops.vllm.qwen4_gdn_rmsnorm_gated_310p(x, z, self.weight, float(self.eps), act_mode)
@@ -895,6 +1302,343 @@ def _get_cached_shared_gate_nd(runner: Any, sh_layer: Any) -> torch.Tensor | Non
     if not _is_npu_capturing(w_nd.device):
         runner._qwen4_shared_gate_nd = w_nd
     return w_nd
+
+
+def _can_use_fused_shared_cube(sh_layer: Any, sh_in: torch.Tensor) -> bool:
+    if not _is_moe_shared_cube_enabled():
+        return False
+    lib = get_moe_gdn_lib()
+    if (
+        lib is None
+        or not hasattr(lib, "launch_moe_shared_gate_up_silu_w8a8_cube")
+        or not hasattr(lib, "launch_moe_shared_down_unpermute_add_w8a8_cube")
+    ):
+        return False
+    if sh_in.device.type != "npu" or sh_in.dtype != torch.float16 or sh_in.ndim != 2:
+        return False
+    T, H = int(sh_in.shape[0]), int(sh_in.shape[1])
+    max_cube_t = min(_MAX_FUSED_MOE_TOKENS, _get_moe_shared_cube_max_t())
+    if T <= 0 or T > max_cube_t or (H % 128) != 0 or H > 4096:
+        return False
+
+    cached = getattr(sh_layer, "_qwen4_shared_cube_eligible", None)
+    if cached is not None:
+        return bool(cached)
+
+    gu = getattr(sh_layer, "gate_up_proj", None)
+    dn = getattr(sh_layer, "down_proj", None)
+    act_fn = getattr(sh_layer, "act_fn", None)
+    ok = False
+    if (
+        gu is not None
+        and dn is not None
+        and getattr(gu, "bias", None) is None
+        and getattr(dn, "bias", None) is None
+        and not getattr(dn, "reduce_results", False)
+        and type(act_fn).__name__ == "SiluAndMul"
+    ):
+        gu_w = getattr(gu, "weight", None)
+        gu_s = getattr(gu, "_w8a8_310p_scale", None)
+        dn_w = getattr(dn, "weight", None)
+        dn_s = getattr(dn, "_w8a8_310p_scale", None)
+        if (
+            isinstance(gu_w, torch.Tensor)
+            and isinstance(gu_s, torch.Tensor)
+            and isinstance(dn_w, torch.Tensor)
+            and isinstance(dn_s, torch.Tensor)
+            and gu_w.dtype == torch.int8
+            and dn_w.dtype == torch.int8
+            and gu_s.dtype == torch.float32
+            and dn_s.dtype == torch.float32
+            and gu_w.ndim == 2
+            and dn_w.ndim == 2
+        ):
+            two_i = int(gu_s.shape[0])
+            inter = two_i // 2
+            if (
+                (two_i % 64) == 0
+                and 32 <= inter <= 256
+                and int(dn_s.shape[0]) == H
+                and int(gu_w.shape[0]) == H
+                and int(gu_w.shape[1]) == two_i
+                and int(dn_w.shape[0]) == inter
+                and int(dn_w.shape[1]) == H
+                and torch_npu is not None
+                and int(torch_npu.get_npu_format(gu_w)) not in (0, 2)
+                and int(torch_npu.get_npu_format(dn_w)) not in (0, 2)
+            ):
+                ok = True
+
+    if not _is_npu_capturing(sh_in.device):
+        sh_layer._qwen4_shared_cube_eligible = ok
+    return ok
+
+
+def _gdn_w8a8_linear_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    assert torch_npu is not None
+    orig_ndim = x.ndim
+    x_2d = x.reshape(-1, x.shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    qx, x_scale = torch_npu.npu_dynamic_quant(x_2d)
+    out = torch_npu.npu_quant_matmul(
+        qx,
+        weight,
+        weight_scale,
+        pertoken_scale=x_scale,
+        bias=None,
+        output_dtype=x.dtype,
+    )
+    if orig_ndim != 2:
+        out = out.reshape(*x.shape[:-1], -1)
+    return out
+
+
+def _extract_or_quantize_gdn_w8a8_nd_310p(mod: Any) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if torch_npu is None:
+        return None
+    w = getattr(mod, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.device.type != "npu":
+        return None
+    if getattr(mod, "bias", None) is not None:
+        return None
+    with torch.no_grad():
+        if w.dtype == torch.int8:
+            scale = getattr(mod, "_w8a8_310p_scale", None)
+            if not isinstance(scale, torch.Tensor) or scale.ndim != 1:
+                return None
+            w_nd = torch_npu.npu_format_cast(w.data.transpose(0, 1), 2).contiguous()
+            if int(w_nd.shape[0]) != int(scale.shape[0]):
+                w_nd.zero_()
+                del w_nd
+                return None
+            return w_nd, scale.detach().to(torch.float32).contiguous()
+        if w.dtype != torch.float16:
+            return None
+        w_nd = torch_npu.npu_format_cast(w.data, 2)
+        w_f32 = w_nd.float()
+        max_abs = w_f32.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
+        scale = (max_abs / 127.0).to(torch.float32).squeeze(1).contiguous()
+        w_i8 = torch.round(w_f32 / scale.unsqueeze(1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
+        w_f32.zero_()
+        max_abs.zero_()
+        if w_nd is not w.data:
+            w_nd.zero_()
+        del w_f32, max_abs, w_nd
+        return w_i8, scale
+
+
+def merge_gdn_qkvz_ba_w8a8_310p(gdn_mod: Any) -> bool:
+    """Merge GDN ``in_proj_qkvz`` + ``in_proj_ba`` into ONE W8A8 FRACTAL_NZ matmul (#24540)."""
+    if getattr(gdn_mod, "_qwen4_merged_qkvz_ba_active", False):
+        return False
+    if getattr(gdn_mod, "gqa_interleaved_layout", True):
+        return False
+    p_qkvz = getattr(gdn_mod, "in_proj_qkvz", None)
+    p_ba = getattr(gdn_mod, "in_proj_ba", None)
+    if p_qkvz is None or p_ba is None or torch_npu is None:
+        return False
+
+    try:
+        from vllm_ascend.utils import maybe_trans_nz
+    except Exception:
+        return False
+
+    _register_custom_ops_if_vllm_available()
+
+    pair_qkvz = _extract_or_quantize_gdn_w8a8_nd_310p(p_qkvz)
+    if pair_qkvz is None:
+        return False
+    pair_ba = _extract_or_quantize_gdn_w8a8_nd_310p(p_ba)
+    if pair_ba is None:
+        pair_qkvz[0].zero_()
+        del pair_qkvz
+        return False
+
+    w_qkvz_i8, s_qkvz = pair_qkvz
+    w_ba_i8, s_ba = pair_ba
+    qkvz_out, in_qkvz = int(w_qkvz_i8.shape[0]), int(w_qkvz_i8.shape[1])
+    ba_out, in_ba = int(w_ba_i8.shape[0]), int(w_ba_i8.shape[1])
+    if (
+        in_qkvz != in_ba
+        or in_qkvz <= 1
+        or (in_qkvz % 32) != 0
+        or qkvz_out <= 1
+        or ba_out <= 1
+        or ((qkvz_out + ba_out) % 16) != 0
+    ):
+        w_qkvz_i8.zero_()
+        w_ba_i8.zero_()
+        del w_qkvz_i8, w_ba_i8
+        return False
+
+    with torch.no_grad():
+        w_merged_i8 = torch.cat((w_qkvz_i8, w_ba_i8), dim=0).contiguous()
+        w_merged_nz = maybe_trans_nz(w_merged_i8)
+        ok_nz = int(torch_npu.get_npu_format(w_merged_nz)) not in (0, 2)
+        w_merged_nz_t = w_merged_nz.transpose(0, 1) if ok_nz else None
+        s_merged = torch.cat((s_qkvz, s_ba), dim=0).contiguous()
+
+        w_qkvz_i8.zero_()
+        w_ba_i8.zero_()
+        if w_merged_i8 is not w_merged_nz:
+            w_merged_i8.zero_()
+        del w_qkvz_i8, w_ba_i8, w_merged_i8
+
+        if not ok_nz or w_merged_nz_t is None:
+            return False
+
+        old_tensors: list[torch.Tensor] = []
+        for sub in (p_qkvz, p_ba):
+            for attr in ("weight", "weight_nz"):
+                t = getattr(sub, attr, None)
+                if isinstance(t, torch.Tensor) and t.device.type == "npu":
+                    old_tensors.append(t.data)
+
+        dev = w_merged_nz_t.device
+        p_qkvz.weight = torch.nn.Parameter(torch.zeros((1, 1), dtype=torch.int8, device=dev), requires_grad=False)
+        p_ba.weight = torch.nn.Parameter(torch.zeros((1, 1), dtype=torch.int8, device=dev), requires_grad=False)
+        for sub in (p_qkvz, p_ba):
+            if hasattr(sub, "weight_nz"):
+                delattr(sub, "weight_nz")
+        for t in old_tensors:
+            try:
+                t.zero_()
+            except Exception:
+                pass
+        del old_tensors
+
+    gdn_mod.register_buffer("_qwen4_merged_qkvz_ba_w", w_merged_nz_t, persistent=False)
+    gdn_mod.register_buffer("_qwen4_merged_qkvz_ba_scale", s_merged, persistent=False)
+    gdn_mod._qwen4_merged_qkvz_out_dim = qkvz_out
+    gdn_mod._qwen4_merged_ba_out_dim = ba_out
+    gdn_mod._qwen4_merged_qkvz_ba_active = True
+    return True
+
+
+def _apply_gdn_merged_proj_to_model(model: Any) -> int:
+    if not _is_gdn_merge_ba_enabled():
+        return 0
+    merged = 0
+    for _, module in model.named_modules():
+        if hasattr(module, "in_proj_qkvz") and hasattr(module, "in_proj_ba"):
+            if merge_gdn_qkvz_ba_w8a8_310p(module):
+                merged += 1
+    if merged > 0:
+        torch.npu.empty_cache()
+    return merged
+
+
+def _patch_qwen_gdn_merged_forward(gdn_linear_mod: types.ModuleType) -> None:
+    cls = getattr(gdn_linear_mod, "QwenGatedDeltaNetAttention", None)
+    if cls is None or cls.__dict__.get("_qwen4_gdn_merge_ba_patched", False):
+        return
+
+    _register_custom_ops_if_vllm_available()
+    orig_forward = cls.forward
+    orig_forward_cuda = cls.forward_cuda
+    _encode_layer_name = getattr(gdn_linear_mod, "_encode_layer_name")
+
+    @functools.wraps(orig_forward_cuda)
+    def _forward_cuda_merged_310p(self, hidden_states: torch.Tensor, qkvz_input: Any = None) -> torch.Tensor:
+        if (
+            getattr(self, "_qwen4_merged_qkvz_ba_active", False)
+            and qkvz_input is None
+            and not self.gqa_interleaved_layout
+            and not (
+                self.enable_fused_gdn_spec_decode
+                and hidden_states.dtype == torch.bfloat16
+                and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
+            )
+        ):
+            num_tokens = hidden_states.size(0)
+            op_lin = getattr(getattr(torch.ops, "vllm", None), "qwen4_gdn_w8a8_linear_310p", None)
+            if op_lin is not None:
+                qkvz_ba = op_lin(hidden_states, self._qwen4_merged_qkvz_ba_w, self._qwen4_merged_qkvz_ba_scale)
+            else:
+                qkvz_ba = _gdn_w8a8_linear_impl(
+                    hidden_states, self._qwen4_merged_qkvz_ba_w, self._qwen4_merged_qkvz_ba_scale
+                )
+            qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
+            z_size = self.value_dim // self.tp_size
+            ba_size = int(self._qwen4_merged_ba_out_dim)
+            mixed_qkv, z, ba = qkvz_ba.split([qkv_size, z_size, ba_size], dim=-1)
+            if self._fused_gdn_gated_rms_norm is None:
+                z = z.view(num_tokens, -1, self.head_v_dim)
+            b, a = self.split_ba(ba)
+
+            core_attn_out = torch.empty(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            torch.ops.vllm.qwen_gdn_attention_core(
+                mixed_qkv,
+                b,
+                a,
+                core_attn_out,
+                layer_name=_encode_layer_name(self.prefix),
+            )
+            if self._fused_gdn_gated_rms_norm is not None:
+                out2d = core_attn_out.view(num_tokens, -1)
+                out_proj_input = self._fused_gdn_gated_rms_norm(
+                    x=out2d,
+                    z=z,
+                    weight=self.norm.weight,
+                    out=out2d,
+                    out_proj=self.out_proj,
+                    eps=self.norm.eps,
+                    num_v_heads=self.num_v_heads // self.tp_size,
+                    head_v_dim=self.head_v_dim,
+                    norm_before_gate=self.norm.norm_before_gate,
+                    activation=self.norm.activation,
+                )
+                output, _ = self.out_proj(out_proj_input)
+                return output
+            return self._output_projection(core_attn_out, z)
+        return orig_forward_cuda(self, hidden_states, qkvz_input=qkvz_input)
+
+    @functools.wraps(orig_forward)
+    def _forward_merged_310p(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_qwen4_merged_qkvz_ba_active", False):
+            return _forward_cuda_merged_310p(self, hidden_states)
+        return orig_forward(self, hidden_states)
+
+    cls.forward_cuda = _forward_cuda_merged_310p
+    cls.forward = _forward_merged_310p
+    cls._qwen4_gdn_merge_ba_patched = True
+    logger.info("Patched QwenGatedDeltaNetAttention with merged W8A8 in_proj_qkvz+in_proj_ba support.")
+
+
+def _patch_model_gdn_merge(model_mod: types.ModuleType) -> None:
+    if not _is_gdn_merge_ba_enabled():
+        return
+    for cls_name in ("AscendQwen4ExpModel", "AscendQwen4ExpForConditionalGeneration", "AscendQwen4ExpForCausalLM"):
+        cls = getattr(model_mod, cls_name, None)
+        if cls is None or getattr(cls, "_qwen4_310p_gdn_merge_patched", False):
+            continue
+        orig_proc = getattr(cls, "process_weights_after_loading", None)
+
+        def _make_gdn_hook(orig):
+            def _proc_gdn_merge(self, *args, **kwargs):
+                res = orig(self, *args, **kwargs) if callable(orig) else None
+                n = _apply_gdn_merged_proj_to_model(self)
+                if n > 0:
+                    print(
+                        f"[moe_gdn_310p] Merged in_proj_qkvz + in_proj_ba into W8A8 FRACTAL_NZ on "
+                        f"{n} GDN layers ({type(self).__name__}).",
+                        flush=True,
+                    )
+                return res
+
+            return _proc_gdn_merge
+
+        cls.process_weights_after_loading = _make_gdn_hook(orig_proc)
+        cls._qwen4_310p_gdn_merge_patched = True
 
 
 def _can_use_fused_moe_fastpath(runner: Any, hidden_states: torch.Tensor) -> bool:
@@ -967,6 +1711,79 @@ def _run_fused_moe_310p_or_fallback(
         getattr(runner, "routed_scaling_factor", 1.0)
     )
 
+    ascend_sh = getattr(runner, "ascend_shared_experts", None)
+    sh_layer = ascend_sh.layer if ascend_sh is not None else None
+    sh_in = (shared_experts_input if shared_experts_input is not None else hidden_states) if sh_layer is not None else None
+    w_sh_gate_nd = _get_cached_shared_gate_nd(runner, sh_layer) if sh_layer is not None else None
+    use_cube = sh_layer is not None and sh_in is not None and _can_use_fused_shared_cube(sh_layer, sh_in)
+    use_overlap = (
+        sh_layer is not None
+        and sh_in is not None
+        and _is_moe_shared_overlap_enabled()
+        and (use_cube or not getattr(getattr(sh_layer, "down_proj", None), "reduce_results", False))
+    )
+
+    if use_overlap:
+        main_s = torch.npu.current_stream()
+        aux_s = _get_shared_aux_stream(hidden_states.device)
+        capturing = _is_npu_capturing(hidden_states.device)
+        ev_start, ev_done = _get_shared_overlap_events(runner)
+        ev_start.record(main_s)
+        sh_act_cube = None
+        sh_dn = None
+        with torch.npu.stream(aux_s):
+            aux_s.wait_event(ev_start)
+            if not capturing:
+                sh_in.record_stream(aux_s)
+            if use_cube:
+                sh_act_cube = moe_shared_gate_up_silu_w8a8_cube_ascendc(
+                    sh_in,
+                    sh_layer.gate_up_proj.weight,
+                    sh_layer.gate_up_proj._w8a8_310p_scale,
+                )
+                if not capturing:
+                    sh_act_cube.record_stream(main_s)
+            else:
+                sh_gu, _ = sh_layer.gate_up_proj(sh_in)
+                sh_act = sh_layer.act_fn(sh_gu)
+                sh_dn, _ = sh_layer.down_proj(sh_act)
+                if not capturing:
+                    sh_dn.record_stream(main_s)
+            ev_done.record(aux_s)
+        try:
+            sx, er, gl, tw = moe_routing_fused_ascendc(
+                hidden_states, logits, top_k=top_k, renormalize=renormalize, routed_scale=routed_scale
+            )
+            h1 = torch_npu.npu_quant_grouped_matmul_dequant(
+                x=sx,
+                quantized_weight=routed.w13_weight,
+                weight_scale=routed.w13_weight_scale,
+                group_list=gl,
+                quant_mode="pertoken",
+            )
+            h1 = torch_npu.npu_swiglu(h1)
+            h2 = torch_npu.npu_quant_grouped_matmul_dequant(
+                x=h1,
+                quantized_weight=routed.w2_weight,
+                weight_scale=routed.w2_weight_scale,
+                group_list=gl,
+                quant_mode="pertoken",
+            )
+        finally:
+            main_s.wait_event(ev_done)
+        if use_cube:
+            return moe_shared_down_unpermute_add_w8a8_cube_ascendc(
+                sh_act_cube,
+                sh_layer.down_proj.weight,
+                sh_layer.down_proj._w8a8_310p_scale,
+                h2,
+                er,
+                tw,
+                sh_in,
+                w_sh_gate_nd,
+            )
+        return moe_unpermute_shared_add_ascendc(h2, er, tw, sh_dn, sh_in, w_sh_gate_nd)
+
     sx, er, gl, tw = moe_routing_fused_ascendc(
         hidden_states, logits, top_k=top_k, renormalize=renormalize, routed_scale=routed_scale
     )
@@ -987,14 +1804,22 @@ def _run_fused_moe_310p_or_fallback(
         quant_mode="pertoken",
     )
 
-    ascend_sh = getattr(runner, "ascend_shared_experts", None)
-    if ascend_sh is not None:
-        sh_layer = ascend_sh.layer
-        sh_in = shared_experts_input if shared_experts_input is not None else hidden_states
+    if sh_layer is not None and sh_in is not None:
+        if use_cube:
+            return moe_shared_w8a8_cube_unpermute_add_ascendc(
+                sh_in,
+                sh_layer.gate_up_proj.weight,
+                sh_layer.gate_up_proj._w8a8_310p_scale,
+                sh_layer.down_proj.weight,
+                sh_layer.down_proj._w8a8_310p_scale,
+                h2,
+                er,
+                tw,
+                w_sh_gate_nd,
+            )
         sh_gu, _ = sh_layer.gate_up_proj(sh_in)
         sh_act = sh_layer.act_fn(sh_gu)
         sh_dn, _ = sh_layer.down_proj(sh_act)
-        w_sh_gate_nd = _get_cached_shared_gate_nd(runner, sh_layer)
         return moe_unpermute_shared_add_ascendc(h2, er, tw, sh_dn, sh_in, w_sh_gate_nd)
 
     return moe_unpermute_shared_add_ascendc(h2, er, tw)
@@ -1006,6 +1831,8 @@ def _patch_310p_fused_moe_module(moe_mod: types.ModuleType) -> None:
         return
 
     _register_custom_ops_if_vllm_available()
+    _has_moe_lib = get_moe_gdn_lib() is not None
+    _has_moe_op = hasattr(torch.ops.vllm, "qwen4_moe_fused_310p")
     orig_forward = cls.forward
 
     @functools.wraps(orig_forward)
@@ -1018,8 +1845,8 @@ def _patch_310p_fused_moe_module(moe_mod: types.ModuleType) -> None:
     ) -> torch.Tensor:
         # Static graph-time eligibility check (no SymInt branches!)
         if (
-            get_moe_gdn_lib() is not None
-            and hasattr(torch.ops.vllm, "qwen4_moe_fused_310p")
+            _has_moe_lib
+            and _has_moe_op
             and self.moe_config.ep_size == 1
             and not self.moe_config.is_sequence_parallel
             and self.routed_input_transform is None
@@ -1083,6 +1910,8 @@ def install_moe_gdn_310p_patches(*, eager: bool = False) -> dict[str, str]:
         ("vllm_ascend._310p.attention.gdn_310", _patch_310p_gdn_module),
         ("vllm_ascend._310p.ops.layernorm", _patch_310p_layernorm_module),
         ("vllm_ascend._310p.fused_moe.fused_moe", _patch_310p_fused_moe_module),
+        ("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn", _patch_qwen_gdn_merged_forward),
+        ("vllm_ascend.models.qwen4_exp.model", _patch_model_gdn_merge),
     )
 
     try:
@@ -1117,6 +1946,9 @@ __all__ = [
     "gdn_rmsnorm_gated_ascendc",
     "moe_routing_fused_ascendc",
     "moe_unpermute_shared_add_ascendc",
+    "moe_shared_w8a8_cube_unpermute_add_ascendc",
+    "merge_gdn_qkvz_ba_w8a8_310p",
     "ple_gate_ascendc",
+    "ple_conv_spec_ascendc",
     "install_moe_gdn_310p_patches",
 ]

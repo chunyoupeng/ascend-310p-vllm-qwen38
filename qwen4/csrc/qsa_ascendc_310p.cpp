@@ -200,13 +200,17 @@ extern "C" __global__ __aicore__ void qsa_rmsnorm_rope_fp16_kernel(
     float eps,
     uint32_t isMrope,
     uint32_t sec1Limit,
-    uint32_t sec2Limit) {
+    uint32_t sec2Limit,
+    uint32_t xRowStrideArg) {
     uint32_t blockIdx = AscendC::GetBlockIdx();
     uint32_t blockNum = AscendC::GetBlockNum();
     uint32_t totalTasks = rows * heads;
     if (blockIdx >= totalTasks) return;
 
     uint32_t halfRope = ropeDim >> 1;
+    uint64_t xRowStride = (xRowStrideArg != 0U)
+        ? static_cast<uint64_t>(xRowStrideArg)
+        : static_cast<uint64_t>(heads) * headDim;
 
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::QuePosition::VECIN, 1> inXQ;
@@ -254,7 +258,7 @@ extern "C" __global__ __aicore__ void qsa_rmsnorm_rope_fp16_kernel(
     AscendC::GlobalTensor<half> outGm;
 
     uint64_t totalElems = static_cast<uint64_t>(rows) * heads * headDim;
-    xGm.SetGlobalBuffer((__gm__ half*)xPtr, totalElems);
+    xGm.SetGlobalBuffer((__gm__ half*)xPtr, static_cast<uint64_t>(rows) * xRowStride);
     wGm.SetGlobalBuffer((__gm__ half*)weightPtr, headDim);
     csGm.SetGlobalBuffer((__gm__ half*)csPtr, static_cast<uint64_t>(maxPos) * ropeDim);
     posGm.SetGlobalBuffer((__gm__ int64_t*)posPtr, static_cast<uint64_t>(isMrope ? 3 : 1) * rows);
@@ -292,6 +296,8 @@ extern "C" __global__ __aicore__ void qsa_rmsnorm_rope_fp16_kernel(
     int64_t cachedRow = -1;
     for (uint32_t task = blockIdx; task < totalTasks; task += blockNum) {
         uint32_t row = task / heads;
+        uint32_t h = task % heads;
+        uint64_t srcOff = static_cast<uint64_t>(row) * xRowStride + static_cast<uint64_t>(h) * headDim;
         uint64_t elemOff = static_cast<uint64_t>(task) * headDim;
 
         if (static_cast<int64_t>(row) != cachedRow) {
@@ -304,7 +310,7 @@ extern "C" __global__ __aicore__ void qsa_rmsnorm_rope_fp16_kernel(
         }
 
         AscendC::LocalTensor<half> xL = inXQ.AllocTensor<half>();
-        AscendC::DataCopy(xL, xGm[elemOff], headDim);
+        AscendC::DataCopy(xL, xGm[srcOff], headDim);
         inXQ.EnQue(xL);
         xL = inXQ.DeQue<half>();
         AscendC::Cast(xF32, xL, AscendC::RoundMode::CAST_NONE, headDim);
@@ -353,7 +359,8 @@ extern "C" __global__ __aicore__ void qsa_split_qkv_rmsnorm_rope_fp16_kernel(
     float kEps,
     uint32_t isMrope,
     uint32_t sec1Limit,
-    uint32_t sec2Limit) {
+    uint32_t sec2Limit,
+    uint32_t qkvRowStrideArg) {
     uint32_t blockIdx = AscendC::GetBlockIdx();
     uint32_t blockNum = AscendC::GetBlockNum();
     uint32_t headsPerRow = numQHeads + numKVHeads;
@@ -361,7 +368,9 @@ extern "C" __global__ __aicore__ void qsa_split_qkv_rmsnorm_rope_fp16_kernel(
     if (blockIdx >= totalTasks) return;
 
     uint32_t halfRope = ropeDim >> 1;
-    uint64_t qkvRowStride = static_cast<uint64_t>(2 * numQHeads + 2 * numKVHeads) * headDim;
+    uint64_t qkvRowStride = (qkvRowStrideArg != 0U)
+        ? static_cast<uint64_t>(qkvRowStrideArg)
+        : static_cast<uint64_t>(2 * numQHeads + 2 * numKVHeads) * headDim;
 
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::QuePosition::VECIN, 1> inXQ;
@@ -1047,6 +1056,41 @@ extern "C" __global__ __aicore__ void qsa_store_int64_rows_kernel(
 // ---------------------------------------------------------------------------
 // C ABI Host Launch Wrappers
 // ---------------------------------------------------------------------------
+extern "C" int launch_qsa_rmsnorm_rope_strided_fp16(
+    void* stream,
+    void* x,
+    void* weight,
+    void* cos_sin,
+    void* positions,
+    void* out,
+    uint32_t rows,
+    uint32_t heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t max_pos,
+    float eps,
+    uint32_t is_mrope,
+    uint32_t sec1_limit,
+    uint32_t sec2_limit,
+    uint32_t x_row_stride) {
+    if (rows == 0 || heads == 0 || head_dim == 0) return 0;
+    if (head_dim < 16 || head_dim > 512 || (head_dim % 16) != 0) return -1;
+    if (rope_dim < 32 || rope_dim > head_dim || (rope_dim % 32) != 0 || max_pos == 0) return -1;
+    if (x_row_stride != 0U && ((x_row_stride % 16U) != 0U || x_row_stride < heads * head_dim)) return -1;
+    uint32_t totalTasks = rows * heads;
+    uint32_t blockDim = totalTasks < MAX_310P_CORES ? totalTasks : MAX_310P_CORES;
+    float invHeadDim = 1.0f / static_cast<float>(head_dim);
+    qsa_rmsnorm_rope_fp16_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(x),
+        reinterpret_cast<uint8_t*>(weight),
+        reinterpret_cast<uint8_t*>(cos_sin),
+        reinterpret_cast<uint8_t*>(positions),
+        reinterpret_cast<uint8_t*>(out),
+        rows, heads, head_dim, rope_dim, max_pos,
+        invHeadDim, eps, is_mrope, sec1_limit, sec2_limit, x_row_stride);
+    return 0;
+}
+
 extern "C" int launch_qsa_rmsnorm_rope_fp16(
     void* stream,
     void* x,
@@ -1063,20 +1107,56 @@ extern "C" int launch_qsa_rmsnorm_rope_fp16(
     uint32_t is_mrope,
     uint32_t sec1_limit,
     uint32_t sec2_limit) {
-    if (rows == 0 || heads == 0 || head_dim == 0) return 0;
+    return launch_qsa_rmsnorm_rope_strided_fp16(
+        stream, x, weight, cos_sin, positions, out,
+        rows, heads, head_dim, rope_dim, max_pos,
+        eps, is_mrope, sec1_limit, sec2_limit, 0U);
+}
+
+extern "C" int launch_qsa_split_qkv_rmsnorm_rope_strided_fp16(
+    void* stream,
+    void* qkv,
+    void* q_weight,
+    void* k_weight,
+    void* cos_sin,
+    void* positions,
+    void* q_out,
+    void* k_out,
+    void* v_out,
+    void* gate_out,
+    uint32_t rows,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t max_pos,
+    float q_eps,
+    float k_eps,
+    uint32_t is_mrope,
+    uint32_t sec1_limit,
+    uint32_t sec2_limit,
+    uint32_t qkv_row_stride) {
+    if (rows == 0 || head_dim == 0) return 0;
+    if (num_q_heads == 0 || num_kv_heads == 0) return -1;
     if (head_dim < 16 || head_dim > 512 || (head_dim % 16) != 0) return -1;
     if (rope_dim < 32 || rope_dim > head_dim || (rope_dim % 32) != 0 || max_pos == 0) return -1;
-    uint32_t totalTasks = rows * heads;
+    uint32_t minWidth = (2U * num_q_heads + 2U * num_kv_heads) * head_dim;
+    if (qkv_row_stride != 0U && ((qkv_row_stride % 16U) != 0U || qkv_row_stride < minWidth)) return -1;
+    uint32_t totalTasks = rows * (num_q_heads + num_kv_heads);
     uint32_t blockDim = totalTasks < MAX_310P_CORES ? totalTasks : MAX_310P_CORES;
     float invHeadDim = 1.0f / static_cast<float>(head_dim);
-    qsa_rmsnorm_rope_fp16_kernel<<<blockDim, nullptr, stream>>>(
-        reinterpret_cast<uint8_t*>(x),
-        reinterpret_cast<uint8_t*>(weight),
+    qsa_split_qkv_rmsnorm_rope_fp16_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(qkv),
+        reinterpret_cast<uint8_t*>(q_weight),
+        reinterpret_cast<uint8_t*>(k_weight),
         reinterpret_cast<uint8_t*>(cos_sin),
         reinterpret_cast<uint8_t*>(positions),
-        reinterpret_cast<uint8_t*>(out),
-        rows, heads, head_dim, rope_dim, max_pos,
-        invHeadDim, eps, is_mrope, sec1_limit, sec2_limit);
+        reinterpret_cast<uint8_t*>(q_out),
+        reinterpret_cast<uint8_t*>(k_out),
+        reinterpret_cast<uint8_t*>(v_out),
+        reinterpret_cast<uint8_t*>(gate_out),
+        rows, num_q_heads, num_kv_heads, head_dim, rope_dim, max_pos,
+        invHeadDim, q_eps, k_eps, is_mrope, sec1_limit, sec2_limit, qkv_row_stride);
     return 0;
 }
 
@@ -1102,26 +1182,11 @@ extern "C" int launch_qsa_split_qkv_rmsnorm_rope_fp16(
     uint32_t is_mrope,
     uint32_t sec1_limit,
     uint32_t sec2_limit) {
-    if (rows == 0 || head_dim == 0) return 0;
-    if (num_q_heads == 0 || num_kv_heads == 0) return -1;
-    if (head_dim < 16 || head_dim > 512 || (head_dim % 16) != 0) return -1;
-    if (rope_dim < 32 || rope_dim > head_dim || (rope_dim % 32) != 0 || max_pos == 0) return -1;
-    uint32_t totalTasks = rows * (num_q_heads + num_kv_heads);
-    uint32_t blockDim = totalTasks < MAX_310P_CORES ? totalTasks : MAX_310P_CORES;
-    float invHeadDim = 1.0f / static_cast<float>(head_dim);
-    qsa_split_qkv_rmsnorm_rope_fp16_kernel<<<blockDim, nullptr, stream>>>(
-        reinterpret_cast<uint8_t*>(qkv),
-        reinterpret_cast<uint8_t*>(q_weight),
-        reinterpret_cast<uint8_t*>(k_weight),
-        reinterpret_cast<uint8_t*>(cos_sin),
-        reinterpret_cast<uint8_t*>(positions),
-        reinterpret_cast<uint8_t*>(q_out),
-        reinterpret_cast<uint8_t*>(k_out),
-        reinterpret_cast<uint8_t*>(v_out),
-        reinterpret_cast<uint8_t*>(gate_out),
+    return launch_qsa_split_qkv_rmsnorm_rope_strided_fp16(
+        stream, qkv, q_weight, k_weight, cos_sin, positions,
+        q_out, k_out, v_out, gate_out,
         rows, num_q_heads, num_kv_heads, head_dim, rope_dim, max_pos,
-        invHeadDim, q_eps, k_eps, is_mrope, sec1_limit, sec2_limit);
-    return 0;
+        q_eps, k_eps, is_mrope, sec1_limit, sec2_limit, 0U);
 }
 
 extern "C" int launch_qsa_compress_groups_fp16(
@@ -1525,10 +1590,88 @@ __aicore__ inline bool CheckSingleReqShared(
     return sharedReqOut >= 0;
 }
 
+constexpr uint32_t IDX_MAX_DECODE_ROWS = 32;
+
+struct IdxGroupedPlan {
+    int32_t groupReq[IDX_MAX_DECODE_ROWS];
+    uint8_t groupCnt[IDX_MAX_DECODE_ROWS];
+    uint8_t groupRows[IDX_MAX_DECODE_ROWS][IDX_MAX_SHARED_ROWS];
+    uint8_t groupActiveSlot[IDX_MAX_DECODE_ROWS][IDX_MAX_SHARED_ROWS];
+    int32_t groupMaxVis[IDX_MAX_DECODE_ROWS];
+    uint8_t fastRows[IDX_MAX_DECODE_ROWS];
+    uint8_t activeRows[IDX_MAX_DECODE_ROWS];
+    uint32_t numGroups;
+    uint32_t numFast;
+    uint32_t numActive;
+    uint32_t splitsPerGroup;
+};
+
+__aicore__ inline void BuildGroupedIndexerPlan(
+    const AscendC::GlobalTensor<int32_t>& t2rGm,
+    const AscendC::GlobalTensor<int64_t>& logPosGm,
+    const AscendC::GlobalTensor<int32_t>& seqLensGm,
+    uint32_t rows,
+    uint32_t numReqs,
+    uint32_t compressRatio,
+    uint32_t maxTotalBlocks,
+    uint32_t skipTopkWhenAllVisible,
+    IdxGroupedPlan& plan) {
+    plan.numGroups = 0;
+    plan.numFast = 0;
+    plan.numActive = 0;
+    plan.splitsPerGroup = 0;
+    uint32_t cappedRows = rows <= IDX_MAX_DECODE_ROWS ? rows : IDX_MAX_DECODE_ROWS;
+    for (uint32_t r = 0; r < cappedRows; ++r) {
+        int32_t req = t2rGm.GetValue(r);
+        bool validReq = (req >= 0) && (static_cast<uint32_t>(req) < numReqs);
+        int32_t seqLen = validReq ? seqLensGm.GetValue(req) : 0;
+        int64_t qPos = logPosGm.GetValue(r);
+        int32_t vis = validReq ? ComputeVisibleBlocks(qPos, seqLen, compressRatio, maxTotalBlocks) : 0;
+        if (!validReq || vis <= 0 || (skipTopkWhenAllVisible != 0U && vis <= static_cast<int32_t>(IDX_BLOCK_TOPK))) {
+            plan.fastRows[plan.numFast++] = static_cast<uint8_t>(r);
+            continue;
+        }
+        uint32_t found = plan.numGroups;
+        for (uint32_t g = 0; g < plan.numGroups; ++g) {
+            if (plan.groupReq[g] == req && plan.groupCnt[g] < IDX_MAX_SHARED_ROWS) {
+                found = g;
+                break;
+            }
+        }
+        if (found == plan.numGroups) {
+            plan.groupReq[found] = req;
+            plan.groupCnt[found] = 0;
+            plan.groupMaxVis[found] = 0;
+            plan.numGroups++;
+        }
+        uint8_t lr = plan.groupCnt[found]++;
+        plan.groupRows[found][lr] = static_cast<uint8_t>(r);
+        plan.groupActiveSlot[found][lr] = static_cast<uint8_t>(plan.numActive);
+        plan.activeRows[plan.numActive++] = static_cast<uint8_t>(r);
+        if (vis > plan.groupMaxVis[found]) {
+            plan.groupMaxVis[found] = vis;
+        }
+    }
+    if (plan.numGroups == 0) {
+        plan.splitsPerGroup = 0;
+    } else if (plan.numGroups == 1) {
+        plan.splitsPerGroup = 8;
+    } else if (plan.numGroups == 2) {
+        plan.splitsPerGroup = 4;
+    } else if (plan.numGroups <= 4) {
+        plan.splitsPerGroup = 2;
+    } else {
+        plan.splitsPerGroup = 1;
+    }
+}
+
 }  // namespace
 
-// Stage 1: Score + Local Top-512 (8-core split-M with MTP shared K-load for single-req,
-// OR direct per-row full selection for multi-req / rows > 4!)
+// Stage 1: Score + Local Top-512
+//   - enableGroupedK=1 (default, #23602): Generalized multi-req grouped MTP shared K-load!
+//     Groups up to 4 rows sharing the same req_id (e.g. B=4 MTP K=4 -> 4 groups x 2 cores = 8 cores),
+//     reading compressed K pages ONCE per group (4x less HBM reads!) while saturating all 8 AI Cores.
+//   - enableGroupedK=0 (legacy A/B fallback): single-req split-M for rows<=4, per-row otherwise.
 extern "C" __global__ __aicore__ void qsa_indexer_select_stage1_fp16_kernel(
     __gm__ uint8_t* queryPtr,
     __gm__ uint8_t* compCachePtr,
@@ -1537,7 +1680,7 @@ extern "C" __global__ __aicore__ void qsa_indexer_select_stage1_fp16_kernel(
     __gm__ uint8_t* logicalPosPtr,
     __gm__ uint8_t* seqLensPtr,
     __gm__ uint8_t* outPtr,
-    __gm__ uint8_t* wsPropsPtr,  // [maxSharedRows, 8, 512, 8] float
+    __gm__ uint8_t* wsPropsPtr,  // [32, 512, 8] float (4 * 8 slots = 512 KB)
     uint32_t rows,
     uint32_t numReqs,
     uint32_t numHeads,
@@ -1549,7 +1692,8 @@ extern "C" __global__ __aicore__ void qsa_indexer_select_stage1_fp16_kernel(
     uint32_t btStride0,
     uint32_t compressRatio,
     uint32_t outputWidth,
-    uint32_t skipTopkWhenAllVisible) {
+    uint32_t skipTopkWhenAllVisible,
+    uint32_t enableGroupedK) {
     uint32_t blockIdx = AscendC::GetBlockIdx();
     uint32_t blockNum = AscendC::GetBlockNum();
     uint32_t maxTotalBlocks = maxPages * pageSize;
@@ -1572,6 +1716,608 @@ extern "C" __global__ __aicore__ void qsa_indexer_select_stage1_fp16_kernel(
     outGm.SetGlobalBuffer((__gm__ int32_t*)outPtr, static_cast<uint64_t>(rows) * outputWidth);
     wsGm.SetGlobalBuffer((__gm__ float*)wsPropsPtr,
                          static_cast<uint64_t>(IDX_MAX_SHARED_ROWS) * MAX_310P_CORES * IDX_BLOCK_TOPK * IDX_PROP_STRIDE);
+
+    // -----------------------------------------------------------------------
+    // GENERALIZED GROUPED SHARED-K PATH (#23602) for rows <= 32
+    // -----------------------------------------------------------------------
+    if (enableGroupedK != 0U && rows <= IDX_MAX_DECODE_ROWS) {
+        IdxGroupedPlan plan;
+        BuildGroupedIndexerPlan(
+            t2rGm, logPosGm, seqLensGm, rows, numReqs, compressRatio, maxTotalBlocks, skipTopkWhenAllVisible, plan);
+
+        // Fast-only path: all rows fit inside <= 512 blocks or are invalid -> tiny UB, zero K-load!
+        if (plan.numGroups == 0) {
+            if (blockIdx >= plan.numFast) return;
+            AscendC::TPipe pipe;
+            AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outRowQ;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> row520Buf;
+            pipe.InitBuffer(outRowQ, 1, 536 * sizeof(int32_t));
+            pipe.InitBuffer(row520Buf, 520 * sizeof(int32_t));
+            AscendC::LocalTensor<int32_t> row520 = row520Buf.Get<int32_t>();
+
+            for (uint32_t fi = blockIdx; fi < plan.numFast; fi += blockNum) {
+                uint32_t r = plan.fastRows[fi];
+                int32_t req = t2rGm.GetValue(r);
+                bool validReq = (req >= 0) && (static_cast<uint32_t>(req) < numReqs);
+                int32_t seqLen = validReq ? seqLensGm.GetValue(req) : 0;
+                int64_t qPos = logPosGm.GetValue(r);
+                int32_t vis = validReq ? ComputeVisibleBlocks(qPos, seqLen, compressRatio, maxTotalBlocks) : 0;
+                int32_t tails[3];
+                if (validReq) {
+                    ComputeTailTokens(qPos, seqLen, compressRatio, tails);
+                } else {
+                    tails[0] = tails[1] = tails[2] = -1;
+                }
+                for (int32_t i = 0; i < 512; ++i) row520.SetValue(i, i < vis ? i : -1);
+                row520.SetValue(512, tails[0]);
+                row520.SetValue(513, tails[1]);
+                row520.SetValue(514, tails[2]);
+                for (int32_t i = 515; i < 520; ++i) row520.SetValue(i, -1);
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                WritePackedIndexerRow(outGm, outRowQ, row520, r, rows, outputWidth);
+            }
+            return;
+        }
+
+        // Cube FP16 Mmad grouped shared-K path when numHeads == 4 (Qwen4 index_n_heads=4, D=128):
+        // Packs up to 4 MTP rows x 4 heads = 16 Q vectors into L0A ONCE per (group, split),
+        // then computes Q[16, 128] @ K[32, 128]^T -> [16, 32] FP32 in ONE Cube Mmad per 32-key page!
+        if (numHeads == 4U) {
+            AscendC::TPipe pipe;
+            AscendC::TQue<AscendC::QuePosition::VECIN, 1> inQQ;
+            AscendC::TQue<AscendC::QuePosition::VECIN, 2> inKQ;
+            AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outWsQ;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> qPadUbBuf;
+            AscendC::TBuf<AscendC::TPosition::A1> qA1Buf;
+            AscendC::TBuf<AscendC::TPosition::B1> kB1Buf;
+            AscendC::TBuf<AscendC::TPosition::A2> qA2Buf;
+            AscendC::TBuf<AscendC::TPosition::B2> kB2Buf;
+            AscendC::TBuf<AscendC::TPosition::CO1> sCo1Buf;
+            AscendC::TBuf<AscendC::TPosition::CO2> sCo2Buf;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> tmp32Buf;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> scoresBuf;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> idxF32Buf;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> propDstBuf;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> propTmpBuf;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> mergeTmpBuf;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> topAccBuf;
+
+            constexpr uint32_t Q_ELEMS_4H = 4U * IDX_HEAD_DIM;  // 512 halfs
+            pipe.InitBuffer(inQQ, 1, Q_ELEMS_4H * sizeof(half));
+            pipe.InitBuffer(inKQ, 2, IDX_TILE_B * IDX_HEAD_DIM * sizeof(half));  // double-buffered 2x8KB
+            pipe.InitBuffer(outWsQ, 1, IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+
+            pipe.InitBuffer(qPadUbBuf, 16U * IDX_HEAD_DIM * sizeof(half));
+            pipe.InitBuffer(qA1Buf, 16U * IDX_HEAD_DIM * sizeof(half));
+            pipe.InitBuffer(kB1Buf, IDX_TILE_B * IDX_HEAD_DIM * sizeof(half));
+            pipe.InitBuffer(qA2Buf, 16U * IDX_HEAD_DIM * sizeof(half));
+            pipe.InitBuffer(kB2Buf, IDX_TILE_B * IDX_HEAD_DIM * sizeof(half));
+            pipe.InitBuffer(sCo1Buf, 16U * IDX_TILE_B * sizeof(float));
+            pipe.InitBuffer(sCo2Buf, 16U * IDX_TILE_B * sizeof(float));
+            pipe.InitBuffer(tmp32Buf, IDX_TILE_B * sizeof(float));
+            pipe.InitBuffer(scoresBuf, IDX_MAX_SHARED_ROWS * IDX_BLOCK_TOPK * sizeof(float));
+            pipe.InitBuffer(idxF32Buf, IDX_BLOCK_TOPK * sizeof(float));
+            pipe.InitBuffer(propDstBuf, IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+            pipe.InitBuffer(propTmpBuf, IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+            pipe.InitBuffer(mergeTmpBuf, 2 * IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+            pipe.InitBuffer(topAccBuf, IDX_MAX_SHARED_ROWS * IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+
+            AscendC::LocalTensor<half> qPadUb = qPadUbBuf.Get<half>();
+            AscendC::LocalTensor<half> qA1 = qA1Buf.Get<half>();
+            AscendC::LocalTensor<half> kB1 = kB1Buf.Get<half>();
+            AscendC::LocalTensor<half> qA2 = qA2Buf.Get<half>();
+            AscendC::LocalTensor<half> kB2 = kB2Buf.Get<half>();
+            AscendC::LocalTensor<float> sCo1 = sCo1Buf.Get<float>();
+            AscendC::LocalTensor<float> sCo2 = sCo2Buf.Get<float>();
+            AscendC::LocalTensor<float> tmp32 = tmp32Buf.Get<float>();
+            AscendC::LocalTensor<float> scoresAll = scoresBuf.Get<float>();
+            AscendC::LocalTensor<float> idxF32 = idxF32Buf.Get<float>();
+            AscendC::LocalTensor<float> propDst = propDstBuf.Get<float>();
+            AscendC::LocalTensor<float> propTmp = propTmpBuf.Get<float>();
+            AscendC::LocalTensor<float> mergeTmp = mergeTmpBuf.Get<float>();
+            AscendC::LocalTensor<float> topAccAll = topAccBuf.Get<float>();
+
+            // 1. Write any fast/invalid rows directly in Stage 1
+            if (plan.numFast > 0) {
+                AscendC::LocalTensor<int32_t> row520 = propTmp.ReinterpretCast<int32_t>();
+                for (uint32_t fi = blockIdx; fi < plan.numFast; fi += blockNum) {
+                    uint32_t r = plan.fastRows[fi];
+                    int32_t req = t2rGm.GetValue(r);
+                    bool validReq = (req >= 0) && (static_cast<uint32_t>(req) < numReqs);
+                    int32_t seqLen = validReq ? seqLensGm.GetValue(req) : 0;
+                    int64_t qPos = logPosGm.GetValue(r);
+                    int32_t vis = validReq ? ComputeVisibleBlocks(qPos, seqLen, compressRatio, maxTotalBlocks) : 0;
+                    int32_t tails[3];
+                    if (validReq) {
+                        ComputeTailTokens(qPos, seqLen, compressRatio, tails);
+                    } else {
+                        tails[0] = tails[1] = tails[2] = -1;
+                    }
+                    for (int32_t i = 0; i < 512; ++i) row520.SetValue(i, i < vis ? i : -1);
+                    row520.SetValue(512, tails[0]);
+                    row520.SetValue(513, tails[1]);
+                    row520.SetValue(514, tails[2]);
+                    for (int32_t i = 515; i < 520; ++i) row520.SetValue(i, -1);
+                    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                    WritePackedIndexerRow(outGm, outWsQ, row520, r, rows, outputWidth);
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+
+            // 2. Process all (group, split) tasks with Cube FP16 Mmad + shared K-load!
+            uint32_t totalGroupTasks = plan.numGroups * plan.splitsPerGroup;
+            AscendC::DataCopyEnhancedParams enhMat;
+            enhMat.blockMode = AscendC::BlockMode::BLOCK_MODE_MATRIX;
+            AscendC::DataCopyParams nd2nzQ(16, 1, 7, 0);
+            AscendC::DataCopyParams nd2nzK(IDX_TILE_B, 1, 7, 0);
+            AscendC::LoadData2DParams ldQ(0, 8, 1, 0, 0, false, 0);
+            AscendC::LoadData2DParams ldKt(0, 16, 1, 0, 0, false, 0);
+            AscendC::MmadParams mmQK(16, IDX_TILE_B, IDX_HEAD_DIM, false, 0, false, false, false);
+
+            for (uint32_t task = blockIdx; task < totalGroupTasks; task += blockNum) {
+                uint32_t g = task / plan.splitsPerGroup;
+                uint32_t split = task % plan.splitsPerGroup;
+                int32_t gReq = plan.groupReq[g];
+                uint32_t gCnt = plan.groupCnt[g];
+                int32_t gMaxVis = plan.groupMaxVis[g];
+
+                AscendC::Duplicate<half>(qPadUb, static_cast<half>(0.0f), 16U * IDX_HEAD_DIM);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                int32_t visLocal[IDX_MAX_SHARED_ROWS];
+                int32_t seqLen = seqLensGm.GetValue(gReq);
+                for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                    uint32_t r = plan.groupRows[g][lr];
+                    int64_t qPos = logPosGm.GetValue(r);
+                    visLocal[lr] = ComputeVisibleBlocks(qPos, seqLen, compressRatio, maxTotalBlocks);
+
+                    AscendC::LocalTensor<half> qL = inQQ.AllocTensor<half>();
+                    AscendC::DataCopy(qL, qGm[static_cast<uint64_t>(r) * Q_ELEMS_4H], Q_ELEMS_4H);
+                    inQQ.EnQue(qL);
+                    qL = inQQ.DeQue<half>();
+                    AscendC::DataCopy(qPadUb[lr * Q_ELEMS_4H], qL, Q_ELEMS_4H);
+                    inQQ.FreeTensor(qL);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+                for (uint32_t kf = 0; kf < 8U; ++kf) {
+                    AscendC::DataCopy(qA1[kf * 256U], qPadUb[kf * 16U], nd2nzQ);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID4);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID4);
+                AscendC::LoadData(qA2, qA1, ldQ);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID4);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID4);
+
+                uint32_t totalTiles = (static_cast<uint32_t>(gMaxVis) + IDX_TILE_B - 1) / IDX_TILE_B;
+                uint32_t tilesPerSplit = (totalTiles + plan.splitsPerGroup - 1) / plan.splitsPerGroup;
+                uint32_t tileStart = split * tilesPerSplit;
+                uint32_t tileEnd = tileStart + tilesPerSplit;
+                if (tileEnd > totalTiles) tileEnd = totalTiles;
+
+                bool hasTop[IDX_MAX_SHARED_ROWS];
+                for (uint32_t lr = 0; lr < gCnt; ++lr) hasTop[lr] = false;
+
+                uint32_t tCur = tileStart;
+                while (tCur < tileEnd) {
+                    uint32_t tChunkEnd = tCur + 16;
+                    if (tChunkEnd > tileEnd) tChunkEnd = tileEnd;
+                    uint32_t nTilesInChunk = tChunkEnd - tCur;
+
+                    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+
+                    AscendC::Duplicate<float>(scoresAll, IDX_NEG_INF, gCnt * IDX_BLOCK_TOPK);
+                    AscendC::PipeBarrier<PIPE_V>();
+
+                    // Pre-resolve physical pages for this chunk (up to 16 tiles) to double-buffer K DMA!
+                    uint64_t kOffArr[16];
+                    bool validPageArr[16];
+                    for (uint32_t ti = 0; ti < nTilesInChunk; ++ti) {
+                        uint32_t blkBase = (tCur + ti) * IDX_TILE_B;
+                        uint32_t logicalPage = blkBase / pageSize;
+                        uint32_t pageOff = blkBase % pageSize;
+                        int32_t physPage = (logicalPage < maxPages)
+                            ? btGm.GetValue(static_cast<uint64_t>(gReq) * btStride0 + logicalPage)
+                            : -1;
+                        bool vp = (physPage >= 0) && (static_cast<uint32_t>(physPage) < numPages);
+                        validPageArr[ti] = vp;
+                        kOffArr[ti] = vp
+                            ? (static_cast<uint64_t>(physPage) * ckStride0 + static_cast<uint64_t>(pageOff) * ckStride1)
+                            : 0ULL;
+                        for (uint32_t b = 0; b < IDX_TILE_B; ++b) {
+                            idxF32.SetValue(ti * IDX_TILE_B + b, static_cast<float>(static_cast<int32_t>(blkBase + b)));
+                        }
+                    }
+
+                    // Prefetch first valid tile into double-buffered inKQ
+                    int32_t nextPrefetch = 0;
+                    while (nextPrefetch < static_cast<int32_t>(nTilesInChunk) && !validPageArr[nextPrefetch]) {
+                        nextPrefetch++;
+                    }
+                    if (nextPrefetch < static_cast<int32_t>(nTilesInChunk)) {
+                        AscendC::LocalTensor<half> kPre = inKQ.AllocTensor<half>();
+                        AscendC::DataCopy(kPre, ckGm[kOffArr[nextPrefetch]], IDX_TILE_B * IDX_HEAD_DIM);
+                        inKQ.EnQue(kPre);
+                    }
+
+                    for (uint32_t ti = 0; ti < nTilesInChunk; ++ti) {
+                        if (!validPageArr[ti]) continue;
+                        uint32_t blkBase = (tCur + ti) * IDX_TILE_B;
+
+                        // Enqueue next valid tile DMA in parallel with Cube Mmad!
+                        uint32_t nxt = ti + 1U;
+                        while (nxt < nTilesInChunk && !validPageArr[nxt]) nxt++;
+                        if (nxt < nTilesInChunk) {
+                            AscendC::LocalTensor<half> kNxt = inKQ.AllocTensor<half>();
+                            AscendC::DataCopy(kNxt, ckGm[kOffArr[nxt]], IDX_TILE_B * IDX_HEAD_DIM);
+                            inKQ.EnQue(kNxt);
+                        }
+
+                        AscendC::LocalTensor<half> kL = inKQ.DeQue<half>();
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                        for (uint32_t kf = 0; kf < 8U; ++kf) {
+                            AscendC::DataCopy(kB1[kf * 512U], kL[kf * 16U], nd2nzK);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID0);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID3);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID3);
+                        inKQ.FreeTensor(kL);
+
+                        AscendC::LoadData(kB2, kB1, ldKt);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+
+                        AscendC::Mmad(sCo1, qA2, kB2, mmQK);
+                        AscendC::SetFlag<AscendC::HardEvent::M_V>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::M_V>(EVENT_ID0);
+
+                        AscendC::DataCopy(sCo2, sCo1, AscendC::DataCopyParams(1, 2, 0, 0), enhMat);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::SetFlag<AscendC::HardEvent::V_M>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_M>(EVENT_ID0);
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
+
+                        // ReLU all 16 x 32 scores in ONE Vector op, then sum 4 heads per row!
+                        AscendC::Maxs(sCo2, sCo2, 0.0f, 16U * IDX_TILE_B);
+                        AscendC::PipeBarrier<PIPE_V>();
+
+                        for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                            if (static_cast<int32_t>(blkBase) >= visLocal[lr]) continue;
+                            AscendC::LocalTensor<float> logits32 = scoresAll[lr * IDX_BLOCK_TOPK + ti * IDX_TILE_B];
+                            uint32_t rBase = lr * 64U;
+                            AscendC::Add(logits32[0],  sCo2[rBase],           sCo2[rBase + 16U],        16U);
+                            AscendC::Add(logits32[16], sCo2[256U + rBase],    sCo2[256U + rBase + 16U], 16U);
+                            AscendC::Add(tmp32[0],     sCo2[rBase + 32U],     sCo2[rBase + 48U],        16U);
+                            AscendC::Add(tmp32[16],    sCo2[256U + rBase + 32U], sCo2[256U + rBase + 48U], 16U);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::Add(logits32, logits32, tmp32, IDX_TILE_B);
+                            AscendC::PipeBarrier<PIPE_V>();
+
+                            if (static_cast<int32_t>(blkBase + IDX_TILE_B) > visLocal[lr]) {
+                                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                                uint32_t validCnt = static_cast<uint32_t>(visLocal[lr] - static_cast<int32_t>(blkBase));
+                                for (uint32_t b = validCnt; b < IDX_TILE_B; ++b) {
+                                    logits32.SetValue(b, IDX_NEG_INF);
+                                }
+                                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
+                                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
+                            }
+                        }
+                    }
+
+                    for (uint32_t b = nTilesInChunk * IDX_TILE_B; b < IDX_BLOCK_TOPK; ++b) {
+                        idxF32.SetValue(b, 0.0f);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID2);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID2);
+
+                    for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                        AscendC::LocalTensor<float> sRow = scoresAll[lr * IDX_BLOCK_TOPK];
+                        AscendC::LocalTensor<float> accRow = topAccAll[lr * IDX_BLOCK_TOPK * IDX_PROP_STRIDE];
+                        if (!hasTop[lr]) {
+                            Sort512ProposalsF32(accRow, propTmp, sRow, idxF32);
+                            hasTop[lr] = true;
+                        } else {
+                            Sort512ProposalsF32(propDst, propTmp, sRow, idxF32);
+                            MergeTop512F32(accRow, propDst, mergeTmp);
+                        }
+                    }
+                    tCur = tChunkEnd;
+                }
+
+                if (plan.splitsPerGroup > 1U) {
+                    for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                        AscendC::LocalTensor<float> accRow = topAccAll[lr * IDX_BLOCK_TOPK * IDX_PROP_STRIDE];
+                        if (!hasTop[lr]) {
+                            AscendC::Duplicate<float>(accRow, IDX_NEG_INF, IDX_BLOCK_TOPK * IDX_PROP_STRIDE);
+                            AscendC::PipeBarrier<PIPE_V>();
+                        }
+                        uint32_t ar = plan.groupActiveSlot[g][lr];
+                        uint64_t wsOff = (static_cast<uint64_t>(ar) * plan.splitsPerGroup + split) * IDX_BLOCK_TOPK * IDX_PROP_STRIDE;
+                        AscendC::LocalTensor<float> oL = outWsQ.AllocTensor<float>();
+                        AscendC::DataCopy(oL, accRow, IDX_BLOCK_TOPK * IDX_PROP_STRIDE);
+                        outWsQ.EnQue(oL);
+                        oL = outWsQ.DeQue<float>();
+                        AscendC::DataCopy(wsGm[wsOff], oL, IDX_BLOCK_TOPK * IDX_PROP_STRIDE);
+                        outWsQ.FreeTensor(oL);
+                    }
+                } else {
+                    AscendC::LocalTensor<int32_t> row520 = propTmp.ReinterpretCast<int32_t>();
+                    for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                        uint32_t r = plan.groupRows[g][lr];
+                        int64_t qPos = logPosGm.GetValue(r);
+                        int32_t tails[3];
+                        ComputeTailTokens(qPos, seqLen, compressRatio, tails);
+
+                        AscendC::LocalTensor<float> accRow = topAccAll[lr * IDX_BLOCK_TOPK * IDX_PROP_STRIDE];
+                        AscendC::ProposalExtract(idxF32, accRow, 32, 5);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Cast(row520, idxF32, AscendC::RoundMode::CAST_RINT, IDX_BLOCK_TOPK);
+                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                        int32_t kKeep = visLocal[lr] < static_cast<int32_t>(IDX_BLOCK_TOPK)
+                            ? visLocal[lr]
+                            : static_cast<int32_t>(IDX_BLOCK_TOPK);
+                        for (int32_t i = kKeep; i < 512; ++i) row520.SetValue(i, -1);
+                        row520.SetValue(512, tails[0]);
+                        row520.SetValue(513, tails[1]);
+                        row520.SetValue(514, tails[2]);
+                        for (int32_t i = 515; i < 520; ++i) row520.SetValue(i, -1);
+                        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                        WritePackedIndexerRow(outGm, outWsQ, row520, r, rows, outputWidth);
+                    }
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            return;
+        }
+
+        AscendC::TPipe pipe;
+        AscendC::TQue<AscendC::QuePosition::VECIN, 1> inQQ;
+        AscendC::TQue<AscendC::QuePosition::VECIN, 1> inKQ;
+        AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outWsQ;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> qF32Buf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> kF32Buf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> prodLoBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> prodHiBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> dot32Buf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> scoresBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> idxF32Buf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> propDstBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> propTmpBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> mergeTmpBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> topAccBuf;
+
+        uint32_t qElemsPerRow = numHeads * IDX_HEAD_DIM;
+        pipe.InitBuffer(inQQ, 1, qElemsPerRow * sizeof(half));
+        pipe.InitBuffer(inKQ, 1, IDX_TILE_B * IDX_HEAD_DIM * sizeof(half));
+        pipe.InitBuffer(outWsQ, 1, IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+
+        pipe.InitBuffer(qF32Buf, IDX_MAX_SHARED_ROWS * qElemsPerRow * sizeof(float));
+        pipe.InitBuffer(kF32Buf, IDX_TILE_B * IDX_HEAD_DIM * sizeof(float));
+        pipe.InitBuffer(prodLoBuf, IDX_TILE_B * 64 * sizeof(float));
+        pipe.InitBuffer(prodHiBuf, IDX_TILE_B * 64 * sizeof(float));
+        pipe.InitBuffer(dot32Buf, IDX_TILE_B * sizeof(float));
+        pipe.InitBuffer(scoresBuf, IDX_MAX_SHARED_ROWS * IDX_BLOCK_TOPK * sizeof(float));
+        pipe.InitBuffer(idxF32Buf, IDX_BLOCK_TOPK * sizeof(float));
+        pipe.InitBuffer(propDstBuf, IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+        pipe.InitBuffer(propTmpBuf, IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+        pipe.InitBuffer(mergeTmpBuf, 2 * IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+        pipe.InitBuffer(topAccBuf, IDX_MAX_SHARED_ROWS * IDX_BLOCK_TOPK * IDX_PROP_STRIDE * sizeof(float));
+
+        AscendC::LocalTensor<float> qF32All = qF32Buf.Get<float>();
+        AscendC::LocalTensor<float> kF32 = kF32Buf.Get<float>();
+        AscendC::LocalTensor<float> prodLo = prodLoBuf.Get<float>();
+        AscendC::LocalTensor<float> prodHi = prodHiBuf.Get<float>();
+        AscendC::LocalTensor<float> dot32 = dot32Buf.Get<float>();
+        AscendC::LocalTensor<float> scoresAll = scoresBuf.Get<float>();
+        AscendC::LocalTensor<float> idxF32 = idxF32Buf.Get<float>();
+        AscendC::LocalTensor<float> propDst = propDstBuf.Get<float>();
+        AscendC::LocalTensor<float> propTmp = propTmpBuf.Get<float>();
+        AscendC::LocalTensor<float> mergeTmp = mergeTmpBuf.Get<float>();
+        AscendC::LocalTensor<float> topAccAll = topAccBuf.Get<float>();
+
+        // 1. Write any fast/invalid rows directly in Stage 1
+        if (plan.numFast > 0) {
+            AscendC::LocalTensor<int32_t> row520 = propTmp.ReinterpretCast<int32_t>();
+            for (uint32_t fi = blockIdx; fi < plan.numFast; fi += blockNum) {
+                uint32_t r = plan.fastRows[fi];
+                int32_t req = t2rGm.GetValue(r);
+                bool validReq = (req >= 0) && (static_cast<uint32_t>(req) < numReqs);
+                int32_t seqLen = validReq ? seqLensGm.GetValue(req) : 0;
+                int64_t qPos = logPosGm.GetValue(r);
+                int32_t vis = validReq ? ComputeVisibleBlocks(qPos, seqLen, compressRatio, maxTotalBlocks) : 0;
+                int32_t tails[3];
+                if (validReq) {
+                    ComputeTailTokens(qPos, seqLen, compressRatio, tails);
+                } else {
+                    tails[0] = tails[1] = tails[2] = -1;
+                }
+                for (int32_t i = 0; i < 512; ++i) row520.SetValue(i, i < vis ? i : -1);
+                row520.SetValue(512, tails[0]);
+                row520.SetValue(513, tails[1]);
+                row520.SetValue(514, tails[2]);
+                for (int32_t i = 515; i < 520; ++i) row520.SetValue(i, -1);
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                WritePackedIndexerRow(outGm, outWsQ, row520, r, rows, outputWidth);
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+
+        // 2. Process all (group, split) tasks with shared K-load across up to 4 MTP rows/group!
+        uint32_t totalGroupTasks = plan.numGroups * plan.splitsPerGroup;
+        for (uint32_t task = blockIdx; task < totalGroupTasks; task += blockNum) {
+            uint32_t g = task / plan.splitsPerGroup;
+            uint32_t split = task % plan.splitsPerGroup;
+            int32_t gReq = plan.groupReq[g];
+            uint32_t gCnt = plan.groupCnt[g];
+            int32_t gMaxVis = plan.groupMaxVis[g];
+
+            int32_t visLocal[IDX_MAX_SHARED_ROWS];
+            int32_t seqLen = seqLensGm.GetValue(gReq);
+            for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                uint32_t r = plan.groupRows[g][lr];
+                int64_t qPos = logPosGm.GetValue(r);
+                visLocal[lr] = ComputeVisibleBlocks(qPos, seqLen, compressRatio, maxTotalBlocks);
+
+                AscendC::LocalTensor<half> qL = inQQ.AllocTensor<half>();
+                AscendC::DataCopy(qL, qGm[static_cast<uint64_t>(r) * qElemsPerRow], qElemsPerRow);
+                inQQ.EnQue(qL);
+                qL = inQQ.DeQue<half>();
+                AscendC::Cast(qF32All[lr * qElemsPerRow], qL, AscendC::RoundMode::CAST_NONE, qElemsPerRow);
+                inQQ.FreeTensor(qL);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            uint32_t totalTiles = (static_cast<uint32_t>(gMaxVis) + IDX_TILE_B - 1) / IDX_TILE_B;
+            uint32_t tilesPerSplit = (totalTiles + plan.splitsPerGroup - 1) / plan.splitsPerGroup;
+            uint32_t tileStart = split * tilesPerSplit;
+            uint32_t tileEnd = tileStart + tilesPerSplit;
+            if (tileEnd > totalTiles) tileEnd = totalTiles;
+
+            bool hasTop[IDX_MAX_SHARED_ROWS];
+            for (uint32_t lr = 0; lr < gCnt; ++lr) hasTop[lr] = false;
+
+            uint32_t tCur = tileStart;
+            while (tCur < tileEnd) {
+                uint32_t tChunkEnd = tCur + 16;
+                if (tChunkEnd > tileEnd) tChunkEnd = tileEnd;
+                uint32_t nTilesInChunk = tChunkEnd - tCur;
+
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+
+                AscendC::Duplicate<float>(scoresAll, IDX_NEG_INF, gCnt * IDX_BLOCK_TOPK);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                for (uint32_t ti = 0; ti < nTilesInChunk; ++ti) {
+                    uint32_t tileId = tCur + ti;
+                    uint32_t blkBase = tileId * IDX_TILE_B;
+                    uint32_t logicalPage = blkBase / pageSize;
+                    uint32_t pageOff = blkBase % pageSize;
+                    int32_t physPage = (logicalPage < maxPages)
+                        ? btGm.GetValue(static_cast<uint64_t>(gReq) * btStride0 + logicalPage)
+                        : -1;
+                    bool validPage = (physPage >= 0) && (static_cast<uint32_t>(physPage) < numPages);
+
+                    for (uint32_t b = 0; b < IDX_TILE_B; ++b) {
+                        idxF32.SetValue(ti * IDX_TILE_B + b, static_cast<float>(static_cast<int32_t>(blkBase + b)));
+                    }
+
+                    if (!validPage) continue;
+
+                    // LOAD 32 COMPRESSED KEYS ONCE -> SHARED ACROSS ALL gCnt MTP QUERIES!
+                    uint64_t kOff = static_cast<uint64_t>(physPage) * ckStride0 + static_cast<uint64_t>(pageOff) * ckStride1;
+                    AscendC::LocalTensor<half> kL = inKQ.AllocTensor<half>();
+                    AscendC::DataCopy(kL, ckGm[kOff], IDX_TILE_B * IDX_HEAD_DIM);
+                    inKQ.EnQue(kL);
+                    kL = inKQ.DeQue<half>();
+                    AscendC::Cast(kF32, kL, AscendC::RoundMode::CAST_NONE, IDX_TILE_B * IDX_HEAD_DIM);
+                    inKQ.FreeTensor(kL);
+                    AscendC::PipeBarrier<PIPE_V>();
+
+                    for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                        if (static_cast<int32_t>(blkBase) >= visLocal[lr]) continue;
+                        AscendC::LocalTensor<float> logits32 = scoresAll[lr * IDX_BLOCK_TOPK + ti * IDX_TILE_B];
+                        AscendC::Duplicate<float>(logits32, 0.0f, IDX_TILE_B);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        for (uint32_t h = 0; h < numHeads; ++h) {
+                            AscendC::LocalTensor<float> qH = qF32All[lr * qElemsPerRow + h * IDX_HEAD_DIM];
+                            AccumulateHeadScore32F32(logits32, kF32, qH, prodLo, prodHi, dot32);
+                        }
+                        if (static_cast<int32_t>(blkBase + IDX_TILE_B) > visLocal[lr]) {
+                            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                            uint32_t validCnt = static_cast<uint32_t>(visLocal[lr] - static_cast<int32_t>(blkBase));
+                            for (uint32_t b = validCnt; b < IDX_TILE_B; ++b) {
+                                logits32.SetValue(b, IDX_NEG_INF);
+                            }
+                            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
+                            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
+                        }
+                    }
+                }
+                for (uint32_t b = nTilesInChunk * IDX_TILE_B; b < IDX_BLOCK_TOPK; ++b) {
+                    idxF32.SetValue(b, 0.0f);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID2);
+
+                for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                    AscendC::LocalTensor<float> sRow = scoresAll[lr * IDX_BLOCK_TOPK];
+                    AscendC::LocalTensor<float> accRow = topAccAll[lr * IDX_BLOCK_TOPK * IDX_PROP_STRIDE];
+                    if (!hasTop[lr]) {
+                        Sort512ProposalsF32(accRow, propTmp, sRow, idxF32);
+                        hasTop[lr] = true;
+                    } else {
+                        Sort512ProposalsF32(propDst, propTmp, sRow, idxF32);
+                        MergeTop512F32(accRow, propDst, mergeTmp);
+                    }
+                }
+                tCur = tChunkEnd;
+            }
+
+            if (plan.splitsPerGroup > 1U) {
+                for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                    AscendC::LocalTensor<float> accRow = topAccAll[lr * IDX_BLOCK_TOPK * IDX_PROP_STRIDE];
+                    if (!hasTop[lr]) {
+                        AscendC::Duplicate<float>(accRow, IDX_NEG_INF, IDX_BLOCK_TOPK * IDX_PROP_STRIDE);
+                        AscendC::PipeBarrier<PIPE_V>();
+                    }
+                    uint32_t ar = plan.groupActiveSlot[g][lr];
+                    uint64_t wsOff = (static_cast<uint64_t>(ar) * plan.splitsPerGroup + split) * IDX_BLOCK_TOPK * IDX_PROP_STRIDE;
+                    AscendC::LocalTensor<float> oL = outWsQ.AllocTensor<float>();
+                    AscendC::DataCopy(oL, accRow, IDX_BLOCK_TOPK * IDX_PROP_STRIDE);
+                    outWsQ.EnQue(oL);
+                    oL = outWsQ.DeQue<float>();
+                    AscendC::DataCopy(wsGm[wsOff], oL, IDX_BLOCK_TOPK * IDX_PROP_STRIDE);
+                    outWsQ.FreeTensor(oL);
+                }
+            } else {
+                // Direct extract & write (splitsPerGroup == 1 -> zero Stage 2 overhead!)
+                AscendC::LocalTensor<int32_t> row520 = propTmp.ReinterpretCast<int32_t>();
+                for (uint32_t lr = 0; lr < gCnt; ++lr) {
+                    uint32_t r = plan.groupRows[g][lr];
+                    int64_t qPos = logPosGm.GetValue(r);
+                    int32_t tails[3];
+                    ComputeTailTokens(qPos, seqLen, compressRatio, tails);
+
+                    AscendC::LocalTensor<float> accRow = topAccAll[lr * IDX_BLOCK_TOPK * IDX_PROP_STRIDE];
+                    AscendC::ProposalExtract(idxF32, accRow, 32, 5);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(row520, idxF32, AscendC::RoundMode::CAST_RINT, IDX_BLOCK_TOPK);
+                    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                    int32_t kKeep = visLocal[lr] < static_cast<int32_t>(IDX_BLOCK_TOPK)
+                        ? visLocal[lr]
+                        : static_cast<int32_t>(IDX_BLOCK_TOPK);
+                    for (int32_t i = kKeep; i < 512; ++i) row520.SetValue(i, -1);
+                    row520.SetValue(512, tails[0]);
+                    row520.SetValue(513, tails[1]);
+                    row520.SetValue(514, tails[2]);
+                    for (int32_t i = 515; i < 520; ++i) row520.SetValue(i, -1);
+                    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                    WritePackedIndexerRow(outGm, outWsQ, row520, r, rows, outputWidth);
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+        }
+        return;
+    }
 
     int32_t sharedReq = -1;
     int32_t maxVis = 0;
@@ -1926,8 +2672,9 @@ extern "C" __global__ __aicore__ void qsa_indexer_select_stage1_fp16_kernel(
     }
 }
 
-// Stage 2: Merge 8 cores' sorted 512-proposal lists into final Top-512 + tails!
-// Only executes when Path A (single-req, maxVis > 512 or !skipTopk) ran in Stage 1.
+// Stage 2: Merge splitsPerGroup sorted 512-proposal lists into final Top-512 + tails!
+// Supports BOTH grouped multi-req (#23602, rows <= 32, splitsPerGroup in {2, 4, 8})
+// AND legacy single-req path (enableGroupedK == 0, rows <= 4, 8 splits).
 extern "C" __global__ __aicore__ void qsa_indexer_select_stage2_fp16_kernel(
     __gm__ uint8_t* wsPropsPtr,
     __gm__ uint8_t* tokenToReqPtr,
@@ -1939,9 +2686,10 @@ extern "C" __global__ __aicore__ void qsa_indexer_select_stage2_fp16_kernel(
     uint32_t maxTotalBlocks,
     uint32_t compressRatio,
     uint32_t outputWidth,
-    uint32_t skipTopkWhenAllVisible) {
+    uint32_t skipTopkWhenAllVisible,
+    uint32_t enableGroupedK) {
     uint32_t blockIdx = AscendC::GetBlockIdx();
-    if (blockIdx >= rows || blockIdx >= IDX_MAX_SHARED_ROWS) return;
+    uint32_t blockNum = AscendC::GetBlockNum();
 
     AscendC::GlobalTensor<int32_t> t2rGm;
     AscendC::GlobalTensor<int64_t> logPosGm;
@@ -1949,6 +2697,96 @@ extern "C" __global__ __aicore__ void qsa_indexer_select_stage2_fp16_kernel(
     t2rGm.SetGlobalBuffer((__gm__ int32_t*)tokenToReqPtr, rows);
     logPosGm.SetGlobalBuffer((__gm__ int64_t*)logicalPosPtr, rows);
     seqLensGm.SetGlobalBuffer((__gm__ int32_t*)seqLensPtr, numReqs);
+
+    if (enableGroupedK != 0U && rows <= IDX_MAX_DECODE_ROWS) {
+        IdxGroupedPlan plan;
+        BuildGroupedIndexerPlan(
+            t2rGm, logPosGm, seqLensGm, rows, numReqs, compressRatio, maxTotalBlocks, skipTopkWhenAllVisible, plan);
+        if (plan.splitsPerGroup <= 1U || blockIdx >= plan.numActive) {
+            return;
+        }
+
+        AscendC::GlobalTensor<float> wsGm;
+        AscendC::GlobalTensor<int32_t> outGm;
+        wsGm.SetGlobalBuffer((__gm__ float*)wsPropsPtr,
+                             static_cast<uint64_t>(IDX_MAX_SHARED_ROWS) * MAX_310P_CORES * IDX_BLOCK_TOPK * IDX_PROP_STRIDE);
+        outGm.SetGlobalBuffer((__gm__ int32_t*)outPtr, static_cast<uint64_t>(rows) * outputWidth);
+
+        AscendC::TPipe pipe;
+        AscendC::TQue<AscendC::QuePosition::VECIN, 1> inPropQ;
+        AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outRowQ;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> accBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> candBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> mergeBuf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> idxF32Buf;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> row520Buf;
+
+        uint32_t propElems = IDX_BLOCK_TOPK * IDX_PROP_STRIDE;
+        pipe.InitBuffer(inPropQ, 1, propElems * sizeof(float));
+        pipe.InitBuffer(outRowQ, 1, 536 * sizeof(int32_t));
+        pipe.InitBuffer(accBuf, propElems * sizeof(float));
+        pipe.InitBuffer(candBuf, propElems * sizeof(float));
+        pipe.InitBuffer(mergeBuf, 2 * propElems * sizeof(float));
+        pipe.InitBuffer(idxF32Buf, IDX_BLOCK_TOPK * sizeof(float));
+        pipe.InitBuffer(row520Buf, 520 * sizeof(int32_t));
+
+        AscendC::LocalTensor<float> accL = accBuf.Get<float>();
+        AscendC::LocalTensor<float> candL = candBuf.Get<float>();
+        AscendC::LocalTensor<float> mergeL = mergeBuf.Get<float>();
+        AscendC::LocalTensor<float> idxF32 = idxF32Buf.Get<float>();
+        AscendC::LocalTensor<int32_t> row520 = row520Buf.Get<int32_t>();
+
+        for (uint32_t ar = blockIdx; ar < plan.numActive; ar += blockNum) {
+            uint32_t r = plan.activeRows[ar];
+            int32_t req = t2rGm.GetValue(r);
+            int32_t seqLen = seqLensGm.GetValue(req);
+            int64_t qPos = logPosGm.GetValue(r);
+            int32_t vis = ComputeVisibleBlocks(qPos, seqLen, compressRatio, maxTotalBlocks);
+            int32_t tails[3];
+            ComputeTailTokens(qPos, seqLen, compressRatio, tails);
+
+            uint64_t rowWsBase = static_cast<uint64_t>(ar) * plan.splitsPerGroup * propElems;
+            {
+                AscendC::LocalTensor<float> pL = inPropQ.AllocTensor<float>();
+                AscendC::DataCopy(pL, wsGm[rowWsBase], propElems);
+                inPropQ.EnQue(pL);
+                pL = inPropQ.DeQue<float>();
+                AscendC::DataCopy(accL, pL, propElems);
+                inPropQ.FreeTensor(pL);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            for (uint32_t s = 1; s < plan.splitsPerGroup; ++s) {
+                AscendC::LocalTensor<float> pL = inPropQ.AllocTensor<float>();
+                AscendC::DataCopy(pL, wsGm[rowWsBase + static_cast<uint64_t>(s) * propElems], propElems);
+                inPropQ.EnQue(pL);
+                pL = inPropQ.DeQue<float>();
+                AscendC::DataCopy(candL, pL, propElems);
+                inPropQ.FreeTensor(pL);
+                AscendC::PipeBarrier<PIPE_V>();
+                MergeTop512F32(accL, candL, mergeL);
+            }
+
+            AscendC::ProposalExtract(idxF32, accL, 32, 5);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(row520, idxF32, AscendC::RoundMode::CAST_RINT, IDX_BLOCK_TOPK);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+            int32_t kKeep = vis < static_cast<int32_t>(IDX_BLOCK_TOPK) ? vis : static_cast<int32_t>(IDX_BLOCK_TOPK);
+            for (int32_t i = kKeep; i < 512; ++i) row520.SetValue(i, -1);
+            row520.SetValue(512, tails[0]);
+            row520.SetValue(513, tails[1]);
+            row520.SetValue(514, tails[2]);
+            for (int32_t i = 515; i < 520; ++i) row520.SetValue(i, -1);
+
+            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            WritePackedIndexerRow(outGm, outRowQ, row520, r, rows, outputWidth);
+        }
+        return;
+    }
+
+    if (blockIdx >= rows || blockIdx >= IDX_MAX_SHARED_ROWS) return;
 
     int32_t sharedReq = -1;
     int32_t maxVis = 0;
@@ -2054,6 +2892,62 @@ extern "C" __global__ __aicore__ void qsa_indexer_select_stage2_fp16_kernel(
     WritePackedIndexerRow(outGm, outRowQ, row520, r, rows, outputWidth);
 }
 
+extern "C" int launch_qsa_indexer_select_v2_fp16(
+    void* stream,
+    void* query,
+    void* comp_cache,
+    void* block_table,
+    void* token_to_req,
+    void* logical_positions,
+    void* seq_lens,
+    void* out,
+    void* ws_props,
+    uint32_t rows,
+    uint32_t num_reqs,
+    uint32_t num_heads,
+    uint32_t num_pages,
+    uint32_t page_size,
+    uint32_t max_pages,
+    uint64_t ck_stride0,
+    uint64_t ck_stride1,
+    uint32_t bt_stride0,
+    uint32_t compress_ratio,
+    uint32_t output_width,
+    uint32_t skip_topk_when_all_visible,
+    uint32_t enable_grouped_k) {
+    if (rows == 0 || max_pages == 0 || num_pages == 0) return 0;
+    if (num_heads == 0 || num_heads > 8) return -1;
+    if (compress_ratio != 4 || page_size < 32 || (page_size % 32) != 0) return -1;
+    if (ck_stride1 != IDX_HEAD_DIM) return -1;
+    if (output_width < 515) return -1;
+    if (rows > 1 && output_width < 528 && (output_width % 16) != 0) return -1;
+    qsa_indexer_select_stage1_fp16_kernel<<<MAX_310P_CORES, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(query),
+        reinterpret_cast<uint8_t*>(comp_cache),
+        reinterpret_cast<uint8_t*>(block_table),
+        reinterpret_cast<uint8_t*>(token_to_req),
+        reinterpret_cast<uint8_t*>(logical_positions),
+        reinterpret_cast<uint8_t*>(seq_lens),
+        reinterpret_cast<uint8_t*>(out),
+        reinterpret_cast<uint8_t*>(ws_props),
+        rows, num_reqs, num_heads, num_pages, page_size, max_pages,
+        ck_stride0, ck_stride1, bt_stride0, compress_ratio, output_width,
+        skip_topk_when_all_visible, enable_grouped_k);
+    if ((enable_grouped_k != 0U && rows <= IDX_MAX_DECODE_ROWS) || rows <= IDX_MAX_SHARED_ROWS) {
+        uint32_t maxTotalBlocks = max_pages * page_size;
+        uint32_t stage2Dim = rows < MAX_310P_CORES ? rows : MAX_310P_CORES;
+        qsa_indexer_select_stage2_fp16_kernel<<<stage2Dim, nullptr, stream>>>(
+            reinterpret_cast<uint8_t*>(ws_props),
+            reinterpret_cast<uint8_t*>(token_to_req),
+            reinterpret_cast<uint8_t*>(logical_positions),
+            reinterpret_cast<uint8_t*>(seq_lens),
+            reinterpret_cast<uint8_t*>(out),
+            rows, num_reqs, maxTotalBlocks, compress_ratio, output_width,
+            skip_topk_when_all_visible, enable_grouped_k);
+    }
+    return 0;
+}
+
 extern "C" int launch_qsa_indexer_select_fp16(
     void* stream,
     void* query,
@@ -2076,41 +2970,11 @@ extern "C" int launch_qsa_indexer_select_fp16(
     uint32_t compress_ratio,
     uint32_t output_width,
     uint32_t skip_topk_when_all_visible) {
-    if (rows == 0 || max_pages == 0 || num_pages == 0) return 0;
-    // Strict ABI + UB + 64B row-boundary guards:
-    // - Stage 1 UB = 198,784 + 2,304 * num_heads <= 256 KiB => num_heads <= 8.
-    // - Contiguous 32-key tile load requires page_size % 32 == 0 and ck_stride1 == 128.
-    // - Multi-row 64B cacheline partitioning requires output_width >= 528 (or multiple of 16)
-    //   so row r+1's clStart never overlaps row r's [512..514] tail slots!
-    if (num_heads == 0 || num_heads > 8) return -1;
-    if (compress_ratio != 4 || page_size < 32 || (page_size % 32) != 0) return -1;
-    if (ck_stride1 != IDX_HEAD_DIM) return -1;
-    if (output_width < 515) return -1;
-    if (rows > 1 && output_width < 528 && (output_width % 16) != 0) return -1;
-    qsa_indexer_select_stage1_fp16_kernel<<<MAX_310P_CORES, nullptr, stream>>>(
-        reinterpret_cast<uint8_t*>(query),
-        reinterpret_cast<uint8_t*>(comp_cache),
-        reinterpret_cast<uint8_t*>(block_table),
-        reinterpret_cast<uint8_t*>(token_to_req),
-        reinterpret_cast<uint8_t*>(logical_positions),
-        reinterpret_cast<uint8_t*>(seq_lens),
-        reinterpret_cast<uint8_t*>(out),
-        reinterpret_cast<uint8_t*>(ws_props),
-        rows, num_reqs, num_heads, num_pages, page_size, max_pages,
+    return launch_qsa_indexer_select_v2_fp16(
+        stream, query, comp_cache, block_table, token_to_req, logical_positions, seq_lens,
+        out, ws_props, rows, num_reqs, num_heads, num_pages, page_size, max_pages,
         ck_stride0, ck_stride1, bt_stride0, compress_ratio, output_width,
-        skip_topk_when_all_visible);
-    if (rows <= IDX_MAX_SHARED_ROWS) {
-        uint32_t maxTotalBlocks = max_pages * page_size;
-        qsa_indexer_select_stage2_fp16_kernel<<<rows, nullptr, stream>>>(
-            reinterpret_cast<uint8_t*>(ws_props),
-            reinterpret_cast<uint8_t*>(token_to_req),
-            reinterpret_cast<uint8_t*>(logical_positions),
-            reinterpret_cast<uint8_t*>(seq_lens),
-            reinterpret_cast<uint8_t*>(out),
-            rows, num_reqs, maxTotalBlocks, compress_ratio, output_width,
-            skip_topk_when_all_visible);
-    }
-    return 0;
+        skip_topk_when_all_visible, 1U);
 }
 
 // ===========================================================================
@@ -2858,5 +3722,1021 @@ extern "C" int launch_qsa_sparse_gqa_fp16(
             rows, num_q_heads, num_kv_heads, page_size, k_stride1, v_stride1,
             num_reqs, groups, ci_stride0, defaultNumSplits);
     }
+    return 0;
+}
+
+// ===========================================================================
+// Kernel 6: Fused QSA Metadata Builder (replaces ~45 PyTorch/AICPU ops/call!)
+//   Single-core single-launch exact replacement for _build_qsa_metadata_torch:
+//   computes token_to_req, logical_positions, visible_blocks, optional
+//   slot_mapping (circular or compressed), and optional k_work_metadata.
+//   Uses 32B-aligned UB->GM DataCopy tiles (host ABI asserts buffer capacity).
+// ===========================================================================
+namespace {
+
+constexpr uint32_t META_TILE_T = 64;   // 64 int32 = 256B, 64 int64 = 512B (32B aligned)
+constexpr uint32_t META_TILE_W = 64;   // 64 work items * 2 int32 = 512B (32B aligned)
+
+__aicore__ inline int64_t FloorDiv64(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    int64_t r = a % b;
+    if (r < 0) q -= 1;
+    return q;
+}
+
+__aicore__ inline int64_t FloorMod64(int64_t a, int64_t b) {
+    int64_t r = a % b;
+    if (r < 0) r += b;
+    return r;
+}
+
+__aicore__ inline void FlushKWorkTile(
+    AscendC::GlobalTensor<int32_t>& kwGm,
+    AscendC::LocalTensor<int32_t>& kwL,
+    uint32_t& tileStart,
+    uint32_t& tilePos,
+    uint32_t count) {
+    uint32_t elems = count * 2U;
+    uint32_t alignedElems = ((elems + 7U) / 8U) * 8U;
+    for (uint32_t k = elems; k < alignedElems; ++k) {
+        kwL.SetValue(k, -1);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+    AscendC::DataCopy(kwGm[tileStart * 2U], kwL, alignedElems);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
+    tileStart += count;
+    tilePos = 0U;
+}
+
+}  // namespace
+
+extern "C" __global__ __aicore__ void qsa_build_metadata_310p_kernel(
+    __gm__ uint8_t* qslPtr,
+    __gm__ uint8_t* seqLensPtr,
+    __gm__ uint8_t* commonSlotPtr,
+    __gm__ uint8_t* btPtr,
+    __gm__ uint8_t* t2rOutPtr,
+    __gm__ uint8_t* logPosOutPtr,
+    __gm__ uint8_t* visOutPtr,
+    __gm__ uint8_t* slotOutPtr,
+    __gm__ uint8_t* kWorkOutPtr,
+    uint32_t numReqs,
+    uint32_t numMappedTokens,
+    uint32_t numTokens,
+    uint32_t btStride0,
+    uint32_t btCols,
+    uint32_t storageBlockSize,
+    uint32_t compressRatio,
+    uint32_t circularBufferSize,
+    uint32_t writeSlotMapping,
+    uint32_t maxKWork) {
+    if (AscendC::GetBlockIdx() != 0) return;
+
+    AscendC::GlobalTensor<int32_t> qslGm;
+    AscendC::GlobalTensor<int32_t> seqGm;
+    AscendC::GlobalTensor<int64_t> cSlotGm;
+    AscendC::GlobalTensor<int32_t> btGm;
+    AscendC::GlobalTensor<int32_t> t2rGm;
+    AscendC::GlobalTensor<int64_t> lpGm;
+    AscendC::GlobalTensor<int32_t> visGm;
+    AscendC::GlobalTensor<int64_t> slotGm;
+    AscendC::GlobalTensor<int32_t> kwGm;
+
+    uint32_t alignedT32 = ((numTokens + 7U) / 8U) * 8U;
+    uint32_t alignedT64 = ((numTokens + 3U) / 4U) * 4U;
+
+    if (numReqs > 0U) {
+        qslGm.SetGlobalBuffer((__gm__ int32_t*)qslPtr, numReqs + 1U);
+        seqGm.SetGlobalBuffer((__gm__ int32_t*)seqLensPtr, numReqs);
+    }
+    if (commonSlotPtr != nullptr && numTokens > 0U) {
+        cSlotGm.SetGlobalBuffer((__gm__ int64_t*)commonSlotPtr, numTokens);
+    }
+    if (btPtr != nullptr && btCols > 0U && numReqs > 0U) {
+        btGm.SetGlobalBuffer((__gm__ int32_t*)btPtr, static_cast<uint64_t>(numReqs) * btStride0);
+    }
+    if (numTokens > 0U) {
+        t2rGm.SetGlobalBuffer((__gm__ int32_t*)t2rOutPtr, alignedT32);
+        lpGm.SetGlobalBuffer((__gm__ int64_t*)logPosOutPtr, alignedT64);
+        visGm.SetGlobalBuffer((__gm__ int32_t*)visOutPtr, alignedT32);
+        if (writeSlotMapping != 0U) {
+            slotGm.SetGlobalBuffer((__gm__ int64_t*)slotOutPtr, alignedT64);
+        }
+    }
+    if (maxKWork > 0U && kWorkOutPtr != nullptr) {
+        uint32_t alignedW2 = ((maxKWork * 2U + 7U) / 8U) * 8U;
+        kwGm.SetGlobalBuffer((__gm__ int32_t*)kWorkOutPtr, alignedW2);
+    }
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> t2rBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> lpBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> visBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> slotBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> kwBuf;
+
+    pipe.InitBuffer(t2rBuf, META_TILE_T * sizeof(int32_t));
+    pipe.InitBuffer(lpBuf, META_TILE_T * sizeof(int64_t));
+    pipe.InitBuffer(visBuf, META_TILE_T * sizeof(int32_t));
+    pipe.InitBuffer(slotBuf, META_TILE_T * sizeof(int64_t));
+    pipe.InitBuffer(kwBuf, META_TILE_W * 2U * sizeof(int32_t));
+
+    AscendC::LocalTensor<int32_t> t2rL = t2rBuf.Get<int32_t>();
+    AscendC::LocalTensor<int64_t> lpL = lpBuf.Get<int64_t>();
+    AscendC::LocalTensor<int32_t> visL = visBuf.Get<int32_t>();
+    AscendC::LocalTensor<int64_t> slotL = slotBuf.Get<int64_t>();
+    AscendC::LocalTensor<int32_t> kwL = kwBuf.Get<int32_t>();
+
+    int64_t compRatio64 = static_cast<int64_t>(compressRatio);
+    int64_t storBlk64 = static_cast<int64_t>(storageBlockSize);
+    int64_t circ64 = static_cast<int64_t>(circularBufferSize);
+    int32_t numReqsI32 = static_cast<int32_t>(numReqs);
+
+    // 1. Per-token metadata in 64-token tiles (monotonic request cursor O(T + R)!)
+    int32_t curReq = 0;
+    int32_t curStart = (numReqs > 0U) ? qslGm.GetValue(0) : 0;
+    int32_t curEnd = (numReqs > 0U) ? qslGm.GetValue(1) : 0;
+    int32_t curSeq = (numReqs > 0U) ? seqGm.GetValue(0) : 0;
+
+    for (uint32_t base = 0U; base < numTokens; base += META_TILE_T) {
+        uint32_t cnt = numTokens - base;
+        if (cnt > META_TILE_T) cnt = META_TILE_T;
+        uint32_t cnt32 = ((cnt + 7U) / 8U) * 8U;
+        uint32_t cnt64 = ((cnt + 3U) / 4U) * 4U;
+
+        for (uint32_t j = 0U; j < cnt; ++j) {
+            uint32_t tok = base + j;
+            bool mapped = (tok < numMappedTokens) && (numReqs > 0U);
+            int32_t req = 0;
+            int64_t logPos = -1;
+            int32_t vis = 0;
+            int64_t slot = -1;
+
+            if (mapped) {
+                int32_t tokI = static_cast<int32_t>(tok);
+                while (curReq + 1 < numReqsI32 && curEnd <= tokI) {
+                    ++curReq;
+                    curStart = curEnd;
+                    curEnd = qslGm.GetValue(static_cast<uint32_t>(curReq + 1));
+                    curSeq = seqGm.GetValue(static_cast<uint32_t>(curReq));
+                }
+                req = curReq;
+                int32_t qLen = curEnd - curStart;
+                logPos = (static_cast<int64_t>(curSeq) - static_cast<int64_t>(qLen)) +
+                         static_cast<int64_t>(tokI - curStart);
+                int64_t v1 = FloorDiv64(logPos + 1, compRatio64);
+                int64_t v2 = FloorDiv64(static_cast<int64_t>(curSeq), compRatio64);
+                int64_t vmin = (v1 < v2) ? v1 : v2;
+                if (vmin < 0) vmin = 0;
+                vis = static_cast<int32_t>(vmin);
+
+                if (writeSlotMapping != 0U) {
+                    if (circularBufferSize > 0U) {
+                        bool ok = (logPos >= 0) &&
+                                  (static_cast<int64_t>(tokI) + circ64 >= static_cast<int64_t>(curEnd)) &&
+                                  (btPtr != nullptr) &&
+                                  (btCols > 0U);
+                        if (ok) {
+                            int32_t phys = btGm.GetValue(static_cast<uint64_t>(req) * btStride0);
+                            if (phys > 0) {
+                                slot = static_cast<int64_t>(phys) * circ64 + FloorMod64(logPos, circ64);
+                            }
+                        }
+                    } else if (compressRatio != 1U) {
+                        int64_t clampedPos = (logPos > 0) ? logPos : 0;
+                        int64_t compPos = clampedPos / compRatio64;
+                        int64_t logBlk = compPos / storBlk64;
+                        bool ok = (logPos >= 0) &&
+                                  (((logPos + 1) % compRatio64) == 0) &&
+                                  (btPtr != nullptr) &&
+                                  (logBlk >= 0) &&
+                                  (logBlk < static_cast<int64_t>(btCols));
+                        if (ok) {
+                            int32_t phys = btGm.GetValue(
+                                static_cast<uint64_t>(req) * btStride0 + static_cast<uint64_t>(logBlk));
+                            int64_t cSlot = (commonSlotPtr != nullptr) ? cSlotGm.GetValue(tok) : 0;
+                            if (phys >= 0 && cSlot >= 0) {
+                                slot = static_cast<int64_t>(phys) * storBlk64 + (compPos % storBlk64);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Padded token: token_to_req = 0, logical_positions = -1, visible_blocks = 0, slot = -1
+                req = 0;
+                logPos = -1;
+                vis = 0;
+                slot = -1;
+            }
+
+            t2rL.SetValue(j, req);
+            lpL.SetValue(j, logPos);
+            visL.SetValue(j, vis);
+            if (writeSlotMapping != 0U) {
+                slotL.SetValue(j, slot);
+            }
+        }
+        for (uint32_t j = cnt; j < cnt32; ++j) {
+            t2rL.SetValue(j, 0);
+            visL.SetValue(j, 0);
+        }
+        for (uint32_t j = cnt; j < cnt64; ++j) {
+            lpL.SetValue(j, -1);
+            if (writeSlotMapping != 0U) slotL.SetValue(j, -1);
+        }
+
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::DataCopy(t2rGm[base], t2rL, cnt32);
+        AscendC::DataCopy(lpGm[base], lpL, cnt64);
+        AscendC::DataCopy(visGm[base], visL, cnt32);
+        if (writeSlotMapping != 0U) {
+            AscendC::DataCopy(slotGm[base], slotL, cnt64);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    }
+
+    // 2. Optional k_work_metadata [maxKWork, 2] int32
+    if (maxKWork > 0U && kWorkOutPtr != nullptr) {
+        uint32_t wEmitted = 0U;
+        uint32_t tileStart = 0U;
+        uint32_t tilePos = 0U;
+
+        for (uint32_t r = 0U; r < numReqs && wEmitted < maxKWork; ++r) {
+            int32_t qStart = qslGm.GetValue(r);
+            int32_t qEnd = qslGm.GetValue(r + 1U);
+            int32_t qLen = qEnd - qStart;
+            if (qLen <= 0) continue;
+            int32_t seqLen = seqGm.GetValue(r);
+            int64_t chunkStart = static_cast<int64_t>(seqLen) - static_cast<int64_t>(qLen);
+            int64_t nGroups = FloorDiv64(static_cast<int64_t>(seqLen), compRatio64) -
+                              FloorDiv64(chunkStart, compRatio64);
+            int32_t nWork = (nGroups > 1) ? static_cast<int32_t>(nGroups) : 1;
+            for (int32_t loc = 0; loc < nWork && wEmitted < maxKWork; ++loc) {
+                kwL.SetValue(tilePos * 2U, static_cast<int32_t>(r));
+                kwL.SetValue(tilePos * 2U + 1U, loc);
+                ++tilePos;
+                ++wEmitted;
+                if (tilePos == META_TILE_W) {
+                    FlushKWorkTile(kwGm, kwL, tileStart, tilePos, META_TILE_W);
+                }
+            }
+        }
+        while (wEmitted < maxKWork) {
+            kwL.SetValue(tilePos * 2U, -1);
+            kwL.SetValue(tilePos * 2U + 1U, -1);
+            ++tilePos;
+            ++wEmitted;
+            if (tilePos == META_TILE_W) {
+                FlushKWorkTile(kwGm, kwL, tileStart, tilePos, META_TILE_W);
+            }
+        }
+        if (tilePos > 0U) {
+            FlushKWorkTile(kwGm, kwL, tileStart, tilePos, tilePos);
+        }
+    }
+}
+
+extern "C" int launch_qsa_build_metadata_310p(
+    void* stream,
+    void* query_start_loc,
+    void* seq_lens,
+    void* common_slot_mapping,
+    void* block_table,
+    void* token_to_req_out,
+    void* logical_positions_out,
+    void* visible_blocks_out,
+    void* slot_mapping_out,
+    void* k_work_metadata_out,
+    uint32_t num_reqs,
+    uint32_t num_mapped_tokens,
+    uint32_t num_tokens,
+    uint32_t out_buf_cap,
+    uint32_t bt_stride0,
+    uint32_t bt_cols,
+    uint32_t storage_block_size,
+    uint32_t compress_ratio,
+    uint32_t circular_buffer_size,
+    uint32_t write_slot_mapping,
+    uint32_t max_k_work,
+    uint32_t k_work_cap) {
+    if (num_tokens == 0U && (max_k_work == 0U || k_work_metadata_out == nullptr)) return 0;
+    if (compress_ratio == 0U || storage_block_size == 0U) return -1;
+    if (num_reqs > 0U && (query_start_loc == nullptr || seq_lens == nullptr)) return -1;
+    if (num_tokens > 0U) {
+        uint32_t alignedT32 = ((num_tokens + 7U) / 8U) * 8U;
+        if (out_buf_cap < alignedT32) return -1;
+        if (token_to_req_out == nullptr ||
+            logical_positions_out == nullptr ||
+            visible_blocks_out == nullptr ||
+            (reinterpret_cast<uintptr_t>(token_to_req_out) & 31U) != 0U ||
+            (reinterpret_cast<uintptr_t>(logical_positions_out) & 31U) != 0U ||
+            (reinterpret_cast<uintptr_t>(visible_blocks_out) & 31U) != 0U) {
+            return -1;
+        }
+        if (write_slot_mapping != 0U &&
+            (slot_mapping_out == nullptr || (reinterpret_cast<uintptr_t>(slot_mapping_out) & 31U) != 0U)) {
+            return -1;
+        }
+    }
+    if (max_k_work > 0U && k_work_metadata_out != nullptr) {
+        uint32_t alignedW = ((max_k_work + 3U) / 4U) * 4U;
+        if (k_work_cap < alignedW) return -1;
+        if ((reinterpret_cast<uintptr_t>(k_work_metadata_out) & 31U) != 0U) {
+            return -1;
+        }
+    }
+
+    qsa_build_metadata_310p_kernel<<<1, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(query_start_loc),
+        reinterpret_cast<uint8_t*>(seq_lens),
+        reinterpret_cast<uint8_t*>(common_slot_mapping),
+        reinterpret_cast<uint8_t*>(block_table),
+        reinterpret_cast<uint8_t*>(token_to_req_out),
+        reinterpret_cast<uint8_t*>(logical_positions_out),
+        reinterpret_cast<uint8_t*>(visible_blocks_out),
+        reinterpret_cast<uint8_t*>(slot_mapping_out),
+        reinterpret_cast<uint8_t*>(k_work_metadata_out),
+        num_reqs,
+        num_mapped_tokens,
+        num_tokens,
+        bt_stride0,
+        bt_cols,
+        storage_block_size,
+        compress_ratio,
+        circular_buffer_size,
+        write_slot_mapping,
+        max_k_work);
+    return 0;
+}
+
+// ===========================================================================
+// Kernel 7–9: Fused MTP QSA Draft-Decode Control & Metadata Kernels
+//   Replaces per-step host slot_mapping + 3x _build_qsa_metadata_torch +
+//   _sync_captured_metadata_tensors (~35 eager ops) + update_draft_inputs_cpu
+//   (AICPU index_put_ + 8 eager ops) + _prepare_decode_inputs (11 eager ops)
+//   with 3 single-launch, zero-32B-spill Ascend C++ kernels!
+// ===========================================================================
+namespace {
+
+template <typename T>
+__aicore__ inline void FlushScalarRange(AscendC::GlobalTensor<T>& gm, uint32_t count) {
+    if (count == 0U) return;
+    constexpr uint32_t ELEMS_PER_LINE = 64U / static_cast<uint32_t>(sizeof(T));
+    for (uint32_t i = 0U; i < count; i += ELEMS_PER_LINE) {
+        AscendC::DataCacheCleanAndInvalid<T, AscendC::CacheLine::SINGLE_CACHE_LINE>(gm[i]);
+    }
+    AscendC::DataCacheCleanAndInvalid<T, AscendC::CacheLine::SINGLE_CACHE_LINE>(gm[count - 1U]);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Kernel 7: Fused Single-Step MTP QSA Draft Metadata + Slot-Mapping Builder
+//   Writes directly into captured ACLGraph metadata & slot tensors on NPU
+//   with zero host sync, zero 32B DMA spill, and bit-for-bit parity with
+//   compute_slot_mappings + _build_draft_attn_metadata + _sync_captured.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __aicore__ void qsa_mtp_prepare_draft_step_310p_kernel(
+    __gm__ uint8_t* seqLensInPtr,
+    __gm__ uint8_t* posInPtr,
+    __gm__ uint8_t* btMainPtr,
+    __gm__ uint8_t* btRawPtr,
+    __gm__ uint8_t* btCompPtr,
+    __gm__ uint8_t* curStepOutPtr,
+    __gm__ uint8_t* mainSlotOutPtr,
+    __gm__ uint8_t* mainSlotAuxOutPtr,
+    __gm__ uint8_t* rawSeqOutPtr,
+    __gm__ uint8_t* rawQslOutPtr,
+    __gm__ uint8_t* rawT2rOutPtr,
+    __gm__ uint8_t* rawLpOutPtr,
+    __gm__ uint8_t* rawVisOutPtr,
+    __gm__ uint8_t* rawSlotOutPtr,
+    __gm__ uint8_t* compSeqOutPtr,
+    __gm__ uint8_t* compQslOutPtr,
+    __gm__ uint8_t* compT2rOutPtr,
+    __gm__ uint8_t* compLpOutPtr,
+    __gm__ uint8_t* compVisOutPtr,
+    __gm__ uint8_t* compSlotOutPtr,
+    __gm__ uint8_t* compKWorkOutPtr,
+    uint32_t numReqs,
+    uint32_t numTokens,
+    uint32_t stepValue,
+    uint32_t updateMeta,
+    uint32_t btMainStride0,
+    uint32_t btMainCols,
+    uint32_t mainKernelBlkSize,
+    uint32_t btRawStride0,
+    uint32_t btRawCols,
+    uint32_t rawCircBufSize,
+    uint32_t btCompStride0,
+    uint32_t btCompCols,
+    uint32_t compStorBlkSize,
+    uint32_t compRatio,
+    uint32_t compKernelBlkSize,
+    uint32_t maxKWork,
+    uint32_t mainSlotIsInt64) {
+    if (AscendC::GetBlockIdx() != 0) return;
+
+    if (curStepOutPtr != nullptr) {
+        AscendC::GlobalTensor<int64_t> stepGm;
+        stepGm.SetGlobalBuffer((__gm__ int64_t*)curStepOutPtr, 1U);
+        stepGm.SetValue(0U, static_cast<int64_t>(stepValue));
+        FlushScalarRange(stepGm, 1U);
+    }
+
+    if (updateMeta == 0U || numTokens == 0U) {
+        return;
+    }
+
+    AscendC::GlobalTensor<int32_t> seqInGm;
+    AscendC::GlobalTensor<int64_t> posInGm;
+    AscendC::GlobalTensor<int32_t> btMainGm;
+    AscendC::GlobalTensor<int32_t> btRawGm;
+    AscendC::GlobalTensor<int32_t> btCompGm;
+
+    if (numReqs > 0U) {
+        seqInGm.SetGlobalBuffer((__gm__ int32_t*)seqLensInPtr, numReqs);
+        posInGm.SetGlobalBuffer((__gm__ int64_t*)posInPtr, numReqs);
+        if (btMainPtr != nullptr && btMainCols > 0U) {
+            btMainGm.SetGlobalBuffer((__gm__ int32_t*)btMainPtr, static_cast<uint64_t>(numReqs) * btMainStride0);
+        }
+        if (btRawPtr != nullptr && btRawCols > 0U) {
+            btRawGm.SetGlobalBuffer((__gm__ int32_t*)btRawPtr, static_cast<uint64_t>(numReqs) * btRawStride0);
+        }
+        if (btCompPtr != nullptr && btCompCols > 0U) {
+            btCompGm.SetGlobalBuffer((__gm__ int32_t*)btCompPtr, static_cast<uint64_t>(numReqs) * btCompStride0);
+        }
+    }
+
+    AscendC::GlobalTensor<int32_t> mainSlot32Gm;
+    AscendC::GlobalTensor<int64_t> mainSlot64Gm;
+    AscendC::GlobalTensor<int32_t> mainSlotAux32Gm;
+    AscendC::GlobalTensor<int64_t> mainSlotAux64Gm;
+    if (mainSlotOutPtr != nullptr) {
+        if (mainSlotIsInt64 != 0U) {
+            mainSlot64Gm.SetGlobalBuffer((__gm__ int64_t*)mainSlotOutPtr, numTokens);
+        } else {
+            mainSlot32Gm.SetGlobalBuffer((__gm__ int32_t*)mainSlotOutPtr, numTokens);
+        }
+    }
+    if (mainSlotAuxOutPtr != nullptr) {
+        if (mainSlotIsInt64 != 0U) {
+            mainSlotAux64Gm.SetGlobalBuffer((__gm__ int64_t*)mainSlotAuxOutPtr, numTokens);
+        } else {
+            mainSlotAux32Gm.SetGlobalBuffer((__gm__ int32_t*)mainSlotAuxOutPtr, numTokens);
+        }
+    }
+
+    AscendC::GlobalTensor<int32_t> rawSeqGm;
+    AscendC::GlobalTensor<int32_t> rawQslGm;
+    AscendC::GlobalTensor<int32_t> rawT2rGm;
+    AscendC::GlobalTensor<int64_t> rawLpGm;
+    AscendC::GlobalTensor<int32_t> rawVisGm;
+    AscendC::GlobalTensor<int64_t> rawSlotGm;
+    if (rawSeqOutPtr != nullptr) rawSeqGm.SetGlobalBuffer((__gm__ int32_t*)rawSeqOutPtr, numTokens);
+    if (rawQslOutPtr != nullptr) rawQslGm.SetGlobalBuffer((__gm__ int32_t*)rawQslOutPtr, numTokens + 1U);
+    if (rawT2rOutPtr != nullptr) rawT2rGm.SetGlobalBuffer((__gm__ int32_t*)rawT2rOutPtr, numTokens);
+    if (rawLpOutPtr != nullptr) rawLpGm.SetGlobalBuffer((__gm__ int64_t*)rawLpOutPtr, numTokens);
+    if (rawVisOutPtr != nullptr) rawVisGm.SetGlobalBuffer((__gm__ int32_t*)rawVisOutPtr, numTokens);
+    if (rawSlotOutPtr != nullptr) rawSlotGm.SetGlobalBuffer((__gm__ int64_t*)rawSlotOutPtr, numTokens);
+
+    AscendC::GlobalTensor<int32_t> compSeqGm;
+    AscendC::GlobalTensor<int32_t> compQslGm;
+    AscendC::GlobalTensor<int32_t> compT2rGm;
+    AscendC::GlobalTensor<int64_t> compLpGm;
+    AscendC::GlobalTensor<int32_t> compVisGm;
+    AscendC::GlobalTensor<int64_t> compSlotGm;
+    AscendC::GlobalTensor<int32_t> compKwGm;
+    if (compSeqOutPtr != nullptr) compSeqGm.SetGlobalBuffer((__gm__ int32_t*)compSeqOutPtr, numTokens);
+    if (compQslOutPtr != nullptr) compQslGm.SetGlobalBuffer((__gm__ int32_t*)compQslOutPtr, numTokens + 1U);
+    if (compT2rOutPtr != nullptr) compT2rGm.SetGlobalBuffer((__gm__ int32_t*)compT2rOutPtr, numTokens);
+    if (compLpOutPtr != nullptr) compLpGm.SetGlobalBuffer((__gm__ int64_t*)compLpOutPtr, numTokens);
+    if (compVisOutPtr != nullptr) compVisGm.SetGlobalBuffer((__gm__ int32_t*)compVisOutPtr, numTokens);
+    if (compSlotOutPtr != nullptr) compSlotGm.SetGlobalBuffer((__gm__ int64_t*)compSlotOutPtr, numTokens);
+    if (compKWorkOutPtr != nullptr && maxKWork > 0U) {
+        compKwGm.SetGlobalBuffer((__gm__ int32_t*)compKWorkOutPtr, maxKWork * 2U);
+    }
+
+    int64_t mainKbs64 = static_cast<int64_t>(mainKernelBlkSize);
+    int64_t rawCirc64 = static_cast<int64_t>(rawCircBufSize);
+    int64_t compStor64 = static_cast<int64_t>(compStorBlkSize);
+    int64_t compRatio64 = static_cast<int64_t>(compRatio);
+    int64_t compKbs64 = static_cast<int64_t>(compKernelBlkSize);
+
+    for (uint32_t r = 0U; r < numTokens; ++r) {
+        bool active = (r < numReqs);
+        int32_t seqLen = active ? seqInGm.GetValue(r) : 0;
+        int64_t pos = active ? posInGm.GetValue(r) : -1;
+        int64_t logPos = active ? (static_cast<int64_t>(seqLen) - 1) : -1;
+        int32_t t2r = active ? static_cast<int32_t>(r) : 0;
+
+        // 1. Main QSA slot_mapping (q_len = 1)
+        int64_t mainSlot = -1;
+        if (active && pos >= 0 && btMainPtr != nullptr && btMainCols > 0U && mainKbs64 > 0) {
+            int64_t bIdx = pos / mainKbs64;
+            if (bIdx >= 0 && bIdx < static_cast<int64_t>(btMainCols)) {
+                int32_t pBlk = btMainGm.GetValue(static_cast<uint64_t>(r) * btMainStride0 + static_cast<uint64_t>(bIdx));
+                if (pBlk >= 0) {
+                    mainSlot = static_cast<int64_t>(pBlk) * mainKbs64 + (pos % mainKbs64);
+                }
+            }
+        }
+        if (mainSlotOutPtr != nullptr) {
+            if (mainSlotIsInt64 != 0U) mainSlot64Gm.SetValue(r, mainSlot);
+            else mainSlot32Gm.SetValue(r, static_cast<int32_t>(mainSlot));
+        }
+        if (mainSlotAuxOutPtr != nullptr) {
+            if (mainSlotIsInt64 != 0U) mainSlotAux64Gm.SetValue(r, mainSlot);
+            else mainSlotAux32Gm.SetValue(r, static_cast<int32_t>(mainSlot));
+        }
+
+        // 2. Raw key cache (circular buffer, compress_ratio = 1)
+        int32_t rawVis = (active && seqLen > 0) ? seqLen : 0;
+        int64_t rawSlot = -1;
+        if (active && logPos >= 0 && btRawPtr != nullptr && btRawCols > 0U && rawCirc64 > 0) {
+            int32_t pBlk = btRawGm.GetValue(static_cast<uint64_t>(r) * btRawStride0);
+            if (pBlk > 0) {
+                rawSlot = static_cast<int64_t>(pBlk) * rawCirc64 + FloorMod64(logPos, rawCirc64);
+            }
+        }
+        if (rawSeqOutPtr != nullptr) rawSeqGm.SetValue(r, seqLen);
+        if (rawT2rOutPtr != nullptr) rawT2rGm.SetValue(r, t2r);
+        if (rawLpOutPtr != nullptr) rawLpGm.SetValue(r, logPos);
+        if (rawVisOutPtr != nullptr) rawVisGm.SetValue(r, rawVis);
+        if (rawSlotOutPtr != nullptr) rawSlotGm.SetValue(r, rawSlot);
+
+        // 3. Compressed key cache (compress_ratio = compRatio > 1)
+        int32_t compVis = (active && seqLen > 0 && compRatio64 > 0)
+            ? static_cast<int32_t>(FloorDiv64(static_cast<int64_t>(seqLen), compRatio64))
+            : 0;
+        int64_t compSlot = -1;
+        if (active && logPos >= 0 && compRatio64 > 1 && compStor64 > 0 &&
+            (((logPos + 1) % compRatio64) == 0) && btCompPtr != nullptr && btCompCols > 0U) {
+            int64_t compPos = logPos / compRatio64;
+            int64_t logBlk = compPos / compStor64;
+            if (logBlk >= 0 && logBlk < static_cast<int64_t>(btCompCols)) {
+                int32_t pBlk = btCompGm.GetValue(
+                    static_cast<uint64_t>(r) * btCompStride0 + static_cast<uint64_t>(logBlk));
+                bool cSlotOk = true;
+                if (compKbs64 > 0) {
+                    if (pos < 0) {
+                        cSlotOk = false;
+                    } else {
+                        int64_t cBlk = pos / compKbs64;
+                        if (cBlk < 0 || cBlk >= static_cast<int64_t>(btCompCols)) {
+                            cSlotOk = false;
+                        } else {
+                            int32_t cPhys = btCompGm.GetValue(
+                                static_cast<uint64_t>(r) * btCompStride0 + static_cast<uint64_t>(cBlk));
+                            if (cPhys < 0) cSlotOk = false;
+                        }
+                    }
+                }
+                if (pBlk >= 0 && cSlotOk) {
+                    compSlot = static_cast<int64_t>(pBlk) * compStor64 + (compPos % compStor64);
+                }
+            }
+        }
+        if (compSeqOutPtr != nullptr) compSeqGm.SetValue(r, seqLen);
+        if (compT2rOutPtr != nullptr) compT2rGm.SetValue(r, t2r);
+        if (compLpOutPtr != nullptr) compLpGm.SetValue(r, logPos);
+        if (compVisOutPtr != nullptr) compVisGm.SetValue(r, compVis);
+        if (compSlotOutPtr != nullptr) compSlotGm.SetValue(r, compSlot);
+    }
+
+    // 4. query_start_loc = [0, 1, ..., numReqs, numReqs, ...]
+    for (uint32_t i = 0U; i <= numTokens; ++i) {
+        int32_t qv = static_cast<int32_t>(i <= numReqs ? i : numReqs);
+        if (rawQslOutPtr != nullptr) rawQslGm.SetValue(i, qv);
+        if (compQslOutPtr != nullptr) compQslGm.SetValue(i, qv);
+    }
+
+    // 5. k_work_metadata: q_len=1 => (w, 0) for w < numReqs, else (-1, -1)
+    if (compKWorkOutPtr != nullptr && maxKWork > 0U) {
+        for (uint32_t w = 0U; w < maxKWork; ++w) {
+            if (w < numReqs) {
+                compKwGm.SetValue(w * 2U, static_cast<int32_t>(w));
+                compKwGm.SetValue(w * 2U + 1U, 0);
+            } else {
+                compKwGm.SetValue(w * 2U, -1);
+                compKwGm.SetValue(w * 2U + 1U, -1);
+            }
+        }
+        FlushScalarRange(compKwGm, maxKWork * 2U);
+    }
+
+    // Flush all written scalar buffers to GM
+    if (mainSlotOutPtr != nullptr) {
+        if (mainSlotIsInt64 != 0U) FlushScalarRange(mainSlot64Gm, numTokens);
+        else FlushScalarRange(mainSlot32Gm, numTokens);
+    }
+    if (mainSlotAuxOutPtr != nullptr) {
+        if (mainSlotIsInt64 != 0U) FlushScalarRange(mainSlotAux64Gm, numTokens);
+        else FlushScalarRange(mainSlotAux32Gm, numTokens);
+    }
+    if (rawSeqOutPtr != nullptr) FlushScalarRange(rawSeqGm, numTokens);
+    if (rawQslOutPtr != nullptr) FlushScalarRange(rawQslGm, numTokens + 1U);
+    if (rawT2rOutPtr != nullptr) FlushScalarRange(rawT2rGm, numTokens);
+    if (rawLpOutPtr != nullptr) FlushScalarRange(rawLpGm, numTokens);
+    if (rawVisOutPtr != nullptr) FlushScalarRange(rawVisGm, numTokens);
+    if (rawSlotOutPtr != nullptr) FlushScalarRange(rawSlotGm, numTokens);
+    if (compSeqOutPtr != nullptr) FlushScalarRange(compSeqGm, numTokens);
+    if (compQslOutPtr != nullptr) FlushScalarRange(compQslGm, numTokens + 1U);
+    if (compT2rOutPtr != nullptr) FlushScalarRange(compT2rGm, numTokens);
+    if (compLpOutPtr != nullptr) FlushScalarRange(compLpGm, numTokens);
+    if (compVisOutPtr != nullptr) FlushScalarRange(compVisGm, numTokens);
+    if (compSlotOutPtr != nullptr) FlushScalarRange(compSlotGm, numTokens);
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 8: Fused MTP Draft Step Commit + Hidden State Copy
+//   Replaces update_draft_inputs_cpu (AICPU index_put_ + 8 eager ops) with
+//   1 single 8-core Ascend C++ kernel (zero 32B DMA spill on scalar buffers!).
+// ---------------------------------------------------------------------------
+extern "C" __global__ __aicore__ void qsa_mtp_commit_draft_step_310p_kernel(
+    __gm__ uint8_t* stepDraftTokensPtr,
+    __gm__ uint8_t* stepHiddenPtr,
+    __gm__ uint8_t* outDraftTokensPtr,
+    __gm__ uint8_t* nextHiddenPtr,
+    __gm__ uint8_t* inputIdsPtr,
+    __gm__ uint8_t* sampleSrcPosPtr,
+    __gm__ uint8_t* positionsPtr,
+    __gm__ uint8_t* seqLensPtr,
+    uint32_t numReqs,
+    uint32_t step,
+    uint32_t draftStride0,
+    uint32_t hiddenDim,
+    uint32_t tileLen,
+    uint32_t hTiles,
+    uint32_t advanceNext,
+    uint32_t advancePositions,
+    uint32_t maxModelLen) {
+    uint32_t blockIdx = AscendC::GetBlockIdx();
+    uint32_t blockNum = AscendC::GetBlockNum();
+
+    if (blockIdx == 0 && numReqs > 0U) {
+        AscendC::GlobalTensor<int32_t> stepTokGm;
+        AscendC::GlobalTensor<int32_t> outDraftGm;
+        stepTokGm.SetGlobalBuffer((__gm__ int32_t*)stepDraftTokensPtr, numReqs);
+        outDraftGm.SetGlobalBuffer((__gm__ int32_t*)outDraftTokensPtr,
+                                   static_cast<uint64_t>(numReqs) * draftStride0);
+
+        for (uint32_t r = 0U; r < numReqs; ++r) {
+            int32_t tok = stepTokGm.GetValue(r);
+            uint64_t dstOff = static_cast<uint64_t>(r) * draftStride0 + step;
+            outDraftGm.SetValue(dstOff, tok);
+            AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE>(
+                outDraftGm[dstOff]);
+        }
+
+        if (advanceNext != 0U) {
+            AscendC::GlobalTensor<int32_t> inIdsGm;
+            AscendC::GlobalTensor<int64_t> srcPosGm;
+            inIdsGm.SetGlobalBuffer((__gm__ int32_t*)inputIdsPtr, numReqs);
+            srcPosGm.SetGlobalBuffer((__gm__ int64_t*)sampleSrcPosPtr, numReqs);
+
+            for (uint32_t r = 0U; r < numReqs; ++r) {
+                inIdsGm.SetValue(r, stepTokGm.GetValue(r));
+                srcPosGm.SetValue(r, srcPosGm.GetValue(r) + 1);
+            }
+            FlushScalarRange(inIdsGm, numReqs);
+            FlushScalarRange(srcPosGm, numReqs);
+
+            if (advancePositions != 0U) {
+                AscendC::GlobalTensor<int64_t> posGm;
+                AscendC::GlobalTensor<int32_t> seqGm;
+                posGm.SetGlobalBuffer((__gm__ int64_t*)positionsPtr, numReqs);
+                seqGm.SetGlobalBuffer((__gm__ int32_t*)seqLensPtr, numReqs);
+                int64_t maxPos = static_cast<int64_t>(maxModelLen) - 1;
+                int32_t maxSeq = static_cast<int32_t>(maxModelLen);
+                for (uint32_t r = 0U; r < numReqs; ++r) {
+                    int64_t p = posGm.GetValue(r) + 1;
+                    if (p > maxPos) p = maxPos;
+                    posGm.SetValue(r, p);
+                    int32_t s = seqGm.GetValue(r) + 1;
+                    if (s > maxSeq) s = maxSeq;
+                    seqGm.SetValue(r, s);
+                }
+                FlushScalarRange(posGm, numReqs);
+                FlushScalarRange(seqGm, numReqs);
+            }
+        }
+    }
+
+    if (advanceNext == 0U || numReqs == 0U || hiddenDim == 0U ||
+        stepHiddenPtr == nullptr || nextHiddenPtr == nullptr) {
+        return;
+    }
+
+    uint32_t totalTasks = numReqs * hTiles;
+    if (blockIdx >= totalTasks) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inQ;
+    AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outQ;
+    pipe.InitBuffer(inQ, 1, tileLen * sizeof(half));
+    pipe.InitBuffer(outQ, 1, tileLen * sizeof(half));
+
+    AscendC::GlobalTensor<half> srcGm;
+    AscendC::GlobalTensor<half> dstGm;
+    uint64_t totalElems = static_cast<uint64_t>(numReqs) * hiddenDim;
+    srcGm.SetGlobalBuffer((__gm__ half*)stepHiddenPtr, totalElems);
+    dstGm.SetGlobalBuffer((__gm__ half*)nextHiddenPtr, totalElems);
+
+    for (uint32_t task = blockIdx; task < totalTasks; task += blockNum) {
+        uint32_t r = task / hTiles;
+        uint32_t t = task % hTiles;
+        uint64_t off = static_cast<uint64_t>(r) * hiddenDim + static_cast<uint64_t>(t) * tileLen;
+        uint32_t rem = hiddenDim - t * tileLen;
+        uint32_t len = (rem < tileLen) ? rem : tileLen;
+
+        AscendC::LocalTensor<half> inL = inQ.AllocTensor<half>();
+        AscendC::DataCopy(inL, srcGm[off], len);
+        inQ.EnQue(inL);
+        inL = inQ.DeQue<half>();
+
+        AscendC::LocalTensor<half> outL = outQ.AllocTensor<half>();
+        AscendC::DataCopy(outL, inL, len);
+        inQ.FreeTensor(inL);
+        outQ.EnQue(outL);
+
+        outL = outQ.DeQue<half>();
+        AscendC::DataCopy(dstGm[off], outL, len);
+        outQ.FreeTensor(outL);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 9: Fused MTP _prepare_decode_inputs (before step 1)
+//   Replaces 11 eager ops in _prepare_decode_inputs_qwen4 with 1 kernel!
+// ---------------------------------------------------------------------------
+extern "C" __global__ __aicore__ void qsa_mtp_prepare_decode_inputs_310p_kernel(
+    __gm__ uint8_t* draftTokensPtr,
+    __gm__ uint8_t* targetSeqLensPtr,
+    __gm__ uint8_t* numRejectedPtr,
+    __gm__ uint8_t* inputIdsPtr,
+    __gm__ uint8_t* sampleSrcPosPtr,
+    __gm__ uint8_t* positionsPtr,
+    __gm__ uint8_t* seqLensOutPtr,
+    __gm__ uint8_t* qslOutPtr,
+    uint32_t numReqs,
+    uint32_t draftStride0,
+    uint32_t seqLensLen,
+    uint32_t qslLen,
+    uint32_t advancePositions,
+    uint32_t maxModelLen) {
+    if (AscendC::GetBlockIdx() != 0) return;
+
+    AscendC::GlobalTensor<int32_t> draftGm;
+    AscendC::GlobalTensor<int32_t> tgtSeqGm;
+    AscendC::GlobalTensor<int32_t> rejGm;
+    AscendC::GlobalTensor<int32_t> inIdsGm;
+    AscendC::GlobalTensor<int64_t> srcPosGm;
+    AscendC::GlobalTensor<int64_t> posGm;
+    AscendC::GlobalTensor<int32_t> seqOutGm;
+    AscendC::GlobalTensor<int32_t> qslOutGm;
+
+    if (numReqs > 0U) {
+        draftGm.SetGlobalBuffer((__gm__ int32_t*)draftTokensPtr,
+                                static_cast<uint64_t>(numReqs) * draftStride0);
+        tgtSeqGm.SetGlobalBuffer((__gm__ int32_t*)targetSeqLensPtr, numReqs);
+        rejGm.SetGlobalBuffer((__gm__ int32_t*)numRejectedPtr, numReqs);
+        inIdsGm.SetGlobalBuffer((__gm__ int32_t*)inputIdsPtr, numReqs);
+        srcPosGm.SetGlobalBuffer((__gm__ int64_t*)sampleSrcPosPtr, numReqs);
+        if (advancePositions != 0U) {
+            posGm.SetGlobalBuffer((__gm__ int64_t*)positionsPtr, numReqs);
+        }
+    }
+    if (seqLensLen > 0U) seqOutGm.SetGlobalBuffer((__gm__ int32_t*)seqLensOutPtr, seqLensLen);
+    if (qslLen > 0U) qslOutGm.SetGlobalBuffer((__gm__ int32_t*)qslOutPtr, qslLen);
+
+    int64_t maxPos = static_cast<int64_t>(maxModelLen) - 1;
+    int32_t maxSeq = static_cast<int32_t>(maxModelLen);
+    int32_t adv = (advancePositions != 0U) ? 1 : 0;
+
+    for (uint32_t r = 0U; r < numReqs; ++r) {
+        inIdsGm.SetValue(r, draftGm.GetValue(static_cast<uint64_t>(r) * draftStride0));
+        srcPosGm.SetValue(r, srcPosGm.GetValue(r) + 1);
+        if (advancePositions != 0U) {
+            int64_t p = posGm.GetValue(r) + 1;
+            if (p > maxPos) p = maxPos;
+            posGm.SetValue(r, p);
+        }
+        int32_t ns = tgtSeqGm.GetValue(r) - rejGm.GetValue(r) + adv;
+        if (ns < 0) ns = 0;
+        if (ns > maxSeq) ns = maxSeq;
+        if (r < seqLensLen) seqOutGm.SetValue(r, ns);
+    }
+    for (uint32_t r = numReqs; r < seqLensLen; ++r) {
+        seqOutGm.SetValue(r, 0);
+    }
+    for (uint32_t i = 0U; i < qslLen; ++i) {
+        qslOutGm.SetValue(i, static_cast<int32_t>(i <= numReqs ? i : numReqs));
+    }
+
+    if (numReqs > 0U) {
+        FlushScalarRange(inIdsGm, numReqs);
+        FlushScalarRange(srcPosGm, numReqs);
+        if (advancePositions != 0U) FlushScalarRange(posGm, numReqs);
+    }
+    if (seqLensLen > 0U) FlushScalarRange(seqOutGm, seqLensLen);
+    if (qslLen > 0U) FlushScalarRange(qslOutGm, qslLen);
+}
+
+extern "C" int launch_qsa_mtp_prepare_draft_step_310p(
+    void* stream,
+    void* seq_lens_in,
+    void* pos_in,
+    void* bt_main,
+    void* bt_raw,
+    void* bt_comp,
+    void* cur_step_out,
+    void* main_slot_out,
+    void* main_slot_aux_out,
+    void* raw_seq_out,
+    void* raw_qsl_out,
+    void* raw_t2r_out,
+    void* raw_lp_out,
+    void* raw_vis_out,
+    void* raw_slot_out,
+    void* comp_seq_out,
+    void* comp_qsl_out,
+    void* comp_t2r_out,
+    void* comp_lp_out,
+    void* comp_vis_out,
+    void* comp_slot_out,
+    void* comp_k_work_out,
+    uint32_t num_reqs,
+    uint32_t num_tokens,
+    uint32_t step_value,
+    uint32_t update_meta,
+    uint32_t bt_main_stride0,
+    uint32_t bt_main_cols,
+    uint32_t main_kernel_blk_size,
+    uint32_t bt_raw_stride0,
+    uint32_t bt_raw_cols,
+    uint32_t raw_circ_buf_size,
+    uint32_t bt_comp_stride0,
+    uint32_t bt_comp_cols,
+    uint32_t comp_stor_blk_size,
+    uint32_t comp_ratio,
+    uint32_t comp_kernel_blk_size,
+    uint32_t max_k_work,
+    uint32_t main_slot_is_int64) {
+    if (update_meta != 0U && num_reqs > 0U && (seq_lens_in == nullptr || pos_in == nullptr)) {
+        return -1;
+    }
+    if (update_meta != 0U && num_reqs > num_tokens) {
+        return -1;
+    }
+    qsa_mtp_prepare_draft_step_310p_kernel<<<1, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(seq_lens_in),
+        reinterpret_cast<uint8_t*>(pos_in),
+        reinterpret_cast<uint8_t*>(bt_main),
+        reinterpret_cast<uint8_t*>(bt_raw),
+        reinterpret_cast<uint8_t*>(bt_comp),
+        reinterpret_cast<uint8_t*>(cur_step_out),
+        reinterpret_cast<uint8_t*>(main_slot_out),
+        reinterpret_cast<uint8_t*>(main_slot_aux_out),
+        reinterpret_cast<uint8_t*>(raw_seq_out),
+        reinterpret_cast<uint8_t*>(raw_qsl_out),
+        reinterpret_cast<uint8_t*>(raw_t2r_out),
+        reinterpret_cast<uint8_t*>(raw_lp_out),
+        reinterpret_cast<uint8_t*>(raw_vis_out),
+        reinterpret_cast<uint8_t*>(raw_slot_out),
+        reinterpret_cast<uint8_t*>(comp_seq_out),
+        reinterpret_cast<uint8_t*>(comp_qsl_out),
+        reinterpret_cast<uint8_t*>(comp_t2r_out),
+        reinterpret_cast<uint8_t*>(comp_lp_out),
+        reinterpret_cast<uint8_t*>(comp_vis_out),
+        reinterpret_cast<uint8_t*>(comp_slot_out),
+        reinterpret_cast<uint8_t*>(comp_k_work_out),
+        num_reqs,
+        num_tokens,
+        step_value,
+        update_meta,
+        bt_main_stride0,
+        bt_main_cols,
+        main_kernel_blk_size,
+        bt_raw_stride0,
+        bt_raw_cols,
+        raw_circ_buf_size,
+        bt_comp_stride0,
+        bt_comp_cols,
+        comp_stor_blk_size,
+        comp_ratio,
+        comp_kernel_blk_size,
+        max_k_work,
+        main_slot_is_int64);
+    return 0;
+}
+
+extern "C" int launch_qsa_mtp_commit_draft_step_310p(
+    void* stream,
+    void* step_draft_tokens,
+    void* step_hidden,
+    void* out_draft_tokens,
+    void* next_hidden,
+    void* input_ids,
+    void* sample_src_positions,
+    void* positions,
+    void* seq_lens,
+    uint32_t num_reqs,
+    uint32_t step,
+    uint32_t draft_stride0,
+    uint32_t hidden_dim,
+    uint32_t advance_next,
+    uint32_t advance_positions,
+    uint32_t max_model_len) {
+    if (num_reqs == 0U) return 0;
+    if (step_draft_tokens == nullptr || out_draft_tokens == nullptr) return -1;
+    if (advance_next != 0U) {
+        if (input_ids == nullptr || sample_src_positions == nullptr) return -1;
+        if (advance_positions != 0U && (positions == nullptr || seq_lens == nullptr)) return -1;
+        if (hidden_dim > 0U) {
+            if (step_hidden == nullptr || next_hidden == nullptr) return -1;
+            if ((hidden_dim % 16U) != 0U) return -1;
+            if ((reinterpret_cast<uintptr_t>(step_hidden) & 31U) != 0U ||
+                (reinterpret_cast<uintptr_t>(next_hidden) & 31U) != 0U) {
+                return -1;
+            }
+        }
+    }
+    uint32_t tileLen = 1024U;
+    if (hidden_dim > 0U && hidden_dim < tileLen) {
+        tileLen = hidden_dim;
+    }
+    uint32_t hTiles = (hidden_dim > 0U) ? ((hidden_dim + tileLen - 1U) / tileLen) : 0U;
+    uint32_t blockDim = 1U;
+    if (advance_next != 0U && hTiles > 0U) {
+        uint32_t totalTasks = num_reqs * hTiles;
+        blockDim = (totalTasks < MAX_310P_CORES) ? totalTasks : MAX_310P_CORES;
+    }
+    qsa_mtp_commit_draft_step_310p_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(step_draft_tokens),
+        reinterpret_cast<uint8_t*>(step_hidden),
+        reinterpret_cast<uint8_t*>(out_draft_tokens),
+        reinterpret_cast<uint8_t*>(next_hidden),
+        reinterpret_cast<uint8_t*>(input_ids),
+        reinterpret_cast<uint8_t*>(sample_src_positions),
+        reinterpret_cast<uint8_t*>(positions),
+        reinterpret_cast<uint8_t*>(seq_lens),
+        num_reqs,
+        step,
+        draft_stride0,
+        hidden_dim,
+        tileLen,
+        hTiles,
+        advance_next,
+        advance_positions,
+        max_model_len);
+    return 0;
+}
+
+extern "C" int launch_qsa_mtp_prepare_decode_inputs_310p(
+    void* stream,
+    void* draft_tokens,
+    void* target_seq_lens,
+    void* num_rejected,
+    void* input_ids,
+    void* sample_src_positions,
+    void* positions,
+    void* seq_lens_out,
+    void* qsl_out,
+    uint32_t num_reqs,
+    uint32_t draft_stride0,
+    uint32_t seq_lens_len,
+    uint32_t qsl_len,
+    uint32_t advance_positions,
+    uint32_t max_model_len) {
+    if (num_reqs > 0U &&
+        (draft_tokens == nullptr || target_seq_lens == nullptr || num_rejected == nullptr ||
+         input_ids == nullptr || sample_src_positions == nullptr)) {
+        return -1;
+    }
+    if (num_reqs > 0U && advance_positions != 0U && positions == nullptr) {
+        return -1;
+    }
+    if (seq_lens_len > 0U && seq_lens_out == nullptr) return -1;
+    if (qsl_len > 0U && qsl_out == nullptr) return -1;
+    qsa_mtp_prepare_decode_inputs_310p_kernel<<<1, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(draft_tokens),
+        reinterpret_cast<uint8_t*>(target_seq_lens),
+        reinterpret_cast<uint8_t*>(num_rejected),
+        reinterpret_cast<uint8_t*>(input_ids),
+        reinterpret_cast<uint8_t*>(sample_src_positions),
+        reinterpret_cast<uint8_t*>(positions),
+        reinterpret_cast<uint8_t*>(seq_lens_out),
+        reinterpret_cast<uint8_t*>(qsl_out),
+        num_reqs,
+        draft_stride0,
+        seq_lens_len,
+        qsl_len,
+        advance_positions,
+        max_model_len);
     return 0;
 }

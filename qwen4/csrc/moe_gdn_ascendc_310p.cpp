@@ -125,9 +125,13 @@ extern "C" __global__ __aicore__ void gdn_post_conv_prep_fp16_kernel(
     float eps,
     float softplusBeta,
     float invSoftplusBeta,
-    float softplusThreshold) {
+    float softplusThreshold,
+    uint32_t baRowStrideArg) {
     uint32_t blockIdx = AscendC::GetBlockIdx();
     uint32_t blockNum = AscendC::GetBlockNum();
+    uint64_t baRowStride = (baRowStrideArg != 0U)
+        ? static_cast<uint64_t>(baRowStrideArg)
+        : static_cast<uint64_t>(numVHeads) * 2U;
 
     uint32_t qDim = numKHeads * headDim;
     uint32_t kDim = numKHeads * headDim;
@@ -182,7 +186,7 @@ extern "C" __global__ __aicore__ void gdn_post_conv_prep_fp16_kernel(
     AscendC::GlobalTensor<half> betaOutGm;
 
     mqkvGm.SetGlobalBuffer((__gm__ half*)mixedQkvPtr, static_cast<uint64_t>(numTokens) * qkvDim);
-    baGm.SetGlobalBuffer((__gm__ half*)baPtr, static_cast<uint64_t>(numTokens) * numVHeads * 2);
+    baGm.SetGlobalBuffer((__gm__ half*)baPtr, static_cast<uint64_t>(numTokens) * baRowStride);
     negExpAGm.SetGlobalBuffer((__gm__ float*)negExpAPtr, numVHeads);
     dtBiasGm.SetGlobalBuffer((__gm__ float*)dtBiasPtr, numVHeads);
     qOutGm.SetGlobalBuffer((__gm__ half*)qOutPtr, static_cast<uint64_t>(numTokens) * qDim);
@@ -291,7 +295,7 @@ extern "C" __global__ __aicore__ void gdn_post_conv_prep_fp16_kernel(
                     uint32_t idx = base + i;
                     uint32_t t = idx / numVHeads;
                     uint32_t h = idx % numVHeads;
-                    uint64_t baRow = static_cast<uint64_t>(t) * (numVHeads * 2U);
+                    uint64_t baRow = static_cast<uint64_t>(t) * baRowStride;
                     float bVal = static_cast<float>(baGm.GetValue(baRow + h));
                     float aVal = static_cast<float>(baGm.GetValue(baRow + numVHeads + h));
                     float xVal = aVal + dtB[h];
@@ -1170,7 +1174,7 @@ extern "C" __global__ __aicore__ void ple_gate_fp16_kernel(
 // ===========================================================================
 // C ABI Host Launch Wrappers
 // ===========================================================================
-extern "C" int launch_gdn_post_conv_prep_fp16(
+extern "C" int launch_gdn_post_conv_prep_strided_fp16(
     void* stream,
     void* mixed_qkv,
     void* ba,
@@ -1188,11 +1192,15 @@ extern "C" int launch_gdn_post_conv_prep_fp16(
     uint32_t beta_aligned_elems,
     float eps,
     float softplus_beta,
-    float softplus_threshold) {
+    float softplus_threshold,
+    uint32_t ba_row_stride) {
     if (num_tokens == 0 || num_k_heads == 0 || num_v_heads == 0 || head_dim == 0) {
         return 0;
     }
     if (num_v_heads > 32U || (num_v_heads % 8U != 0U) || head_dim < 128U || (head_dim % 16U != 0U)) {
+        return -1;
+    }
+    if (ba_row_stride != 0U && ba_row_stride < num_v_heads * 2U) {
         return -1;
     }
     uint32_t minBetaAligned = ((num_tokens * num_v_heads + 15U) / 16U) * 16U;
@@ -1225,8 +1233,34 @@ extern "C" int launch_gdn_post_conv_prep_fp16(
         eps,
         softplus_beta,
         invBeta,
-        softplus_threshold);
+        softplus_threshold,
+        ba_row_stride);
     return 0;
+}
+
+extern "C" int launch_gdn_post_conv_prep_fp16(
+    void* stream,
+    void* mixed_qkv,
+    void* ba,
+    void* neg_exp_a,
+    void* dt_bias,
+    void* q_out,
+    void* k_out,
+    void* v_out,
+    void* g_out,
+    void* beta_out,
+    uint32_t num_tokens,
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t head_dim,
+    uint32_t beta_aligned_elems,
+    float eps,
+    float softplus_beta,
+    float softplus_threshold) {
+    return launch_gdn_post_conv_prep_strided_fp16(
+        stream, mixed_qkv, ba, neg_exp_a, dt_bias, q_out, k_out, v_out, g_out, beta_out,
+        num_tokens, num_k_heads, num_v_heads, head_dim, beta_aligned_elems,
+        eps, softplus_beta, softplus_threshold, 0U);
 }
 
 extern "C" int launch_gdn_rmsnorm_gated_fp16(
@@ -1403,5 +1437,1184 @@ extern "C" int launch_ple_gate_fp16(
         eps,
         invDim,
         inv_sqrt_dim);
+    return 0;
+}
+
+// ===========================================================================
+// 6. Fused PLE Speculative (MTP) Dilated Short-Conv + SiLU + Residual +
+//    Draft-State Rollback Writeback (1 layer/step, replaces ~45 PyTorch ops!)
+//    Inputs:
+//      inputs      : [T_phys, C] FP16 (contiguous)
+//      residual    : [T_phys, C] FP16 (contiguous, updated in-place)
+//      convState   : [slots, stateBufW, C] FP16 (SD layout, updated in-place)
+//      convWeightT : [K, C] FP16 (transposed static weight, contiguous)
+//      stateIdx    : [numReqs] int64
+//      outerRes    : [T_phys, C] FP16 (optional, nullable)
+//      qsl         : [numReqs + 1] int64
+//      numAccepted : [numReqs] int64
+//      tokIdx      : [numTokens] int64 (optional, nullable)
+// ===========================================================================
+namespace {
+constexpr uint32_t PLE_CONV_TILE_C = 512;
+constexpr uint32_t PLE_CONV_MAX_K = 8;
+constexpr uint32_t PLE_CONV_MAX_W = 16;
+}  // namespace
+
+extern "C" __global__ __aicore__ void ple_conv_spec_fp16_kernel(
+    __gm__ uint8_t* inputsPtr,
+    __gm__ uint8_t* residualPtr,
+    __gm__ uint8_t* convStatePtr,
+    __gm__ uint8_t* convWeightTPtr,
+    __gm__ uint8_t* stateIdxPtr,
+    __gm__ uint8_t* outerResPtr,
+    __gm__ uint8_t* qslPtr,
+    __gm__ uint8_t* numAccPtr,
+    __gm__ uint8_t* tokIdxPtr,
+    uint32_t numTokens,
+    uint32_t totalPhysTokens,
+    uint32_t numReqs,
+    uint32_t channels,
+    uint32_t kernelSize,
+    uint32_t dilation,
+    uint32_t specQueryLen,
+    uint32_t stateSlots,
+    uint32_t stateBufW,
+    int64_t nullBlockId,
+    uint32_t hasOuterRes,
+    uint32_t hasTokIdx) {
+    uint32_t blockIdx = AscendC::GetBlockIdx();
+    uint32_t blockNum = AscendC::GetBlockNum();
+    uint32_t numTiles = (channels + PLE_CONV_TILE_C - 1U) / PLE_CONV_TILE_C;
+    if (blockIdx >= numTiles) {
+        return;
+    }
+
+    uint32_t stateLen = (kernelSize - 1U) * dilation;
+    uint32_t stateWidth = stateLen + specQueryLen - 1U;
+
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inQ;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inResQ;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inOuterQ;
+    AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outQ;
+
+    AscendC::TBuf<AscendC::TPosition::VECCALC> wF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> stateSnapBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> accBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> tapBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> sigBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> tmpHBuf;
+
+    pipe.InitBuffer(inQ, 1, PLE_CONV_TILE_C * sizeof(half));
+    pipe.InitBuffer(inResQ, 1, PLE_CONV_TILE_C * sizeof(half));
+    pipe.InitBuffer(inOuterQ, 1, PLE_CONV_TILE_C * sizeof(half));
+    pipe.InitBuffer(outQ, 1, PLE_CONV_TILE_C * sizeof(half));
+
+    pipe.InitBuffer(wF32Buf, kernelSize * PLE_CONV_TILE_C * sizeof(float));
+    pipe.InitBuffer(stateSnapBuf, (stateWidth > 0U ? stateWidth : 1U) * PLE_CONV_TILE_C * sizeof(half));
+    pipe.InitBuffer(accBuf, PLE_CONV_TILE_C * sizeof(float));
+    pipe.InitBuffer(tapBuf, PLE_CONV_TILE_C * sizeof(float));
+    pipe.InitBuffer(sigBuf, PLE_CONV_TILE_C * sizeof(float));
+    pipe.InitBuffer(tmpHBuf, PLE_CONV_TILE_C * sizeof(half));
+
+    AscendC::GlobalTensor<half> inputsGm;
+    AscendC::GlobalTensor<half> resGm;
+    AscendC::GlobalTensor<half> stateGm;
+    AscendC::GlobalTensor<half> wTGm;
+    AscendC::GlobalTensor<half> outerGm;
+    AscendC::GlobalTensor<int64_t> sidGm;
+    AscendC::GlobalTensor<int64_t> qslGm;
+    AscendC::GlobalTensor<int64_t> numAccGm;
+    AscendC::GlobalTensor<int64_t> tokIdxGm;
+
+    uint64_t physElems = static_cast<uint64_t>(totalPhysTokens) * channels;
+    inputsGm.SetGlobalBuffer((__gm__ half*)inputsPtr, physElems);
+    resGm.SetGlobalBuffer((__gm__ half*)residualPtr, physElems);
+    stateGm.SetGlobalBuffer((__gm__ half*)convStatePtr,
+                            static_cast<uint64_t>(stateSlots) * stateBufW * channels);
+    wTGm.SetGlobalBuffer((__gm__ half*)convWeightTPtr,
+                         static_cast<uint64_t>(kernelSize) * channels);
+    if (hasOuterRes != 0U) {
+        outerGm.SetGlobalBuffer((__gm__ half*)outerResPtr, physElems);
+    }
+    sidGm.SetGlobalBuffer((__gm__ int64_t*)stateIdxPtr, numReqs);
+    qslGm.SetGlobalBuffer((__gm__ int64_t*)qslPtr, numReqs + 1U);
+    numAccGm.SetGlobalBuffer((__gm__ int64_t*)numAccPtr, numReqs);
+    if (hasTokIdx != 0U) {
+        tokIdxGm.SetGlobalBuffer((__gm__ int64_t*)tokIdxPtr, numTokens);
+    }
+
+    AscendC::LocalTensor<float> wF32All = wF32Buf.Get<float>();
+    AscendC::LocalTensor<half> stateSnap = stateSnapBuf.Get<half>();
+    AscendC::LocalTensor<float> accL = accBuf.Get<float>();
+    AscendC::LocalTensor<float> tapL = tapBuf.Get<float>();
+    AscendC::LocalTensor<float> sigL = sigBuf.Get<float>();
+    AscendC::LocalTensor<half> tmpH = tmpHBuf.Get<half>();
+
+    int64_t totalReal = qslGm.GetValue(numReqs);
+    int64_t maxTokM1 = static_cast<int64_t>(numTokens) - 1;
+
+    for (uint32_t tile = blockIdx; tile < numTiles; tile += blockNum) {
+        uint32_t cOff = tile * PLE_CONV_TILE_C;
+        uint32_t len = channels - cOff;
+        if (len > PLE_CONV_TILE_C) len = PLE_CONV_TILE_C;
+
+        // 1. Preload K weight slices [K, len] -> FP32 ONCE per channel tile
+        for (uint32_t k = 0U; k < kernelSize; ++k) {
+            AscendC::LocalTensor<half> wL = inQ.AllocTensor<half>();
+            AscendC::DataCopy(wL, wTGm[static_cast<uint64_t>(k) * channels + cOff], len);
+            inQ.EnQue(wL);
+            wL = inQ.DeQue<half>();
+            AscendC::Cast(wF32All[k * PLE_CONV_TILE_C], wL, AscendC::RoundMode::CAST_NONE, len);
+            inQ.FreeTensor(wL);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+
+        // 2. Process each request (race-free state snapshot -> token outputs -> state writeback)
+        for (uint32_t r = 0U; r < numReqs; ++r) {
+            int64_t sid = sidGm.GetValue(r);
+            bool stateOk = (sid != nullBlockId) && (sid >= 0) && (sid < static_cast<int64_t>(stateSlots));
+            int64_t qStart = qslGm.GetValue(r);
+            int64_t qEnd = qslGm.GetValue(r + 1U);
+            int64_t qLen = qEnd - qStart;
+            int64_t numAcc = numAccGm.GetValue(r);
+            int64_t slotOff = numAcc - 1;
+            if (slotOff < 0) slotOff = 0;
+            int64_t maxSlotOff = static_cast<int64_t>(specQueryLen) - 1;
+            if (slotOff > maxSlotOff) slotOff = maxSlotOff;
+
+            // 2a. Load entire request state snapshot [stateWidth, len] into UB before any writeback
+            if (stateWidth > 0U) {
+                if (stateOk) {
+                    for (uint32_t w = 0U; w < stateWidth; ++w) {
+                        uint64_t sOff = (static_cast<uint64_t>(sid) * stateBufW + w) * channels + cOff;
+                        AscendC::LocalTensor<half> sL = inQ.AllocTensor<half>();
+                        AscendC::DataCopy(sL, stateGm[sOff], len);
+                        inQ.EnQue(sL);
+                        sL = inQ.DeQue<half>();
+                        AscendC::DataCopy(stateSnap[w * PLE_CONV_TILE_C], sL, len);
+                        inQ.FreeTensor(sL);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                } else {
+                    AscendC::Duplicate<half>(stateSnap, static_cast<half>(0.0f), stateWidth * PLE_CONV_TILE_C);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+            }
+
+            // 2b. Compute conv + SiLU + optional residual/outer_residual for request tokens
+            int64_t tBeg = qStart;
+            if (tBeg < 0) tBeg = 0;
+            int64_t tLim = qEnd;
+            if (tLim > static_cast<int64_t>(numTokens)) tLim = static_cast<int64_t>(numTokens);
+            if (tLim > totalReal) tLim = totalReal;
+
+            for (int64_t t = tBeg; t < tLim; ++t) {
+                int64_t j = t - qStart;
+                AscendC::Duplicate<float>(accL, 0.0f, len);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                for (uint32_t k = 0U; k < kernelSize; ++k) {
+                    int64_t h = j + static_cast<int64_t>(dilation * k);
+                    if (h < static_cast<int64_t>(stateLen)) {
+                        if (stateWidth > 0U) {
+                            int64_t srcSlot = h + slotOff;
+                            if (srcSlot < 0) srcSlot = 0;
+                            if (srcSlot >= static_cast<int64_t>(stateWidth)) {
+                                srcSlot = static_cast<int64_t>(stateWidth) - 1;
+                            }
+                            AscendC::Cast(tapL, stateSnap[static_cast<uint32_t>(srcSlot) * PLE_CONV_TILE_C],
+                                          AscendC::RoundMode::CAST_NONE, len);
+                        } else {
+                            AscendC::Duplicate<float>(tapL, 0.0f, len);
+                        }
+                    } else {
+                        int64_t logIn = qStart + h - static_cast<int64_t>(stateLen);
+                        if (logIn < 0) logIn = 0;
+                        if (logIn > maxTokM1) logIn = maxTokM1;
+                        int64_t physIn = (hasTokIdx != 0U) ? tokIdxGm.GetValue(static_cast<uint64_t>(logIn)) : logIn;
+                        AscendC::LocalTensor<half> xL = inQ.AllocTensor<half>();
+                        AscendC::DataCopy(xL, inputsGm[static_cast<uint64_t>(physIn) * channels + cOff], len);
+                        inQ.EnQue(xL);
+                        xL = inQ.DeQue<half>();
+                        AscendC::Cast(tapL, xL, AscendC::RoundMode::CAST_NONE, len);
+                        inQ.FreeTensor(xL);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mul(tapL, tapL, wF32All[k * PLE_CONV_TILE_C], len);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Add(accL, accL, tapL, len);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+
+                // Match exact FP16 materialization boundary before SiLU
+                AscendC::Cast(tmpH, accL, AscendC::RoundMode::CAST_NONE, len);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(accL, tmpH, AscendC::RoundMode::CAST_NONE, len);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                VectorSigmoidF32(sigL, accL, len);
+                AscendC::Mul(accL, accL, sigL, len);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(tmpH, accL, AscendC::RoundMode::CAST_NONE, len);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                int64_t physOut = (hasTokIdx != 0U) ? tokIdxGm.GetValue(static_cast<uint64_t>(t)) : t;
+                uint64_t outOff = static_cast<uint64_t>(physOut) * channels + cOff;
+
+                if (hasOuterRes != 0U) {
+                    AscendC::LocalTensor<half> rL = inResQ.AllocTensor<half>();
+                    AscendC::LocalTensor<half> oL = inOuterQ.AllocTensor<half>();
+                    AscendC::DataCopy(rL, resGm[outOff], len);
+                    AscendC::DataCopy(oL, outerGm[outOff], len);
+                    inResQ.EnQue(rL);
+                    inOuterQ.EnQue(oL);
+
+                    rL = inResQ.DeQue<half>();
+                    oL = inOuterQ.DeQue<half>();
+                    // Match: ple_output = (res_cur + conv_output).to(fp16);
+                    //        ple_output = (outer_cur.float() + ple_output.float()).to(fp16)
+                    AscendC::Add(tmpH, rL, tmpH, len);
+                    inResQ.FreeTensor(rL);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(accL, tmpH, AscendC::RoundMode::CAST_NONE, len);
+                    AscendC::Cast(tapL, oL, AscendC::RoundMode::CAST_NONE, len);
+                    inOuterQ.FreeTensor(oL);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Add(accL, tapL, accL, len);
+                    AscendC::PipeBarrier<PIPE_V>();
+
+                    AscendC::LocalTensor<half> outL = outQ.AllocTensor<half>();
+                    AscendC::Cast(outL, accL, AscendC::RoundMode::CAST_NONE, len);
+                    outQ.EnQue(outL);
+                    outL = outQ.DeQue<half>();
+                    AscendC::DataCopy(resGm[outOff], outL, len);
+                    outQ.FreeTensor(outL);
+                } else {
+                    AscendC::LocalTensor<half> outL = outQ.AllocTensor<half>();
+                    AscendC::DataCopy(outL, tmpH, len);
+                    outQ.EnQue(outL);
+                    outL = outQ.DeQue<half>();
+                    AscendC::DataCopy(resGm[outOff], outL, len);
+                    outQ.FreeTensor(outL);
+                }
+            }
+
+            // 2c. Spec writeback preserving unused tail for short/graph-padded chunks
+            if (stateOk && stateWidth > 0U) {
+                int64_t writeLim = static_cast<int64_t>(stateLen) + qLen - 1;
+                for (uint32_t i = 0U; i < stateWidth; ++i) {
+                    if (static_cast<int64_t>(i) >= writeLim) break;
+                    int64_t m = 1 + static_cast<int64_t>(i);
+                    uint64_t dstOff = (static_cast<uint64_t>(sid) * stateBufW + i) * channels + cOff;
+                    AscendC::LocalTensor<half> outL = outQ.AllocTensor<half>();
+                    if (m < static_cast<int64_t>(stateLen)) {
+                        int64_t srcSlot = slotOff + m;
+                        if (srcSlot < 0) srcSlot = 0;
+                        if (srcSlot >= static_cast<int64_t>(stateWidth)) {
+                            srcSlot = static_cast<int64_t>(stateWidth) - 1;
+                        }
+                        AscendC::DataCopy(outL, stateSnap[static_cast<uint32_t>(srcSlot) * PLE_CONV_TILE_C], len);
+                    } else {
+                        int64_t logIn = qStart + m - static_cast<int64_t>(stateLen);
+                        if (logIn < 0) logIn = 0;
+                        if (logIn > maxTokM1) logIn = maxTokM1;
+                        int64_t physIn = (hasTokIdx != 0U) ? tokIdxGm.GetValue(static_cast<uint64_t>(logIn)) : logIn;
+                        AscendC::LocalTensor<half> xL = inQ.AllocTensor<half>();
+                        AscendC::DataCopy(xL, inputsGm[static_cast<uint64_t>(physIn) * channels + cOff], len);
+                        inQ.EnQue(xL);
+                        xL = inQ.DeQue<half>();
+                        AscendC::DataCopy(outL, xL, len);
+                        inQ.FreeTensor(xL);
+                    }
+                    outQ.EnQue(outL);
+                    outL = outQ.DeQue<half>();
+                    AscendC::DataCopy(stateGm[dstOff], outL, len);
+                    outQ.FreeTensor(outL);
+                }
+            }
+        }
+
+        // 3. Handle padded tail tokens [totalReal .. numTokens) where conv_output == 0
+        int64_t tailStart = (totalReal > 0) ? totalReal : 0;
+        for (int64_t t = tailStart; t < static_cast<int64_t>(numTokens); ++t) {
+            int64_t physOut = (hasTokIdx != 0U) ? tokIdxGm.GetValue(static_cast<uint64_t>(t)) : t;
+            uint64_t outOff = static_cast<uint64_t>(physOut) * channels + cOff;
+            if (hasOuterRes != 0U) {
+                AscendC::LocalTensor<half> rL = inResQ.AllocTensor<half>();
+                AscendC::LocalTensor<half> oL = inOuterQ.AllocTensor<half>();
+                AscendC::DataCopy(rL, resGm[outOff], len);
+                AscendC::DataCopy(oL, outerGm[outOff], len);
+                inResQ.EnQue(rL);
+                inOuterQ.EnQue(oL);
+                rL = inResQ.DeQue<half>();
+                oL = inOuterQ.DeQue<half>();
+                AscendC::Cast(accL, rL, AscendC::RoundMode::CAST_NONE, len);
+                AscendC::Cast(tapL, oL, AscendC::RoundMode::CAST_NONE, len);
+                inResQ.FreeTensor(rL);
+                inOuterQ.FreeTensor(oL);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(accL, tapL, accL, len);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::LocalTensor<half> outL = outQ.AllocTensor<half>();
+                AscendC::Cast(outL, accL, AscendC::RoundMode::CAST_NONE, len);
+                outQ.EnQue(outL);
+                outL = outQ.DeQue<half>();
+                AscendC::DataCopy(resGm[outOff], outL, len);
+                outQ.FreeTensor(outL);
+            } else {
+                AscendC::LocalTensor<half> outL = outQ.AllocTensor<half>();
+                AscendC::Duplicate<half>(outL, static_cast<half>(0.0f), len);
+                outQ.EnQue(outL);
+                outL = outQ.DeQue<half>();
+                AscendC::DataCopy(resGm[outOff], outL, len);
+                outQ.FreeTensor(outL);
+            }
+        }
+    }
+}
+
+extern "C" int launch_ple_conv_spec_fp16(
+    void* stream,
+    void* inputs,
+    void* residual,
+    void* conv_state,
+    void* conv_weight_t,
+    void* state_indices,
+    void* outer_residual,
+    void* query_start_loc,
+    void* num_accepted_tokens,
+    void* token_indices,
+    uint32_t num_tokens,
+    uint32_t total_phys_tokens,
+    uint32_t num_reqs,
+    uint32_t channels,
+    uint32_t kernel_size,
+    uint32_t dilation,
+    uint32_t spec_query_len,
+    uint32_t state_slots,
+    uint32_t state_buf_w,
+    int64_t null_block_id,
+    uint32_t has_outer_res,
+    uint32_t has_tok_idx) {
+    if (num_tokens == 0U || num_reqs == 0U || channels == 0U) {
+        return 0;
+    }
+    if (kernel_size == 0U || kernel_size > PLE_CONV_MAX_K || dilation == 0U || spec_query_len == 0U) {
+        return -1;
+    }
+    uint32_t stateLen = (kernel_size - 1U) * dilation;
+    uint32_t stateWidth = stateLen + spec_query_len - 1U;
+    if (stateWidth > PLE_CONV_MAX_W || state_buf_w < stateWidth) {
+        return -1;
+    }
+    if ((channels % 16U) != 0U) {
+        return -1;
+    }
+    if (inputs == nullptr || residual == nullptr || conv_state == nullptr ||
+        conv_weight_t == nullptr || state_indices == nullptr ||
+        query_start_loc == nullptr || num_accepted_tokens == nullptr) {
+        return -1;
+    }
+    if (has_outer_res != 0U && outer_residual == nullptr) return -1;
+    if (has_tok_idx != 0U && token_indices == nullptr) return -1;
+    if ((reinterpret_cast<uintptr_t>(inputs) & 31U) != 0U ||
+        (reinterpret_cast<uintptr_t>(residual) & 31U) != 0U ||
+        (reinterpret_cast<uintptr_t>(conv_state) & 31U) != 0U ||
+        (reinterpret_cast<uintptr_t>(conv_weight_t) & 31U) != 0U ||
+        (has_outer_res != 0U && (reinterpret_cast<uintptr_t>(outer_residual) & 31U) != 0U)) {
+        return -1;
+    }
+
+    uint32_t numTiles = (channels + PLE_CONV_TILE_C - 1U) / PLE_CONV_TILE_C;
+    uint32_t blockDim = numTiles < MAX_310P_CORES ? numTiles : MAX_310P_CORES;
+    ple_conv_spec_fp16_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(inputs),
+        reinterpret_cast<uint8_t*>(residual),
+        reinterpret_cast<uint8_t*>(conv_state),
+        reinterpret_cast<uint8_t*>(conv_weight_t),
+        reinterpret_cast<uint8_t*>(state_indices),
+        reinterpret_cast<uint8_t*>(outer_residual),
+        reinterpret_cast<uint8_t*>(query_start_loc),
+        reinterpret_cast<uint8_t*>(num_accepted_tokens),
+        reinterpret_cast<uint8_t*>(token_indices),
+        num_tokens,
+        total_phys_tokens,
+        num_reqs,
+        channels,
+        kernel_size,
+        dilation,
+        spec_query_len,
+        state_slots,
+        state_buf_w,
+        null_block_id,
+        has_outer_res,
+        has_tok_idx);
+    return 0;
+}
+
+// ===========================================================================
+// 7. Fused Native Ascend C++ Cube W8A8 MoE Shared Expert Pipeline (40 layers/step)
+//    Consumes the EXISTING W8A8_DYNAMIC FRACTAL_NZ weights of gate_up_proj and
+//    down_proj directly (ZERO duplicate HBM, ZERO weight conversion!) and replaces
+//    6 kernel launches (2x npu_dynamic_quant + 2x npu_quant_matmul + npu_swiglu
+//    + moe_unpermute_shared_add) + sh_dn HBM round-trip with 2 Cube kernels:
+//      7A. moe_shared_gate_up_silu_w8a8_cube      : on-chip quant(x) + INT8 Cube
+//                                                   gate_up_proj + SiluAndMul -> [T, I]
+//      7B. moe_shared_down_unpermute_add_w8a8_cube: on-chip quant(act) + INT8 Cube
+//                                                   down_proj * sigmoid(dot(x, w_gate))
+//                                                   + routed MoE unpermute/add -> [T, H]
+// ===========================================================================
+
+extern "C" __global__ __aicore__ void moe_shared_gate_up_silu_w8a8_cube_kernel(
+    __gm__ uint8_t* xPtr,
+    __gm__ uint8_t* wGateUpNzPtr,
+    __gm__ uint8_t* wGateUpScalePtr,
+    __gm__ uint8_t* actOutPtr,
+    uint32_t numTokens,
+    uint32_t hiddenSize,
+    uint32_t interSize) {
+    uint32_t blockIdx = AscendC::GetBlockIdx();
+    uint32_t blockNum = AscendC::GetBlockNum();
+    uint32_t iTiles = interSize / 16U;
+    if (blockIdx >= iTiles) {
+        return;
+    }
+
+    uint32_t kTiles = hiddenSize / 32U;
+    uint32_t nTilesTotal = iTiles * 2U;
+    uint32_t curMTiles = (numTokens + 15U) / 16U;
+    uint32_t curMPad = curMTiles * 16U;
+    constexpr uint32_t KT = 16U;  // 512 K per Cube step
+
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inXQ;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inWScaleQ;
+    AscendC::TQue<AscendC::QuePosition::A2, 2> inA2Q;
+    AscendC::TQue<AscendC::QuePosition::B1, 2> inB1Q;
+    AscendC::TQue<AscendC::QuePosition::B2, 2> inB2Q;
+    AscendC::TQue<AscendC::QuePosition::CO1, 1> outCO1Q;
+    AscendC::TQue<AscendC::QuePosition::CO2, 1> outCO2Q;
+    AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outFp16Q;
+
+    AscendC::TBuf<AscendC::TPosition::A1> aL1Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> xF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> xAbsBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> xHalfBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> xI8RowBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> aI8NzTileBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> workBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> maxBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> cF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> sigF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> wsGateBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> wsUpBuf;
+
+    pipe.InitBuffer(inXQ, 1, hiddenSize * sizeof(half));
+    pipe.InitBuffer(inWScaleQ, 1, 16U * sizeof(float));
+    pipe.InitBuffer(inA2Q, 2, curMPad * KT * 32U);
+    pipe.InitBuffer(inB1Q, 2, KT * 2U * 512U);
+    pipe.InitBuffer(inB2Q, 2, KT * 2U * 512U);
+    pipe.InitBuffer(outCO1Q, 1, curMPad * 32U * sizeof(int32_t));
+    pipe.InitBuffer(outCO2Q, 1, curMPad * 32U * sizeof(int32_t));
+    pipe.InitBuffer(outFp16Q, 1, curMPad * 16U * sizeof(half));
+
+    pipe.InitBuffer(aL1Buf, curMTiles * kTiles * 512U);
+    pipe.InitBuffer(xF32Buf, hiddenSize * sizeof(float));
+    pipe.InitBuffer(xAbsBuf, hiddenSize * sizeof(float));
+    pipe.InitBuffer(xHalfBuf, hiddenSize * sizeof(half));
+    pipe.InitBuffer(xI8RowBuf, hiddenSize * sizeof(int8_t));
+    pipe.InitBuffer(aI8NzTileBuf, kTiles * 512U);
+    pipe.InitBuffer(workBuf, WORK_FLOATS * sizeof(float));
+    pipe.InitBuffer(maxBuf, SCALAR_FLOATS * sizeof(float));
+    pipe.InitBuffer(cF32Buf, curMPad * 32U * sizeof(float));
+    pipe.InitBuffer(sigF32Buf, curMPad * 16U * sizeof(float));
+    pipe.InitBuffer(wsGateBuf, 16U * sizeof(float));
+    pipe.InitBuffer(wsUpBuf, 16U * sizeof(float));
+
+    AscendC::GlobalTensor<half> xGm;
+    AscendC::GlobalTensor<int8_t> wGm;
+    AscendC::GlobalTensor<float> wScaleGm;
+    AscendC::GlobalTensor<half> actOutGm;
+
+    xGm.SetGlobalBuffer((__gm__ half*)xPtr, static_cast<uint64_t>(numTokens) * hiddenSize);
+    wGm.SetGlobalBuffer((__gm__ int8_t*)wGateUpNzPtr, static_cast<uint64_t>(kTiles) * nTilesTotal * 512ULL);
+    wScaleGm.SetGlobalBuffer((__gm__ float*)wGateUpScalePtr, static_cast<uint64_t>(interSize) * 2ULL);
+    actOutGm.SetGlobalBuffer((__gm__ half*)actOutPtr, static_cast<uint64_t>(numTokens) * interSize);
+
+    AscendC::LocalTensor<int8_t> aL1 = aL1Buf.Get<int8_t>();
+    AscendC::LocalTensor<float> xF32 = xF32Buf.Get<float>();
+    AscendC::LocalTensor<float> xAbs = xAbsBuf.Get<float>();
+    AscendC::LocalTensor<half> xHalf = xHalfBuf.Get<half>();
+    AscendC::LocalTensor<int8_t> xI8Row = xI8RowBuf.Get<int8_t>();
+    AscendC::LocalTensor<int8_t> aI8NzTile = aI8NzTileBuf.Get<int8_t>();
+    AscendC::LocalTensor<float> workL = workBuf.Get<float>();
+    AscendC::LocalTensor<float> maxL = maxBuf.Get<float>();
+    AscendC::LocalTensor<float> cF32 = cF32Buf.Get<float>();
+    AscendC::LocalTensor<float> sigF32 = sigF32Buf.Get<float>();
+    AscendC::LocalTensor<float> wsGate = wsGateBuf.Get<float>();
+    AscendC::LocalTensor<float> wsUp = wsUpBuf.Get<float>();
+
+    float aScaleArr[MAX_MOE_SMALL_T];
+
+    // Step 1: On-chip per-row dynamic INT8 quantization of x [numTokens, hiddenSize] -> aL1 [curMTiles, kTiles, 16, 32]
+    for (uint32_t mt = 0; mt < curMTiles; ++mt) {
+        uint32_t rowStart = mt * 16U;
+        uint32_t rowEnd = rowStart + 16U;
+        if (rowEnd > numTokens) rowEnd = numTokens;
+        for (uint32_t t = rowStart; t < rowEnd; ++t) {
+            AscendC::LocalTensor<half> xL = inXQ.AllocTensor<half>();
+            AscendC::DataCopy(xL, xGm[static_cast<uint64_t>(t) * hiddenSize], hiddenSize);
+            inXQ.EnQue(xL);
+            xL = inXQ.DeQue<half>();
+            AscendC::Cast(xF32, xL, AscendC::RoundMode::CAST_NONE, hiddenSize);
+            inXQ.FreeTensor(xL);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            AscendC::Abs(xAbs, xF32, hiddenSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::ReduceMax<float>(maxL, xAbs, workL, hiddenSize, false);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+            float amax = maxL.GetValue(0);
+            float clampedMax = (amax > 1e-8f) ? amax : 1e-8f;
+            aScaleArr[t] = clampedMax * (1.0f / 127.0f);
+            float invScale = 127.0f / clampedMax;
+
+            AscendC::Muls(xF32, xF32, invScale, hiddenSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mins(xF32, xF32, 127.0f, hiddenSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Maxs(xF32, xF32, -127.0f, hiddenSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(xHalf, xF32, AscendC::RoundMode::CAST_NONE, hiddenSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(xI8Row, xHalf, AscendC::RoundMode::CAST_ROUND, hiddenSize);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            uint32_t mi = t - rowStart;
+            AscendC::DataCopyParams packDc;
+            packDc.blockCount = static_cast<uint16_t>(kTiles);
+            packDc.blockLen = 1;
+            packDc.srcStride = 0;
+            packDc.dstStride = 15;
+            AscendC::DataCopy(aI8NzTile[mi * 32U], xI8Row, packDc);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+        AscendC::DataCopy(aL1[mt * kTiles * 512U], aI8NzTile, kTiles * 512U);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID5);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID5);
+
+    // Step 2: Each core computes paired (gateTile, upTile) via Cube INT8 Mmad + SiluAndMul
+    for (uint32_t outTile = blockIdx; outTile < iTiles; outTile += blockNum) {
+        uint32_t gateTile = outTile;
+        uint32_t upTile = iTiles + outTile;
+
+        // Prefetch 16 gate scales + 16 up scales
+        {
+            AscendC::LocalTensor<float> wsL = inWScaleQ.AllocTensor<float>();
+            AscendC::DataCopy(wsL, wScaleGm[static_cast<uint64_t>(gateTile) * 16ULL], 16U);
+            inWScaleQ.EnQue(wsL);
+            wsL = inWScaleQ.DeQue<float>();
+            AscendC::DataCopy(wsGate, wsL, 16U);
+            inWScaleQ.FreeTensor(wsL);
+
+            wsL = inWScaleQ.AllocTensor<float>();
+            AscendC::DataCopy(wsL, wScaleGm[static_cast<uint64_t>(upTile) * 16ULL], 16U);
+            inWScaleQ.EnQue(wsL);
+            wsL = inWScaleQ.DeQue<float>();
+            AscendC::DataCopy(wsUp, wsL, 16U);
+            inWScaleQ.FreeTensor(wsL);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        AscendC::LocalTensor<int32_t> cL0 = outCO1Q.AllocTensor<int32_t>();
+
+        for (uint32_t kb = 0; kb < kTiles; kb += KT) {
+            uint32_t curKT = (kb + KT <= kTiles) ? KT : (kTiles - kb);
+
+            // GM -> L1 for paired [curKT, 2, 16, 32] (col-tile 0 = gateTile, col-tile 1 = upTile)
+            AscendC::LocalTensor<int8_t> bL1 = inB1Q.AllocTensor<int8_t>();
+            AscendC::DataCopyParams bDc;
+            bDc.blockCount = static_cast<uint16_t>(curKT);
+            bDc.blockLen = 16;  // 512B = 1 fractal
+            bDc.srcStride = static_cast<uint16_t>((nTilesTotal - 1U) * 16U);
+            bDc.dstStride = 16;  // skip 1 fractal -> interleave gate/up per k-tile!
+            AscendC::DataCopy(bL1[0], wGm[(static_cast<uint64_t>(kb) * nTilesTotal + gateTile) * 512ULL], bDc);
+            AscendC::DataCopy(bL1[512], wGm[(static_cast<uint64_t>(kb) * nTilesTotal + upTile) * 512ULL], bDc);
+            inB1Q.EnQue(bL1);
+
+            // L1 -> L0A for A [curMTiles, curKT, 16, 32]
+            AscendC::LocalTensor<int8_t> aL0 = inA2Q.AllocTensor<int8_t>();
+            AscendC::LoadData2DParams aLp;
+            aLp.startIndex = 0;
+            aLp.repeatTimes = static_cast<uint8_t>(curKT);
+            aLp.srcStride = 1;
+            aLp.dstGap = 0;
+            aLp.ifTranspose = false;
+            for (uint32_t mt = 0; mt < curMTiles; ++mt) {
+                AscendC::LoadData(aL0[mt * curKT * 512U], aL1[(mt * kTiles + kb) * 512U], aLp);
+            }
+            inA2Q.EnQue(aL0);
+
+            // L1 -> L0B for B [curKT, 2, 16, 32]
+            bL1 = inB1Q.DeQue<int8_t>();
+            AscendC::LocalTensor<int8_t> bL0 = inB2Q.AllocTensor<int8_t>();
+            AscendC::LoadData2DParams bLp;
+            bLp.startIndex = 0;
+            bLp.repeatTimes = static_cast<uint8_t>(curKT * 2U);
+            bLp.srcStride = 1;
+            bLp.dstGap = 0;
+            bLp.ifTranspose = false;
+            AscendC::LoadData(bL0, bL1, bLp);
+            inB1Q.FreeTensor(bL1);
+            inB2Q.EnQue(bL0);
+
+            aL0 = inA2Q.DeQue<int8_t>();
+            bL0 = inB2Q.DeQue<int8_t>();
+            AscendC::MmadParams mmParams;
+            mmParams.m = static_cast<uint16_t>(curMPad);
+            mmParams.n = 32;
+            mmParams.k = static_cast<uint16_t>(curKT * 32U);
+            mmParams.cmatrixInitVal = (kb == 0U);
+            AscendC::Mmad(cL0, aL0, bL0, mmParams);
+            inA2Q.FreeTensor(aL0);
+            inB2Q.FreeTensor(bL0);
+        }
+
+        outCO1Q.EnQue(cL0);
+        cL0 = outCO1Q.DeQue<int32_t>();
+
+        // L0C [2, curMPad, 16] int32 -> UB -> FP32 (gate = [0..curMPad*16), up = [curMPad*16..2*curMPad*16)!)
+        AscendC::LocalTensor<int32_t> cUb = outCO2Q.AllocTensor<int32_t>();
+        AscendC::DataCopyParams dcMat;
+        dcMat.blockCount = 1;
+        dcMat.blockLen = static_cast<uint16_t>(2U * curMTiles);
+        dcMat.srcStride = 0;
+        dcMat.dstStride = 0;
+        AscendC::DataCopyEnhancedParams enhParams;
+        enhParams.blockMode = AscendC::BlockMode::BLOCK_MODE_MATRIX;
+        AscendC::DataCopy(cUb, cL0, dcMat, enhParams);
+        outCO1Q.FreeTensor(cL0);
+        outCO2Q.EnQue(cUb);
+
+        cUb = outCO2Q.DeQue<int32_t>();
+        AscendC::Cast(cF32, cUb, AscendC::RoundMode::CAST_NONE, curMPad * 32U);
+        outCO2Q.FreeTensor(cUb);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        AscendC::LocalTensor<float> gateF32 = cF32[0];
+        AscendC::LocalTensor<float> upF32 = cF32[curMPad * 16U];
+        for (uint32_t t = 0; t < numTokens; ++t) {
+            float xs = aScaleArr[t];
+            AscendC::Muls(gateF32[t * 16U], gateF32[t * 16U], xs, 16U);
+            AscendC::Muls(upF32[t * 16U], upF32[t * 16U], xs, 16U);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t t = 0; t < numTokens; ++t) {
+            AscendC::Mul(gateF32[t * 16U], gateF32[t * 16U], wsGate, 16U);
+            AscendC::Mul(upF32[t * 16U], upF32[t * 16U], wsUp, 16U);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+
+        uint32_t activeElems = numTokens * 16U;
+        VectorSigmoidF32(sigF32, gateF32, activeElems);
+        AscendC::Mul(gateF32, gateF32, sigF32, activeElems);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(gateF32, gateF32, upF32, activeElems);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        AscendC::LocalTensor<half> outL = outFp16Q.AllocTensor<half>();
+        AscendC::Cast(outL, gateF32, AscendC::RoundMode::CAST_NONE, activeElems);
+        outFp16Q.EnQue(outL);
+        outL = outFp16Q.DeQue<half>();
+
+        AscendC::DataCopyParams outDc;
+        outDc.blockCount = static_cast<uint16_t>(numTokens);
+        outDc.blockLen = 1;  // 32B = 16 FP16
+        outDc.srcStride = 0;
+        outDc.dstStride = static_cast<uint16_t>((interSize - 16U) / 16U);
+        AscendC::DataCopy(actOutGm[static_cast<uint64_t>(outTile) * 16ULL], outL, outDc);
+        outFp16Q.FreeTensor(outL);
+    }
+}
+
+extern "C" __global__ __aicore__ void moe_shared_down_unpermute_add_w8a8_cube_kernel(
+    __gm__ uint8_t* actInPtr,
+    __gm__ uint8_t* wDownNzPtr,
+    __gm__ uint8_t* wDownScalePtr,
+    __gm__ uint8_t* gmm2OutPtr,
+    __gm__ uint8_t* expandedRowIdxPtr,
+    __gm__ uint8_t* topkWeightsPtr,
+    __gm__ uint8_t* xPtr,
+    __gm__ uint8_t* wSharedGatePtr,
+    __gm__ uint8_t* outPtr,
+    uint32_t numTokens,
+    uint32_t interSize,
+    uint32_t hiddenSize,
+    uint32_t topK,
+    uint32_t hasSharedGate) {
+    uint32_t blockIdx = AscendC::GetBlockIdx();
+    uint32_t blockNum = AscendC::GetBlockNum();
+
+    constexpr uint32_t NT = 8U;
+    constexpr uint32_t COL_BLK = 128U;
+    uint32_t colGroups = hiddenSize / COL_BLK;
+    if (blockIdx >= colGroups) {
+        return;
+    }
+
+    uint32_t kTiles = interSize / 32U;
+    uint32_t nTilesTotal = hiddenSize / 16U;
+    uint32_t curMTiles = (numTokens + 15U) / 16U;
+    uint32_t curMPad = curMTiles * 16U;
+    uint32_t aNzBytes = curMTiles * kTiles * 512U;
+    uint32_t bTileBytes = kTiles * NT * 512U;
+
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inActQ;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 2> inWScaleQ;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 2> inGmm2Q;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inXQ;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inWGQ;
+    AscendC::TQue<AscendC::QuePosition::B1, 2> inB1Q;
+    AscendC::TQue<AscendC::QuePosition::B2, 1> inB2Q;
+    AscendC::TQue<AscendC::QuePosition::CO1, 2> outCO1Q;
+    AscendC::TQue<AscendC::QuePosition::CO2, 2> outCO2Q;
+    AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outFp16Q;
+
+    AscendC::TBuf<AscendC::TPosition::A1> aL1Buf;
+    AscendC::TBuf<AscendC::TPosition::A2> aL0Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> actF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> actAbsBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> actHalfBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> actI8RowBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> actI8NzBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> gateXF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> gateWF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> workBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> sumBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> maxBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> scalarBuf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> cF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> accF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> tmpF32Buf;
+
+    pipe.InitBuffer(inActQ, 1, numTokens * interSize * sizeof(half));
+    pipe.InitBuffer(inWScaleQ, 2, COL_BLK * sizeof(float));
+    pipe.InitBuffer(inGmm2Q, 2, COL_BLK * sizeof(half));
+    if (hasSharedGate != 0U) {
+        pipe.InitBuffer(inXQ, 1, hiddenSize * sizeof(half));
+        pipe.InitBuffer(inWGQ, 1, hiddenSize * sizeof(half));
+        pipe.InitBuffer(gateXF32Buf, hiddenSize * sizeof(float));
+        pipe.InitBuffer(gateWF32Buf, hiddenSize * sizeof(float));
+    }
+    pipe.InitBuffer(inB1Q, 2, bTileBytes);
+    pipe.InitBuffer(inB2Q, 1, bTileBytes);
+    pipe.InitBuffer(outCO1Q, 2, curMPad * COL_BLK * sizeof(int32_t));
+    pipe.InitBuffer(outCO2Q, 2, curMPad * COL_BLK * sizeof(int32_t));
+    pipe.InitBuffer(outFp16Q, 1, numTokens * COL_BLK * sizeof(half));
+
+    pipe.InitBuffer(aL1Buf, aNzBytes);
+    pipe.InitBuffer(aL0Buf, aNzBytes);
+    pipe.InitBuffer(actF32Buf, numTokens * interSize * sizeof(float));
+    pipe.InitBuffer(actAbsBuf, interSize * sizeof(float));
+    pipe.InitBuffer(actHalfBuf, interSize * sizeof(half));
+    pipe.InitBuffer(actI8RowBuf, interSize * sizeof(int8_t));
+    pipe.InitBuffer(actI8NzBuf, aNzBytes);
+    pipe.InitBuffer(workBuf, WORK_FLOATS * sizeof(float));
+    pipe.InitBuffer(sumBuf, SCALAR_FLOATS * sizeof(float));
+    pipe.InitBuffer(maxBuf, SCALAR_FLOATS * sizeof(float));
+    pipe.InitBuffer(scalarBuf, SCALAR_FLOATS * sizeof(float));
+    pipe.InitBuffer(cF32Buf, curMPad * COL_BLK * sizeof(float));
+    pipe.InitBuffer(accF32Buf, numTokens * COL_BLK * sizeof(float));
+    pipe.InitBuffer(tmpF32Buf, COL_BLK * sizeof(float));
+
+    AscendC::GlobalTensor<half> actGm;
+    AscendC::GlobalTensor<int8_t> wGm;
+    AscendC::GlobalTensor<float> wScaleGm;
+    AscendC::GlobalTensor<half> gmm2Gm;
+    AscendC::GlobalTensor<int32_t> rowIdxGm;
+    AscendC::GlobalTensor<half> topkWGm;
+    AscendC::GlobalTensor<half> xGm;
+    AscendC::GlobalTensor<half> wGateGm;
+    AscendC::GlobalTensor<half> outGm;
+
+    actGm.SetGlobalBuffer((__gm__ half*)actInPtr, static_cast<uint64_t>(numTokens) * interSize);
+    wGm.SetGlobalBuffer((__gm__ int8_t*)wDownNzPtr, static_cast<uint64_t>(kTiles) * nTilesTotal * 512ULL);
+    wScaleGm.SetGlobalBuffer((__gm__ float*)wDownScalePtr, hiddenSize);
+    gmm2Gm.SetGlobalBuffer((__gm__ half*)gmm2OutPtr, static_cast<uint64_t>(numTokens) * topK * hiddenSize);
+    rowIdxGm.SetGlobalBuffer((__gm__ int32_t*)expandedRowIdxPtr, static_cast<uint64_t>(numTokens) * topK);
+    topkWGm.SetGlobalBuffer((__gm__ half*)topkWeightsPtr, static_cast<uint64_t>(numTokens) * topK);
+    if (hasSharedGate != 0U) {
+        xGm.SetGlobalBuffer((__gm__ half*)xPtr, static_cast<uint64_t>(numTokens) * hiddenSize);
+        wGateGm.SetGlobalBuffer((__gm__ half*)wSharedGatePtr, hiddenSize);
+    }
+    outGm.SetGlobalBuffer((__gm__ half*)outPtr, static_cast<uint64_t>(numTokens) * hiddenSize);
+
+    AscendC::LocalTensor<int8_t> aL1 = aL1Buf.Get<int8_t>();
+    AscendC::LocalTensor<int8_t> aL0 = aL0Buf.Get<int8_t>();
+    AscendC::LocalTensor<float> actF32 = actF32Buf.Get<float>();
+    AscendC::LocalTensor<float> actAbs = actAbsBuf.Get<float>();
+    AscendC::LocalTensor<half> actHalf = actHalfBuf.Get<half>();
+    AscendC::LocalTensor<int8_t> actI8Row = actI8RowBuf.Get<int8_t>();
+    AscendC::LocalTensor<int8_t> actI8Nz = actI8NzBuf.Get<int8_t>();
+    AscendC::LocalTensor<float> workL = workBuf.Get<float>();
+    AscendC::LocalTensor<float> sumL = sumBuf.Get<float>();
+    AscendC::LocalTensor<float> maxL = maxBuf.Get<float>();
+    AscendC::LocalTensor<float> scalarL = scalarBuf.Get<float>();
+    AscendC::LocalTensor<float> cF32 = cF32Buf.Get<float>();
+    AscendC::LocalTensor<float> accF32 = accF32Buf.Get<float>();
+    AscendC::LocalTensor<float> tmpF32 = tmpF32Buf.Get<float>();
+
+    AscendC::Duplicate<float>(scalarL, 1.0f, SCALAR_FLOATS);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    float rowScaleArr[MAX_MOE_SMALL_T];
+    int32_t posCache[MAX_MOE_SMALL_T * MAX_MOE_TOPK];
+    float wCache[MAX_MOE_SMALL_T * MAX_MOE_TOPK];
+    for (uint32_t s = 0; s < numTokens * topK; ++s) {
+        posCache[s] = rowIdxGm.GetValue(s);
+        wCache[s] = static_cast<float>(topkWGm.GetValue(s));
+    }
+
+    // Step 1: On-chip quantize actIn [numTokens, interSize] -> L1 -> L0A ONCE!
+    {
+        AscendC::LocalTensor<half> aInL = inActQ.AllocTensor<half>();
+        AscendC::DataCopy(aInL, actGm[0], numTokens * interSize);
+        inActQ.EnQue(aInL);
+        aInL = inActQ.DeQue<half>();
+        AscendC::Cast(actF32, aInL, AscendC::RoundMode::CAST_NONE, numTokens * interSize);
+        inActQ.FreeTensor(aInL);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        for (uint32_t t = 0; t < numTokens; ++t) {
+            AscendC::LocalTensor<float> rowSrc = actF32[t * interSize];
+            AscendC::Abs(actAbs, rowSrc, interSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::ReduceMax<float>(maxL, actAbs, workL, interSize, false);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+            float amax = maxL.GetValue(0);
+            float clampedMax = (amax > 1e-8f) ? amax : 1e-8f;
+            rowScaleArr[t] = clampedMax * (1.0f / 127.0f);
+            float invScale = 127.0f / clampedMax;
+
+            AscendC::Muls(rowSrc, rowSrc, invScale, interSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mins(rowSrc, rowSrc, 127.0f, interSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Maxs(rowSrc, rowSrc, -127.0f, interSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(actHalf, rowSrc, AscendC::RoundMode::CAST_NONE, interSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(actI8Row, actHalf, AscendC::RoundMode::CAST_ROUND, interSize);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            uint32_t mt = t / 16U;
+            uint32_t mi = t % 16U;
+            AscendC::DataCopyParams packDc;
+            packDc.blockCount = static_cast<uint16_t>(kTiles);
+            packDc.blockLen = 1;
+            packDc.srcStride = 0;
+            packDc.dstStride = 15;
+            AscendC::DataCopy(actI8Nz[mt * kTiles * 512U + mi * 32U], actI8Row, packDc);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+        AscendC::DataCopy(aL1, actI8Nz, aNzBytes);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID4);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID4);
+
+        AscendC::LoadData2DParams aLp;
+        aLp.startIndex = 0;
+        aLp.repeatTimes = static_cast<uint8_t>(curMTiles * kTiles);
+        aLp.srcStride = 1;
+        aLp.dstGap = 0;
+        aLp.ifTranspose = false;
+        AscendC::LoadData(aL0, aL1, aLp);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID4);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID4);
+    }
+
+    // Step 2: Fold shared_expert_gate sigmoid(dot(x[t], wSharedGate)) directly into rowScaleArr[t]!
+    if (hasSharedGate != 0U) {
+        AscendC::LocalTensor<float> gateWF32 = gateWF32Buf.Get<float>();
+        AscendC::LocalTensor<float> gateXF32 = gateXF32Buf.Get<float>();
+        AscendC::LocalTensor<half> wL = inWGQ.AllocTensor<half>();
+        AscendC::DataCopy(wL, wGateGm[0], hiddenSize);
+        inWGQ.EnQue(wL);
+        wL = inWGQ.DeQue<half>();
+        AscendC::Cast(gateWF32, wL, AscendC::RoundMode::CAST_NONE, hiddenSize);
+        inWGQ.FreeTensor(wL);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        for (uint32_t t = 0; t < numTokens; ++t) {
+            AscendC::LocalTensor<half> xL = inXQ.AllocTensor<half>();
+            AscendC::DataCopy(xL, xGm[static_cast<uint64_t>(t) * hiddenSize], hiddenSize);
+            inXQ.EnQue(xL);
+            xL = inXQ.DeQue<half>();
+            AscendC::Cast(gateXF32, xL, AscendC::RoundMode::CAST_NONE, hiddenSize);
+            inXQ.FreeTensor(xL);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(gateXF32, gateXF32, gateWF32, hiddenSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::ReduceSum<float>(sumL, gateXF32, workL, hiddenSize);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            rowScaleArr[t] *= ComputeScalarSigmoidF32(sumL.GetValue(0), scalarL);
+        }
+    }
+
+    // Step 3: Software-pipelined Cube down_proj + routed MoE unpermute/add across colGroups!
+    // Prologue: enqueue first colGroup's B1 DMA + wScale DMA + Cube Mmad
+    {
+        uint32_t cg0 = blockIdx;
+        uint32_t nTileStart0 = cg0 * NT;
+        uint64_t c0 = static_cast<uint64_t>(cg0) * COL_BLK;
+
+        AscendC::LocalTensor<int8_t> bL1 = inB1Q.AllocTensor<int8_t>();
+        AscendC::DataCopyParams bDc;
+        bDc.blockCount = static_cast<uint16_t>(kTiles);
+        bDc.blockLen = static_cast<uint16_t>(NT * 16U);
+        bDc.srcStride = static_cast<uint16_t>((nTilesTotal - NT) * 16U);
+        bDc.dstStride = 0;
+        AscendC::DataCopy(bL1, wGm[static_cast<uint64_t>(nTileStart0) * 512ULL], bDc);
+        inB1Q.EnQue(bL1);
+
+        AscendC::LocalTensor<float> wsL = inWScaleQ.AllocTensor<float>();
+        AscendC::DataCopy(wsL, wScaleGm[c0], COL_BLK);
+        inWScaleQ.EnQue(wsL);
+
+        bL1 = inB1Q.DeQue<int8_t>();
+        AscendC::LocalTensor<int8_t> bL0 = inB2Q.AllocTensor<int8_t>();
+        AscendC::LoadData2DParams bLp;
+        bLp.startIndex = 0;
+        bLp.repeatTimes = static_cast<uint8_t>(kTiles * NT);
+        bLp.srcStride = 1;
+        bLp.dstGap = 0;
+        bLp.ifTranspose = false;
+        AscendC::LoadData(bL0, bL1, bLp);
+        inB1Q.FreeTensor(bL1);
+        inB2Q.EnQue(bL0);
+
+        bL0 = inB2Q.DeQue<int8_t>();
+        AscendC::LocalTensor<int32_t> cL0 = outCO1Q.AllocTensor<int32_t>();
+        AscendC::MmadParams mmParams;
+        mmParams.m = static_cast<uint16_t>(curMPad);
+        mmParams.n = COL_BLK;
+        mmParams.k = static_cast<uint16_t>(interSize);
+        mmParams.cmatrixInitVal = true;
+        AscendC::Mmad(cL0, aL0, bL0, mmParams);
+        inB2Q.FreeTensor(bL0);
+        outCO1Q.EnQue(cL0);
+    }
+
+    for (uint32_t cg = blockIdx; cg < colGroups; cg += blockNum) {
+        uint64_t c0 = static_cast<uint64_t>(cg) * COL_BLK;
+
+        AscendC::LocalTensor<int32_t> cL0 = outCO1Q.DeQue<int32_t>();
+        AscendC::LocalTensor<int32_t> cUb = outCO2Q.AllocTensor<int32_t>();
+        AscendC::DataCopyParams dcMat;
+        dcMat.blockCount = 1;
+        dcMat.blockLen = static_cast<uint16_t>(NT * curMTiles);
+        dcMat.srcStride = 0;
+        dcMat.dstStride = 0;
+        AscendC::DataCopyEnhancedParams enhParams;
+        enhParams.blockMode = AscendC::BlockMode::BLOCK_MODE_MATRIX;
+        AscendC::DataCopy(cUb, cL0, dcMat, enhParams);
+        outCO1Q.FreeTensor(cL0);
+        outCO2Q.EnQue(cUb);
+
+        // Kick off next colGroup's B1 DMA + Cube Mmad while Vector runs unpermute/add on current cg!
+        uint32_t nextCg = cg + blockNum;
+        if (nextCg < colGroups) {
+            uint32_t nTileStartN = nextCg * NT;
+            uint64_t cN = static_cast<uint64_t>(nextCg) * COL_BLK;
+
+            AscendC::LocalTensor<int8_t> bL1 = inB1Q.AllocTensor<int8_t>();
+            AscendC::DataCopyParams bDc;
+            bDc.blockCount = static_cast<uint16_t>(kTiles);
+            bDc.blockLen = static_cast<uint16_t>(NT * 16U);
+            bDc.srcStride = static_cast<uint16_t>((nTilesTotal - NT) * 16U);
+            bDc.dstStride = 0;
+            AscendC::DataCopy(bL1, wGm[static_cast<uint64_t>(nTileStartN) * 512ULL], bDc);
+            inB1Q.EnQue(bL1);
+
+            AscendC::LocalTensor<float> wsL = inWScaleQ.AllocTensor<float>();
+            AscendC::DataCopy(wsL, wScaleGm[cN], COL_BLK);
+            inWScaleQ.EnQue(wsL);
+
+            bL1 = inB1Q.DeQue<int8_t>();
+            AscendC::LocalTensor<int8_t> bL0 = inB2Q.AllocTensor<int8_t>();
+            AscendC::LoadData2DParams bLp;
+            bLp.startIndex = 0;
+            bLp.repeatTimes = static_cast<uint8_t>(kTiles * NT);
+            bLp.srcStride = 1;
+            bLp.dstGap = 0;
+            bLp.ifTranspose = false;
+            AscendC::LoadData(bL0, bL1, bLp);
+            inB1Q.FreeTensor(bL1);
+            inB2Q.EnQue(bL0);
+
+            bL0 = inB2Q.DeQue<int8_t>();
+            AscendC::LocalTensor<int32_t> cL0Next = outCO1Q.AllocTensor<int32_t>();
+            AscendC::MmadParams mmParams;
+            mmParams.m = static_cast<uint16_t>(curMPad);
+            mmParams.n = COL_BLK;
+            mmParams.k = static_cast<uint16_t>(interSize);
+            mmParams.cmatrixInitVal = true;
+            AscendC::Mmad(cL0Next, aL0, bL0, mmParams);
+            inB2Q.FreeTensor(bL0);
+            outCO1Q.EnQue(cL0Next);
+        }
+
+        // Vector epilogue: dequant shared_down * gate_scale + routed unpermute/add
+        cUb = outCO2Q.DeQue<int32_t>();
+        AscendC::Cast(cF32, cUb, AscendC::RoundMode::CAST_NONE, NT * curMPad * 16U);
+        outCO2Q.FreeTensor(cUb);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        AscendC::DataCopyParams trDc;
+        trDc.blockCount = static_cast<uint16_t>(numTokens);
+        trDc.blockLen = 2;    // 64B = 16 floats
+        trDc.srcStride = 0;
+        trDc.dstStride = 14;  // skip 7 * 64B -> stride 128 floats
+        for (uint32_t nt = 0; nt < NT; ++nt) {
+            AscendC::DataCopy(accF32[nt * 16U], cF32[nt * curMPad * 16U], trDc);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+
+        AscendC::LocalTensor<float> wsL = inWScaleQ.DeQue<float>();
+        for (uint32_t t = 0; t < numTokens; ++t) {
+            AscendC::Muls(accF32[t * COL_BLK], accF32[t * COL_BLK], rowScaleArr[t], COL_BLK);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t t = 0; t < numTokens; ++t) {
+            AscendC::Mul(accF32[t * COL_BLK], accF32[t * COL_BLK], wsL, COL_BLK);
+        }
+        inWScaleQ.FreeTensor(wsL);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        // Accumulate routed experts directly into accF32[t, 0..127] (double-buffered MTE2!)
+        for (uint32_t t = 0; t < numTokens; ++t) {
+            AscendC::LocalTensor<float> accRow = accF32[t * COL_BLK];
+            uint32_t baseSlot = t * topK;
+            // Prefetch k=0
+            {
+                AscendC::LocalTensor<half> eL = inGmm2Q.AllocTensor<half>();
+                AscendC::DataCopy(eL, gmm2Gm[static_cast<uint64_t>(posCache[baseSlot]) * hiddenSize + c0], COL_BLK);
+                inGmm2Q.EnQue(eL);
+            }
+            for (uint32_t k = 0; k < topK; ++k) {
+                if (k + 1U < topK) {
+                    AscendC::LocalTensor<half> eNext = inGmm2Q.AllocTensor<half>();
+                    AscendC::DataCopy(
+                        eNext, gmm2Gm[static_cast<uint64_t>(posCache[baseSlot + k + 1U]) * hiddenSize + c0], COL_BLK);
+                    inGmm2Q.EnQue(eNext);
+                }
+                float w = wCache[baseSlot + k];
+                AscendC::LocalTensor<half> eL = inGmm2Q.DeQue<half>();
+                AscendC::Cast(tmpF32, eL, AscendC::RoundMode::CAST_NONE, COL_BLK);
+                inGmm2Q.FreeTensor(eL);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Axpy(accRow, tmpF32, w, COL_BLK);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+        }
+
+        AscendC::LocalTensor<half> outL = outFp16Q.AllocTensor<half>();
+        AscendC::Cast(outL, accF32, AscendC::RoundMode::CAST_NONE, numTokens * COL_BLK);
+        outFp16Q.EnQue(outL);
+        outL = outFp16Q.DeQue<half>();
+
+        AscendC::DataCopyParams outDc;
+        outDc.blockCount = static_cast<uint16_t>(numTokens);
+        outDc.blockLen = 8;  // 256B = 128 FP16
+        outDc.srcStride = 0;
+        outDc.dstStride = static_cast<uint16_t>((hiddenSize - COL_BLK) / 16U);
+        AscendC::DataCopy(outGm[c0], outL, outDc);
+        outFp16Q.FreeTensor(outL);
+    }
+}
+
+extern "C" int launch_moe_shared_gate_up_silu_w8a8_cube(
+    void* stream,
+    void* x,
+    void* w_gate_up_nz,
+    void* w_gate_up_scale,
+    void* act_out,
+    uint32_t num_tokens,
+    uint32_t hidden_size,
+    uint32_t inter_size) {
+    if (num_tokens == 0U || hidden_size == 0U || inter_size == 0U) {
+        return 0;
+    }
+    if (num_tokens > MAX_MOE_SMALL_T || (hidden_size % 32U != 0U) || hidden_size > 4096U ||
+        (inter_size % 16U != 0U) || inter_size > 1024U) {
+        return -1;
+    }
+    uint32_t iTiles = inter_size / 16U;
+    uint32_t blockDim = iTiles < MAX_310P_CORES ? iTiles : MAX_310P_CORES;
+    moe_shared_gate_up_silu_w8a8_cube_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(x),
+        reinterpret_cast<uint8_t*>(w_gate_up_nz),
+        reinterpret_cast<uint8_t*>(w_gate_up_scale),
+        reinterpret_cast<uint8_t*>(act_out),
+        num_tokens,
+        hidden_size,
+        inter_size);
+    return 0;
+}
+
+extern "C" int launch_moe_shared_down_unpermute_add_w8a8_cube(
+    void* stream,
+    void* act_in,
+    void* w_down_nz,
+    void* w_down_scale,
+    void* gmm2_out,
+    void* expanded_row_idx,
+    void* topk_weights,
+    void* x,
+    void* w_shared_gate,
+    void* out,
+    uint32_t num_tokens,
+    uint32_t inter_size,
+    uint32_t hidden_size,
+    uint32_t top_k,
+    uint32_t has_shared_gate) {
+    if (num_tokens == 0U || inter_size == 0U || hidden_size == 0U || top_k == 0U) {
+        return 0;
+    }
+    if (num_tokens > MAX_MOE_SMALL_T || (inter_size % 32U != 0U) || inter_size > 256U ||
+        (hidden_size % 128U != 0U) || hidden_size > 4096U || top_k > MAX_MOE_TOPK) {
+        return -1;
+    }
+    uint32_t colGroups = hidden_size / 128U;
+    uint32_t blockDim = colGroups < MAX_310P_CORES ? colGroups : MAX_310P_CORES;
+    moe_shared_down_unpermute_add_w8a8_cube_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(act_in),
+        reinterpret_cast<uint8_t*>(w_down_nz),
+        reinterpret_cast<uint8_t*>(w_down_scale),
+        reinterpret_cast<uint8_t*>(gmm2_out),
+        reinterpret_cast<uint8_t*>(expanded_row_idx),
+        reinterpret_cast<uint8_t*>(topk_weights),
+        reinterpret_cast<uint8_t*>(x),
+        reinterpret_cast<uint8_t*>(w_shared_gate),
+        reinterpret_cast<uint8_t*>(out),
+        num_tokens,
+        inter_size,
+        hidden_size,
+        top_k,
+        has_shared_gate);
     return 0;
 }
