@@ -928,8 +928,40 @@ class DFlash2Speculator310P:
     def prepare_propose(self, *args: Any, **kwargs: Any) -> None:
         return None
 
+    def prepare_watermarking(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def add_request(self, req_index: int) -> None:
+        del req_index
+        return None
+
+    def update_max_model_len(self, max_model_len: int) -> None:
+        del max_model_len
+        return None
+
+    def reset_state(self) -> None:
+        if self.ring_pos is not None:
+            self.ring_pos.fill_(-1)
+        self._ctx_start_cpu.fill(0)
+        self._slot_is_prob.zero_()
+        self._slot_req_id = [None] * self.max_slots
+
+    def on_requests_finished(self, finished_req_ids: Any) -> None:
+        if not finished_req_ids:
+            return
+        finished = set(finished_req_ids)
+        for slot, rid in enumerate(self._slot_req_id):
+            if rid in finished:
+                self._slot_req_id[slot] = None
+                self._slot_is_prob[slot] = 0
+                if self.ring_pos is not None:
+                    self.ring_pos[slot].fill_(-1)
+
     def init_cudagraph_manager(self, cudagraph_mode: Any = None) -> None:
         del cudagraph_mode
+        return None
+
+    def capture(self) -> None:
         if self.enable_aclgraph and self.model is not None and not self._graphs_contig:
             self._capture_graphs()
 
@@ -1366,6 +1398,25 @@ def _resolve_dflash2_model_dir(vllm_config: Any | None = None) -> str | None:
     return None
 
 
+def _patch_init_speculator_dflash2_310p(mod: types.ModuleType) -> None:
+    orig_init_spec = getattr(mod, "init_speculator", None)
+    if orig_init_spec is None or getattr(orig_init_spec, "_qwen38_dflash2_opt_patched", False):
+        return
+
+    @functools.wraps(orig_init_spec)
+    def _init_spec_dflash2_opt(vllm_config: Any, device: Any, req_states: Any = None):
+        dflash_dir = _resolve_dflash2_model_dir(vllm_config)
+        if dflash_dir is not None and req_states is not None:
+            return DFlash2Speculator310P(vllm_config, device, req_states, model_dir=dflash_dir)
+        return orig_init_spec(vllm_config, device, req_states)
+
+    _init_spec_dflash2_opt._qwen38_dflash2_opt_patched = True  # type: ignore[attr-defined]
+    mod.init_speculator = _init_spec_dflash2_opt
+    v2_mr = sys.modules.get("vllm_ascend.worker.v2.model_runner")
+    if v2_mr is not None and hasattr(v2_mr, "init_speculator"):
+        v2_mr.init_speculator = _init_spec_dflash2_opt
+
+
 def _patch_model_runner_dflash2_310p(mod: types.ModuleType) -> None:
     cls = getattr(mod, "NPUModelRunner310V2", None)
     if cls is None or getattr(cls, "_qwen38_dflash2_310p_patched", False):
@@ -1388,7 +1439,9 @@ def _patch_model_runner_dflash2_310p(mod: types.ModuleType) -> None:
             return orig_validate(vllm_config)
         cls._validate_config = _validate_with_dflash2
 
-    # 2. Replace self.speculator with DFlash2Speculator310P on init & wire aux_hidden_states
+    # 2. Replace self.speculator with DFlash2Speculator310P on init.
+    # Keep use_aux_hidden_state_outputs=False until AFTER orig_load so upstream
+    # load_model does not invoke set_eagle3_aux_hidden_state_layers prematurely.
     orig_init = cls.__init__
 
     @functools.wraps(orig_init)
@@ -1400,23 +1453,29 @@ def _patch_model_runner_dflash2_310p(mod: types.ModuleType) -> None:
             and getattr(self, "speculative_config", None) is not None
             and getattr(self, "is_last_pp_rank", True)
         ):
-            self.speculator = DFlash2Speculator310P(
-                self.vllm_config, self.device, self.req_states, model_dir=dflash_dir
-            )
+            if not isinstance(getattr(self, "speculator", None), DFlash2Speculator310P):
+                self.speculator = DFlash2Speculator310P(
+                    self.vllm_config, self.device, self.req_states, model_dir=dflash_dir
+                )
             self.speculator._sampler_ref = getattr(self, "sampler", None)
-            self.use_aux_hidden_state_outputs = True
+            self.use_aux_hidden_state_outputs = False
             logger.info("[dflash2_opt_27b] Wired DFlash2Speculator310P (%s) into NPUModelRunner310V2.", dflash_dir)
 
     cls.__init__ = _init_with_dflash2
 
-    # 3. Ensure load_model loads DFlash2 weights & sets aux_hidden_state_layers on target
+    # 3. Load DFlash2 weights & activate aux_hidden_states AFTER target model loads
     orig_load = cls.load_model
 
     @functools.wraps(orig_load)
     def _load_with_dflash2(self, *args, **kwargs):
-        orig_load(self, *args, **kwargs)
-        if isinstance(getattr(self, "speculator", None), DFlash2Speculator310P) and self.speculator.model is None:
-            self.speculator.load_model(self.model)
+        res = orig_load(self, *args, **kwargs)
+        spec = getattr(self, "speculator", None)
+        if isinstance(spec, DFlash2Speculator310P):
+            if spec.model is None:
+                spec.load_model(self.model)
+            spec._sampler_ref = getattr(self, "sampler", None)
+            self.use_aux_hidden_state_outputs = True
+        return res
 
     cls.load_model = _load_with_dflash2
 
@@ -1431,15 +1490,19 @@ def _patch_model_runner_dflash2_310p(mod: types.ModuleType) -> None:
         ):
             spec = getattr(self, "speculator", None)
             asc = get_dflash2_ascendc_lib()
+            num_reqs = int(idx_mapping.shape[0])
             if (
-                isinstance(spec, DFlash2Speculator310P)
+                num_reqs > 0
+                and isinstance(spec, DFlash2Speculator310P)
                 and asc is not None
                 and self.rejection_sampler is not None
                 and getattr(self.rejection_sampler, "_copy_pending", False)
+                and getattr(self, "pp_handler", None) is None
+                and getattr(self, "pcp_manager", None) is None
+                and getattr(getattr(self, "model_state", None), "recoverssm", None) is None
             ):
                 import torch
 
-                num_reqs = int(idx_mapping.shape[0])
                 ls = self.req_states.last_sampled_tokens
                 # Keep converted int32 tensors alive across ctypes launch!
                 idx_i32 = idx_mapping if (idx_mapping.dtype == torch.int32 and idx_mapping.is_contiguous()) else idx_mapping.to(torch.int32).contiguous()
@@ -1460,10 +1523,11 @@ def _patch_model_runner_dflash2_310p(mod: types.ModuleType) -> None:
                 )
                 if rc == 0:
                     def _commit_later():
-                        orig_postprocess(
-                            self, idx_mapping, sampled_tokens, num_sampled,
-                            num_rejected, query_start_loc, draft_tokens,
-                        )
+                        with torch.inference_mode():
+                            orig_postprocess(
+                                self, idx_mapping, sampled_tokens, num_sampled,
+                                num_rejected, query_start_loc, draft_tokens,
+                            )
                     _ASYNC_DFLASH2_COMMIT.set(_commit_later)
                     return None
             return orig_postprocess(
@@ -1501,12 +1565,17 @@ def install_dflash2_opt_27b_patches(eager: bool = False) -> dict[str, str]:
         _INSTALLED = True
         return {"dflash2_opt_27b": "disabled"}
 
+    _on_module_imported("vllm_ascend.worker.v2.spec_decode", _patch_init_speculator_dflash2_310p)
     _on_module_imported("vllm_ascend._310p.worker.v2.model_runner", _patch_model_runner_dflash2_310p)
     if eager:
-        try:
-            _patch_model_runner_dflash2_310p(importlib.import_module("vllm_ascend._310p.worker.v2.model_runner"))
-        except Exception as exc:
-            logger.warning("Eager dflash2_opt_27b patch failed: %s", exc)
+        for mod_name, fn in (
+            ("vllm_ascend.worker.v2.spec_decode", _patch_init_speculator_dflash2_310p),
+            ("vllm_ascend._310p.worker.v2.model_runner", _patch_model_runner_dflash2_310p),
+        ):
+            try:
+                fn(importlib.import_module(mod_name))
+            except Exception as exc:
+                logger.warning("Eager dflash2_opt_27b patch for %s failed: %s", mod_name, exc)
 
     _INSTALLED = True
     return {

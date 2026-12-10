@@ -1420,6 +1420,7 @@ def _patch_sharded_sample_27b_310p(mod: types.ModuleType) -> None:
             ring_r2.mark_slot_submitted(slot_r2)
         return orig_sample(self, hidden_states, input_batch, grammar_output)
 
+    _sharded_sample_27b_310p._qwen38_sampling_27b_patched = True  # type: ignore[attr-defined]
     cls.sample = _sharded_sample_27b_310p
     cls._qwen38_310p_sharded_sample_patched = True
     logger.info(
