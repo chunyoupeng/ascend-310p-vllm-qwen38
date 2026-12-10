@@ -54,36 +54,49 @@ from __future__ import annotations
 
 import ctypes
 import functools
-import inspect
+import importlib
+import importlib.abc
 import logging
 import os
+import sys
+import types
+from collections.abc import Callable
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-
-try:
-    import torch_npu
-except ImportError:
-    torch_npu = None  # type: ignore[assignment]
-
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
-    QuantKey,
-    ScaleDesc,
-)
-from vllm.utils.torch_utils import direct_register_custom_op
+if TYPE_CHECKING:
+    import torch
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 
 logger = logging.getLogger(__name__)
 
-# Shared QuantKey for per-token symmetric INT8 activations (ND or FRACTAL_NZ)
-# consumed directly by patched AscendW8A8DynamicLinearMethod310.apply.
-QWEN38_INT8_PERTOKEN_KEY = QuantKey(
-    dtype=torch.int8,
-    scale=ScaleDesc(dtype=torch.float32, static=False, group_shape=GroupShape.PER_TOKEN),
-    symmetric=True,
-)
+_QWEN38_INT8_PERTOKEN_KEY: Any = None
+
+
+def get_qwen38_int8_pertoken_key() -> Any:
+    """Lazily construct the shared per-token symmetric INT8 ``QuantKey``."""
+    global _QWEN38_INT8_PERTOKEN_KEY
+    if _QWEN38_INT8_PERTOKEN_KEY is None:
+        import torch
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            GroupShape,
+            QuantKey,
+            ScaleDesc,
+        )
+
+        _QWEN38_INT8_PERTOKEN_KEY = QuantKey(
+            dtype=torch.int8,
+            scale=ScaleDesc(dtype=torch.float32, static=False, group_shape=GroupShape.PER_TOKEN),
+            symmetric=True,
+        )
+    return _QWEN38_INT8_PERTOKEN_KEY
+
+
+def __getattr__(name: str) -> Any:
+    if name == "QWEN38_INT8_PERTOKEN_KEY":
+        return get_qwen38_int8_pertoken_key()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _MAX_NORM_DIM = 8192
 _MAX_SWIGLU_INTER_DIM = 8192
@@ -91,8 +104,25 @@ _MAX_ATTN_GATE_DIM = 4096
 _SCALE_STRIDE8_MAX_ROWS = 63  # Use 8-core row-parallel scale_stride=8 for T < 64, grouped scale_stride=1 for T >= 64
 _AUTO_NZ_MAX_ROWS = 64  # FRACTAL_NZ saves -1.76ms/step at T=8 & -0.87ms/step at T=32 inside npu_quant_matmul; ND is faster at T=4096 prefill
 
+_INSTALLED_HOOKS = False
 _INSTALLED = False
 _OPS_REGISTERED = False
+_HOOK_FINDER: "_DenseAttnPostImportFinder | None" = None
+
+
+def _get_torch():
+    import torch
+
+    return torch
+
+
+def _get_torch_npu():
+    try:
+        import torch_npu
+
+        return torch_npu
+    except ImportError:
+        return None
 
 
 def _env_flag(name: str, default: str = "1") -> bool:
@@ -121,7 +151,9 @@ def _candidate_so_paths() -> list[str]:
         os.path.normpath(os.path.join(here, "..", "csrc", "libdense_attn_27b_310p.so")),
         os.path.join(here, "libdense_attn_27b_310p.so"),
         "/home/models/qwen38_v2_work/csrc/libdense_attn_27b_310p.so",
+        "/home/models/qwen38_v2_work/libdense_attn_27b_310p.so",
         "/home/models/qwen38_v2_dense/csrc/libdense_attn_27b_310p.so",
+        "/home/models/qwen38_v2_dense/libdense_attn_27b_310p.so",
     ]
     seen: set[str] = set()
     out: list[str] = []
@@ -225,14 +257,17 @@ def get_dense_attn_lib() -> ctypes.CDLL | None:
 
 
 def is_dense_attn_ascendc_active() -> bool:
-    return torch_npu is not None and get_dense_attn_lib() is not None
+    return _get_torch_npu() is not None and get_dense_attn_lib() is not None
 
 
 def _current_stream_ptr() -> int:
+    torch = _get_torch()
     return int(torch.npu.current_stream().npu_stream)
 
 
 def _alloc_quant_out(rows: int, dim: int, device: torch.device, quant_nz: bool) -> torch.Tensor:
+    torch = _get_torch()
+    torch_npu = _get_torch_npu()
     if quant_nz and torch_npu is not None:
         return torch_npu.empty_with_format(
             (rows, dim), dtype=torch.int8, device=device, acl_format=29
@@ -259,12 +294,15 @@ def make_prequant_int8_activation(
     orig_shape: torch.Size | tuple[int, ...],
 ) -> QuantizedActivation:
     """Wrap pre-quantized INT8 data + FP32 per-token scale for W8A8_DYNAMIC linear."""
+    import torch
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+
     return QuantizedActivation(
         data=q_int8,
         scale=pertoken_scale,
         orig_dtype=orig_dtype,
         orig_shape=torch.Size(orig_shape),
-        quant_key=QWEN38_INT8_PERTOKEN_KEY,
+        quant_key=get_qwen38_int8_pertoken_key(),
     )
 
 
@@ -277,6 +315,13 @@ def _register_custom_ops() -> None:
     global _OPS_REGISTERED
     if _OPS_REGISTERED:
         return
+
+    import torch
+    from vllm.utils.torch_utils import direct_register_custom_op
+
+    # Make `torch` visible in module globals for PEP 563 schema inference inside
+    # direct_register_custom_op without importing torch at module import time.
+    globals()["torch"] = torch
 
     # 1A: Add + RMSNorm + Quant (no FP16 norm output)
     def _op_add_rmsnorm_quant(
@@ -848,11 +893,12 @@ def _register_custom_ops() -> None:
 
 
 def _can_use_norm_kernel(x: torch.Tensor, weight: torch.Tensor, residual: torch.Tensor | None = None) -> bool:
+    torch = _get_torch()
     if (
-        not is_dense_attn_ascendc_active()
-        or x.device.type != "npu"
+        x.device.type != "npu"
         or x.dtype != torch.float16
         or weight.dtype != torch.float16
+        or not is_dense_attn_ascendc_active()
     ):
         return False
     dim = x.shape[-1]
@@ -877,6 +923,7 @@ def dense_add_rmsnorm_quant(
 
     Returns ``(norm_fp16_or_none, quantized_activation, updated_residual)``.
     """
+    torch = _get_torch()
     _register_custom_ops()
     rows = x.numel() // x.shape[-1]
     q_nz = _resolve_quant_nz(rows, quant_nz)
@@ -911,6 +958,7 @@ def dense_swiglu_quant(
     quant_nz: bool | None = None,
 ) -> QuantizedActivation:
     """Run fused SwiGLU (silu(gate) * up) + INT8 DynamicQuant."""
+    torch = _get_torch()
     _register_custom_ops()
     rows = gate_up.numel() // gate_up.shape[-1]
     q_nz = _resolve_quant_nz(rows, quant_nz)
@@ -938,6 +986,7 @@ def full_attn_qkv_rmsnorm_mrope(
     mrope_section: tuple[int, int, int] = (11, 11, 10),
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run fused QKV+Gate split + Q/K GemmaRMSNorm + Partial 1D/3D MRoPE."""
+    torch = _get_torch()
     _register_custom_ops()
     q_out, k_out, v_out, g_out = torch.ops.vllm.qwen38_full_attn_qkv_rmsnorm_mrope_fp16(
         qkv,
@@ -967,11 +1016,85 @@ def full_attn_out_gate_quant(
     quant_nz: bool | None = None,
 ) -> QuantizedActivation:
     """Run fused Attn Output Gate (attn_out * sigmoid(gate)) + INT8 DynamicQuant."""
+    torch = _get_torch()
     _register_custom_ops()
     rows = attn_out.numel() // attn_out.shape[-1]
     q_nz = _resolve_quant_nz(rows, quant_nz)
     q_out, sc_pad = torch.ops.vllm.qwen38_full_attn_out_gate_quant_fp16(attn_out, gate, q_nz)
     return make_prequant_int8_activation(q_out, _extract_scale_view(sc_pad, rows), attn_out.dtype, attn_out.shape)
+
+
+# ---------------------------------------------------------------------------
+# Re-entrancy-safe post-import hook manager (zero premature torch/NPU init!)
+# ---------------------------------------------------------------------------
+
+
+class _DenseAttnPostImportLoader(importlib.abc.Loader):
+    def __init__(
+        self,
+        orig_loader: Any,
+        fullname: str,
+        finder: "_DenseAttnPostImportFinder",
+    ) -> None:
+        self._orig_loader = orig_loader
+        self._fullname = fullname
+        self._finder = finder
+
+    def create_module(self, spec):
+        if hasattr(self._orig_loader, "create_module"):
+            return self._orig_loader.create_module(spec)
+        return None
+
+    def exec_module(self, module: types.ModuleType) -> None:
+        self._orig_loader.exec_module(module)
+        for cb in self._finder.consume(self._fullname):
+            cb(module)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._orig_loader, name)
+
+
+class _DenseAttnPostImportFinder(importlib.abc.MetaPathFinder):
+    def __init__(self) -> None:
+        self._callbacks: dict[str, list[Callable[[types.ModuleType], None]]] = {}
+        self._in_progress: set[str] = set()
+
+    def register(self, fullname: str, cb: Callable[[types.ModuleType], None]) -> None:
+        self._callbacks.setdefault(fullname, []).append(cb)
+
+    def consume(self, fullname: str) -> list[Callable[[types.ModuleType], None]]:
+        return self._callbacks.pop(fullname, [])
+
+    def find_spec(self, fullname: str, path=None, target=None):
+        if fullname not in self._callbacks or fullname in self._in_progress:
+            return None
+        self._in_progress.add(fullname)
+        try:
+            for finder in list(sys.meta_path):
+                if finder is self:
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is None:
+                    continue
+                spec = find_spec(fullname, path, target)
+                if spec is not None and spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                    spec.loader = _DenseAttnPostImportLoader(spec.loader, fullname, self)
+                    return spec
+            return None
+        finally:
+            self._in_progress.discard(fullname)
+
+
+def _on_module_imported(fullname: str, cb: Callable[[types.ModuleType], None]) -> None:
+    global _HOOK_FINDER
+    mod = sys.modules.get(fullname)
+    if mod is not None:
+        cb(mod)
+        return
+    if _HOOK_FINDER is None:
+        _HOOK_FINDER = _DenseAttnPostImportFinder()
+        sys.meta_path.insert(0, _HOOK_FINDER)
+    _HOOK_FINDER.register(fullname, cb)
 
 
 # ---------------------------------------------------------------------------
@@ -988,14 +1111,20 @@ def _is_w8a8_dynamic_310_linear(linear_mod: Any) -> bool:
     return type(scheme).__name__ == "AscendW8A8DynamicLinearMethod310"
 
 
-def _patch_w8a8_dynamic_linear() -> None:
+def _patch_w8a8_dynamic_linear(mod: types.ModuleType | None = None) -> None:
     """Allow AscendW8A8DynamicLinearMethod310.apply to consume pre-quantized INT8."""
-    from vllm_ascend._310p.quantization.methods import w8a8_dynamic as mod
+    if mod is None:
+        from vllm_ascend._310p.quantization.methods import w8a8_dynamic as mod
 
     cls = getattr(mod, "AscendW8A8DynamicLinearMethod310", None)
     if cls is None or getattr(cls, "_qwen38_prequant_patched", False):
         return
 
+    import torch
+    import torch_npu
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+
+    key = get_qwen38_int8_pertoken_key()
     orig_apply = cls.apply
 
     @functools.wraps(orig_apply)
@@ -1006,7 +1135,7 @@ def _patch_w8a8_dynamic_linear() -> None:
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
-        if isinstance(x, QuantizedActivation) and x.quant_key == QWEN38_INT8_PERTOKEN_KEY:
+        if isinstance(x, QuantizedActivation) and x.quant_key == key:
             del tp_rank
             quantized_x = x.data
             pertoken_scale = x.scale
@@ -1041,14 +1170,19 @@ def _patch_w8a8_dynamic_linear() -> None:
     cls._qwen38_prequant_patched = True
 
 
-def _patch_gemma_rmsnorm_310() -> None:
+def _patch_gemma_rmsnorm_310(mod: types.ModuleType | None = None) -> None:
     """Use fused Ascend C++ Add+GemmaRMSNorm for standalone/final GemmaRMSNorm calls."""
-    from vllm_ascend._310p.ops import layernorm as mod
+    if mod is None:
+        from vllm_ascend._310p.ops import layernorm as mod
 
     cls = getattr(mod, "AscendGemmaRMSNorm310", None)
     if cls is None or getattr(cls, "_qwen38_ascendc_patched", False):
         return
 
+    import torch
+    import torch_npu
+
+    _register_custom_ops()
     orig_forward_oot = cls.forward_oot
 
     @functools.wraps(orig_forward_oot)
@@ -1084,12 +1218,13 @@ def _patch_gemma_rmsnorm_310() -> None:
     cls._qwen38_ascendc_patched = True
 
 
-def _patch_qwen_gdn_forward_qkvz_arg() -> None:
+def _patch_qwen_gdn_forward_qkvz_arg(mod: types.ModuleType | None = None) -> None:
     """Allow QwenGatedDeltaNetAttention.forward to accept optional pre-quantized qkvz_input."""
-    try:
-        from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as mod
-    except ImportError:
-        return
+    if mod is None:
+        try:
+            from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as mod
+        except ImportError:
+            return
 
     cls = getattr(mod, "QwenGatedDeltaNetAttention", None)
     if cls is None or getattr(cls, "_qwen38_qkvz_arg_patched", False):
@@ -1111,15 +1246,17 @@ def _patch_qwen_gdn_forward_qkvz_arg() -> None:
     cls._qwen38_qkvz_arg_patched = True
 
 
-def _patch_qwen3_next_decoder_layer() -> None:
+def _patch_qwen3_next_decoder_layer(mod: types.ModuleType | None = None) -> None:
     """Fuse input_layernorm & post_attention_layernorm with downstream INT8 dynamic quant."""
-    from vllm.model_executor.models import qwen3_next as mod
+    if mod is None:
+        from vllm.model_executor.models import qwen3_next as mod
     from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
 
     cls = getattr(mod, "Qwen3NextDecoderLayer", None)
     if cls is None or getattr(cls, "_qwen38_ascendc_patched", False):
         return
 
+    _register_custom_ops()
     orig_forward = cls.forward
 
     @functools.wraps(orig_forward)
@@ -1213,14 +1350,18 @@ def _patch_qwen3_next_decoder_layer() -> None:
     cls._qwen38_ascendc_patched = True
 
 
-def _patch_qwen2_moe_mlp() -> None:
+def _patch_qwen2_moe_mlp(mod: types.ModuleType | None = None) -> None:
     """Fuse SwiGLU (silu(gate) * up) + INT8 DynamicQuant feeding down_proj."""
-    from vllm.model_executor.models import qwen2_moe as mod
+    if mod is None:
+        from vllm.model_executor.models import qwen2_moe as mod
 
     cls = getattr(mod, "Qwen2MoeMLP", None)
     if cls is None or getattr(cls, "_qwen38_ascendc_patched", False):
         return
 
+    import torch
+
+    _register_custom_ops()
     orig_forward = cls.forward
 
     @functools.wraps(orig_forward)
@@ -1267,15 +1408,19 @@ def _get_fp16_cos_sin_cache(rotary_emb: Any, target_dtype: torch.dtype, device: 
     return cs
 
 
-def _patch_qwen3_next_attention() -> None:
+def _patch_qwen3_next_attention(mod: types.ModuleType | None = None) -> None:
     """Fuse Full-Attention _project_qkv_gate (QKV split + QK-Norm + Partial MRoPE)
     and post-attention Output Gate + INT8 DynamicQuant feeding o_proj."""
-    from vllm.model_executor.models import qwen3_next as mod
+    if mod is None:
+        from vllm.model_executor.models import qwen3_next as mod
 
     cls = getattr(mod, "Qwen3NextAttention", None)
     if cls is None or getattr(cls, "_qwen38_ascendc_patched", False):
         return
 
+    import torch
+
+    _register_custom_ops()
     orig_project = cls._project_qkv_gate
     orig_forward = cls.forward
 
@@ -1289,7 +1434,6 @@ def _patch_qwen3_next_attention() -> None:
         rope_dim = int(getattr(rope, "rotary_dim", self.head_dim))
         if (
             _env_flag("QWEN38_FUSE_QKV_MROPE", "1")
-            and is_dense_attn_ascendc_active()
             and qkv.device.type == "npu"
             and qkv.dtype == torch.float16
             and qkv.ndim == 2
@@ -1300,6 +1444,7 @@ def _patch_qwen3_next_attention() -> None:
             and (rope_dim % 32) == 0
             and rope_dim <= self.head_dim
             and hasattr(rope, "cos_sin_cache")
+            and is_dense_attn_ascendc_active()
         ):
             mrope_sec = getattr(rope, "mrope_section", None)
             if mrope_sec is not None and len(mrope_sec) == 3:
@@ -1338,13 +1483,13 @@ def _patch_qwen3_next_attention() -> None:
         if gate is not None:
             if (
                 _env_flag("QWEN38_FUSE_ATTN_OUT_GATE_QUANT", "1")
-                and is_dense_attn_ascendc_active()
                 and _is_w8a8_dynamic_310_linear(self.o_proj)
                 and attn_output.device.type == "npu"
                 and attn_output.dtype == torch.float16
                 and gate.dtype == torch.float16
                 and (attn_output.shape[-1] % 32) == 0
                 and attn_output.shape[-1] <= _MAX_ATTN_GATE_DIM
+                and is_dense_attn_ascendc_active()
             ):
                 attn_output = full_attn_out_gate_quant(attn_output, gate)
             else:
@@ -1357,14 +1502,70 @@ def _patch_qwen3_next_attention() -> None:
     cls._qwen38_ascendc_patched = True
 
 
-def install_dense_attn_ascendc_27b() -> bool:
-    """Install all Qwen3.8-27B Ascend C++ dense backbone & full-attention patches."""
-    global _INSTALLED
-    if _INSTALLED:
-        return True
+def _patch_qwen3_next_module(mod: types.ModuleType) -> None:
+    _patch_qwen3_next_decoder_layer(mod)
+    _patch_qwen3_next_attention(mod)
+
+
+def _apply_shm_hccl_27b_env_if_enabled() -> None:
+    if not _env_flag("QWEN38_SHM_HCCL_27B_AUTO_ENV", "1"):
+        return
+    try:
+        candidates = [
+            f"{__package__}.shm_hccl_27b_config" if __package__ else "",
+            "qwen38_v2.patches.shm_hccl_27b_config",
+            "shm_hccl_27b_config",
+        ]
+        for mod_name in candidates:
+            if not mod_name:
+                continue
+            try:
+                cfg_mod = importlib.import_module(mod_name)
+                cfg_mod.apply_shm_hccl_27b_env(override=False)
+                return
+            except ModuleNotFoundError:
+                continue
+    except Exception as exc:
+        logger.debug("[qwen38_v2] Skipping auto shm_hccl_27b_config env setup: %s", exc)
+
+
+def install_dense_attn_ascendc_27b_patches(eager: bool = False) -> bool:
+    """Install Qwen3.8-27B Ascend C++ dense backbone & full-attention patches.
+
+    When ``eager=False`` (default, safe for ``sitecustomize.py`` / parent API
+    processes), registers lightweight ``sys.meta_path`` post-import hooks without
+    importing ``torch``, ``torch_npu``, or ``vllm``. When ``eager=True``, imports
+    and patches all target modules immediately.
+    """
+    global _INSTALLED_HOOKS, _INSTALLED
     if not is_dense_attn_ascendc_enabled():
         logger.info("[qwen38_v2] QWEN38_DENSE_ATTN_ASCENDC=0; skipping dense/attn Ascend C++ patches.")
         return False
+
+    _apply_shm_hccl_27b_env_if_enabled()
+
+    if not eager:
+        if _INSTALLED_HOOKS:
+            return True
+        _on_module_imported("vllm_ascend._310p.quantization.methods.w8a8_dynamic", _patch_w8a8_dynamic_linear)
+        _on_module_imported("vllm_ascend._310p.ops.layernorm", _patch_gemma_rmsnorm_310)
+        _on_module_imported("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn", _patch_qwen_gdn_forward_qkvz_arg)
+        _on_module_imported("vllm.model_executor.models.qwen3_next", _patch_qwen3_next_module)
+        _on_module_imported("vllm.model_executor.models.qwen2_moe", _patch_qwen2_moe_mlp)
+        _INSTALLED_HOOKS = True
+        logger.info(
+            "[qwen38_v2] Registered lazy Ascend C++ dense/full-attn post-import hooks "
+            "(norm_quant=%d, swiglu_quant=%d, qkv_mrope=%d, out_gate_quant=%d, quant_nz=%s).",
+            int(_env_flag("QWEN38_FUSE_NORM_QUANT", "1")),
+            int(_env_flag("QWEN38_FUSE_SWIGLU_QUANT", "1")),
+            int(_env_flag("QWEN38_FUSE_QKV_MROPE", "1")),
+            int(_env_flag("QWEN38_FUSE_ATTN_OUT_GATE_QUANT", "1")),
+            os.environ.get("QWEN38_QUANT_NZ", "auto"),
+        )
+        return True
+
+    if _INSTALLED:
+        return True
     lib = get_dense_attn_lib()
     if lib is None:
         logger.warning(
@@ -1381,6 +1582,7 @@ def install_dense_attn_ascendc_27b() -> bool:
     _patch_qwen2_moe_mlp()
     _patch_qwen3_next_attention()
     _INSTALLED = True
+    _INSTALLED_HOOKS = True
     logger.info(
         "[qwen38_v2] Installed Ascend C++ dense/full-attn patches "
         "(norm_quant=%d, swiglu_quant=%d, qkv_mrope=%d, out_gate_quant=%d, quant_nz=%s).",
@@ -1393,8 +1595,14 @@ def install_dense_attn_ascendc_27b() -> bool:
     return True
 
 
+def install_dense_attn_ascendc_27b(eager: bool = True) -> bool:
+    """Backward-compatible alias for ``install_dense_attn_ascendc_27b_patches``."""
+    return install_dense_attn_ascendc_27b_patches(eager=eager)
+
+
 __all__ = [
     "QWEN38_INT8_PERTOKEN_KEY",
+    "get_qwen38_int8_pertoken_key",
     "get_dense_attn_lib",
     "is_dense_attn_ascendc_enabled",
     "is_dense_attn_ascendc_active",
@@ -1403,5 +1611,6 @@ __all__ = [
     "dense_swiglu_quant",
     "full_attn_qkv_rmsnorm_mrope",
     "full_attn_out_gate_quant",
+    "install_dense_attn_ascendc_27b_patches",
     "install_dense_attn_ascendc_27b",
 ]
