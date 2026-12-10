@@ -177,6 +177,8 @@ typedef struct {
     size_t bounce_size;
     size_t local_h2d_size;
     size_t part_reduce_min_bytes;
+    size_t omp_min_elems;
+    size_t omp_max_elems;
     uint64_t step;
     uint64_t eager_task_idx;
     int world_size;
@@ -335,6 +337,11 @@ ShmComm* shm_comm_init(const char *name, int world_size, int rank, int create_fr
     if (prmin_env == NULL || prmin_env[0] == '\0') prmin_env = getenv("SHM_HCCL_PART_MIN");
     comm->part_reduce_min_bytes = (prmin_env != NULL && prmin_env[0] != '\0') ? (size_t)strtoull(prmin_env, NULL, 10) : 65536UL;
 
+    const char *omp_min_env = getenv("SHM_HCCL_OMP_MIN_ELEMS");
+    comm->omp_min_elems = (omp_min_env != NULL && omp_min_env[0] != '\0') ? (size_t)strtoull(omp_min_env, NULL, 10) : 65536UL;
+    const char *omp_max_env = getenv("SHM_HCCL_OMP_MAX_ELEMS");
+    comm->omp_max_elems = (omp_max_env != NULL && omp_max_env[0] != '\0') ? (size_t)strtoull(omp_max_env, NULL, 10) : 262144UL;
+
     const char *omp_env = getenv("SHM_HCCL_OMP_THREADS");
     int max_t = (omp_env != NULL && omp_env[0] != '\0') ? atoi(omp_env) : 10;
     if (max_t < 1) max_t = 1;
@@ -402,10 +409,11 @@ ShmComm* shm_comm_init(const char *name, int world_size, int rank, int create_fr
     }
     if (rank == 0) {
         fprintf(stderr,
-                "[shm_hccl_v7] init name=%s ws=%d pinned_d2h=%d pair_ov=%d large_ov=%d(dma_thr=%d,h2d_pin=%d) fp16_red=%d part_min=%zu omp=%d stats=%d\n",
+                "[shm_hccl_v7] init name=%s ws=%d pinned_d2h=%d pair_ov=%d large_ov=%d(dma_thr=%d,h2d_pin=%d) fp16_red=%d part=%d part_min=%zu omp=%d(min=%zu,max=%zu) stats=%d\n",
                 name, world_size, comm->pinned_d2h, comm->pair_overlap,
                 comm->large_overlap, comm->dma_worker.running, comm->local_h2d_pinned,
-                comm->fp16_reduce, comm->part_reduce_min_bytes, comm->max_omp_threads, comm->stats_mode);
+                comm->fp16_reduce, comm->part_reduce, comm->part_reduce_min_bytes,
+                comm->max_omp_threads, comm->omp_min_elems, comm->omp_max_elems, comm->stats_mode);
         fflush(stderr);
     }
     return comm;
@@ -559,15 +567,17 @@ static inline void reduce_ptrs_to_dst(
     int dtype,
     int op,
     int fp16_reduce,
-    int max_threads
+    int max_threads,
+    size_t omp_min_elems = 65536UL,
+    size_t omp_max_elems = 262144UL
 ) {
     if (start_elem >= end_elem) return;
     size_t count = end_elem - start_elem;
 
     int nt = 1;
     if (max_threads > 1) {
-        if (count >= 262144UL) nt = max_threads;
-        else if (count >= 65536UL) nt = (max_threads < 4) ? max_threads : 4;
+        if (count >= omp_max_elems) nt = max_threads;
+        else if (count >= omp_min_elems) nt = (max_threads < 4) ? max_threads : 4;
     }
 
 #if defined(__aarch64__)
@@ -913,7 +923,7 @@ static inline void do_ring_all_reduce(
         if (e > chunk_elems) e = chunk_elems;
 
         uint8_t *ring_out = reg->ring_out[slot_idx];
-        reduce_ptrs_to_dst(ring_out + s * el_sz, srcs, ws, rank, s, e, dtype, op, comm->fp16_reduce, comm->max_omp_threads);
+        reduce_ptrs_to_dst(ring_out + s * el_sz, srcs, ws, rank, s, e, dtype, op, comm->fp16_reduce, comm->max_omp_threads, comm->omp_min_elems, comm->omp_max_elems);
 
         __atomic_store_n(&reg->rank_sync[rank].mid_seq, step, __ATOMIC_RELEASE);
         wait_mid(reg->rank_sync, ws, rank, step);
@@ -927,7 +937,7 @@ static inline void do_ring_all_reduce(
         return;
     }
 
-    reduce_ptrs_to_dst((uint8_t*)comm->host_bounce, srcs, ws, rank, 0, chunk_elems, dtype, op, comm->fp16_reduce, 1);
+    reduce_ptrs_to_dst((uint8_t*)comm->host_bounce, srcs, ws, rank, 0, chunk_elems, dtype, op, comm->fp16_reduce, comm->max_omp_threads, comm->omp_min_elems, comm->omp_max_elems);
     if (track) t3 = mono_ns();
     aclrtMemcpy(out_dev_ptr, chunk_bytes, comm->host_bounce, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
     if (track) {
