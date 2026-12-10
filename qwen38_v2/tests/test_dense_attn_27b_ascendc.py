@@ -293,6 +293,87 @@ def test_w8a8_linear_contract_and_graph_100x(device: torch.device) -> None:
     print("  PASS: W8A8 QuantizedActivation contract + 100x NPUGraph replay + live input mutation")
 
 
+def test_torch_compile_fullgraph_dynamic(device: torch.device) -> None:
+    print("[test] torch.compile(fullgraph=True, dynamic=True) across T=8 (NZ) & T=128 (ND) with zero recompiles")
+    from vllm_ascend._310p.quantization.methods.w8a8_dynamic import AscendW8A8DynamicLinearMethod310
+
+    assert install_dense_attn_ascendc_27b()
+    method = AscendW8A8DynamicLinearMethod310()
+
+    class _DummyLinear(torch.nn.Module):
+        def __init__(self, in_k: int, out_n: int):
+            super().__init__()
+            w = torch.randint(-64, 64, (out_n, in_k), dtype=torch.int8, device=device)
+            self.weight = torch.nn.Parameter(maybe_trans_nz(w).transpose(0, 1), requires_grad=False)
+            self.weight_scale = torch.nn.Parameter(
+                torch.randn(out_n, dtype=torch.float32, device=device) * 0.0005, requires_grad=False
+            )
+
+    lin_qkvz = _DummyLinear(5120, 4096)
+    lin_gu = _DummyLinear(5120, 8704)
+    lin_dn = _DummyLinear(4352, 5120)
+    lin_o = _DummyLinear(1536, 5120)
+
+    w_norm = torch.randn(5120, dtype=torch.float16, device=device) * 0.1
+    qw = torch.randn(256, dtype=torch.float16, device=device) * 0.1
+    kw = torch.randn(256, dtype=torch.float16, device=device) * 0.1
+    cs = torch.randn(2048, 64, dtype=torch.float32, device=device)  # FP32 cache exercises opaque-op FP16 cache
+
+    def _module_step(x, res, qkv, pos, ao):
+        # 1. Layer 0 standalone RMSNorm + FP16 + Quant (GDN path)
+        norm0, q_gdn0, _ = dense_add_rmsnorm_quant(x, None, w_norm, 1e-6, add_one=True, emit_fp16=True)
+        qkvz0 = method.apply(lin_qkvz, q_gdn0)
+        # 2. Residual Add + RMSNorm + Quant (MLP path) + SwiGLU + Quant
+        _, q_mlp, r_out = dense_add_rmsnorm_quant(x, res, w_norm, 1e-6, add_one=True, emit_fp16=False)
+        gu = method.apply(lin_gu, q_mlp)
+        q_dn = dense_swiglu_quant(gu)
+        dn = method.apply(lin_dn, q_dn)
+        # 3. Full-Attention QKV+Gate+MRoPE + AttnOutGate + Quant
+        q_o, k_o, v_o, g_o = full_attn_qkv_rmsnorm_mrope(
+            qkv, qw, kw, cs, pos,
+            num_q_heads=6, num_kv_heads=1, head_dim=256, rope_dim=64,
+            q_eps=1e-6, k_eps=1e-6, has_gate=True, mrope_interleaved=True, mrope_section=(11, 11, 10),
+        )
+        assert g_o is not None
+        q_og = full_attn_out_gate_quant(ao, g_o)
+        o_out = method.apply(lin_o, q_og)
+        # 4. Standalone FP16 Add+RMSNorm (model.norm)
+        final_n, final_r = torch.ops.vllm.qwen38_add_rmsnorm_fp16(dn, r_out, w_norm, 1e-6, True)
+        return norm0, qkvz0, dn, o_out, q_o, k_o, v_o, final_n, final_r
+
+    for backend_name in ("eager", "aot_eager"):
+        torch._dynamo.reset()
+        compile_calls = [0]
+
+        def _counting_backend(gm, example_inputs, _bn=backend_name):
+            compile_calls[0] += 1
+            if _bn == "aot_eager":
+                from torch._dynamo.backends.debugging import aot_eager
+
+                return aot_eager(gm, example_inputs)
+            return gm
+
+        compiled = torch.compile(_module_step, fullgraph=True, dynamic=True, backend=_counting_backend)
+
+        with torch.inference_mode():
+            for T in (8, 128, 32):
+                x = torch.randn(T, 5120, dtype=torch.float16, device=device)
+                res = torch.randn(T, 5120, dtype=torch.float16, device=device)
+                qkv = torch.randn(T, 3584, dtype=torch.float16, device=device)
+                pos = torch.arange(T, dtype=torch.int64, device=device).unsqueeze(0).expand(3, T).contiguous()
+                ao = torch.randn(T, 1536, dtype=torch.float16, device=device)
+
+                out_c = compiled(x, res, qkv, pos, ao)
+                out_e = _module_step(x, res, qkv, pos, ao)
+                torch.npu.synchronize()
+                for tc, te in zip(out_c, out_e):
+                    assert tc.shape == te.shape and tc.dtype == te.dtype
+                    assert torch.isfinite(tc).all()
+                    assert (tc - te).abs().max().item() == 0.0
+        assert compile_calls[0] == 1, f"Expected 1 fullgraph compile for {backend_name}, got {compile_calls[0]}"
+    print("  PASS: torch.compile(fullgraph=True, dynamic=True) [eager & aot_eager]: 1 compile across T=8 (NZ), T=128 (ND), T=32 (NZ), bit-exact!")
+
+
 def run_benchmark(device: torch.device) -> None:
     print("\n=== BENCHMARK: Ascend C++ v2 vs v0.34 Stock (32x in-graph decode + eager 4096 prefill) ===")
     dtype = torch.float16
@@ -431,6 +512,7 @@ def main() -> int:
     test_k3_qkv_rmsnorm_mrope(device)
     test_k4_out_gate_quant(device)
     test_w8a8_linear_contract_and_graph_100x(device)
+    test_torch_compile_fullgraph_dynamic(device)
 
     if args.bench:
         run_benchmark(device)

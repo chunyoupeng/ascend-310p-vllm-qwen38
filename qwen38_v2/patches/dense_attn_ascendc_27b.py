@@ -104,50 +104,85 @@ _MAX_ATTN_GATE_DIM = 4096
 _SCALE_STRIDE8_MAX_ROWS = 63  # Use 8-core row-parallel scale_stride=8 for T < 64, grouped scale_stride=1 for T >= 64
 _AUTO_NZ_MAX_ROWS = 64  # FRACTAL_NZ saves -1.76ms/step at T=8 & -0.87ms/step at T=32 inside npu_quant_matmul; ND is faster at T=4096 prefill
 
+# quant_nz_mode constants passed into opaque custom ops (avoiding SymInt branching in traced Python):
+_QUANT_NZ_MODE_ND = 0
+_QUANT_NZ_MODE_NZ = 1
+_QUANT_NZ_MODE_AUTO = 2
+
 _INSTALLED_HOOKS = False
 _INSTALLED = False
 _OPS_REGISTERED = False
+_PRIMED = False
 _HOOK_FINDER: "_DenseAttnPostImportFinder | None" = None
+
+# Pre-resolved runtime state populated by _prime_runtime_state() inside post-import hooks
+# (BEFORE torch.compile / aot_compile_fullgraph), so traced forward() never touches
+# os.environ, os.path, ctypes, or importlib.
+_TORCH: Any = None
+_TORCH_NPU: Any = None
+_QUANT_ACT_CLS: Any = None
+_DENSE_ATTN_LIB: ctypes.CDLL | None = None
+_DENSE_ATTN_ACTIVE: bool = False
+_FUSE_NORM_QUANT: bool = True
+_FUSE_SWIGLU_QUANT: bool = True
+_FUSE_QKV_MROPE: bool = True
+_FUSE_ATTN_OUT_GATE_QUANT: bool = True
+_QUANT_NZ_MODE: int = _QUANT_NZ_MODE_AUTO
+_COS_SIN_FP16_CACHE: dict[tuple[int, tuple[int, ...], Any, Any, Any], Any] = {}
 
 
 def _get_torch():
-    import torch
+    global _TORCH
+    if _TORCH is None:
+        import torch
 
-    return torch
+        _TORCH = torch
+    return _TORCH
 
 
 def _get_torch_npu():
-    try:
-        import torch_npu
+    global _TORCH_NPU
+    if _TORCH_NPU is None:
+        try:
+            import torch_npu
 
-        return torch_npu
-    except ImportError:
-        return None
+            _TORCH_NPU = torch_npu
+        except ImportError:
+            return None
+    return _TORCH_NPU
 
 
 def _env_flag(name: str, default: str = "1") -> bool:
     return os.environ.get(name, default).strip().lower() not in ("0", "false", "off", "no")
 
 
-def is_dense_attn_ascendc_enabled() -> bool:
-    return _env_flag("QWEN38_DENSE_ATTN_ASCENDC", "1")
-
-
-def _resolve_quant_nz(rows: int, quant_nz: bool | None = None) -> bool:
-    if quant_nz is not None:
-        return bool(quant_nz)
+def _parse_quant_nz_mode() -> int:
     mode = os.environ.get("QWEN38_QUANT_NZ", "auto").strip().lower()
     if mode in ("0", "false", "off", "no", "nd"):
-        return False
+        return _QUANT_NZ_MODE_ND
     if mode in ("1", "true", "on", "yes", "nz"):
+        return _QUANT_NZ_MODE_NZ
+    return _QUANT_NZ_MODE_AUTO
+
+
+def _resolve_quant_nz_from_mode(rows: int, quant_nz_mode: int) -> bool:
+    if quant_nz_mode == _QUANT_NZ_MODE_ND:
+        return False
+    if quant_nz_mode == _QUANT_NZ_MODE_NZ:
         return True
     return rows <= _AUTO_NZ_MAX_ROWS
 
 
+def is_dense_attn_ascendc_enabled() -> bool:
+    return _env_flag("QWEN38_DENSE_ATTN_ASCENDC", "1")
+
+
 def _candidate_so_paths() -> list[str]:
     here = os.path.dirname(os.path.abspath(__file__))
+    csrc_dir = os.environ.get("QWEN38_CSRC_DIR", "").strip()
     candidates = [
         os.environ.get("QWEN38_DENSE_ATTN_LIB", "").strip(),
+        os.path.join(csrc_dir, "libdense_attn_27b_310p.so") if csrc_dir else "",
         os.path.normpath(os.path.join(here, "..", "csrc", "libdense_attn_27b_310p.so")),
         os.path.join(here, "libdense_attn_27b_310p.so"),
         "/home/models/qwen38_v2_work/csrc/libdense_attn_27b_310p.so",
@@ -256,23 +291,51 @@ def get_dense_attn_lib() -> ctypes.CDLL | None:
     return None
 
 
+def _prime_runtime_state(*, refresh_flags: bool = False) -> None:
+    """Eagerly preload torch/torch_npu/QuantizedActivation/.so/env flags and
+    register custom ops BEFORE ``torch.compile`` / ``aot_compile_fullgraph``."""
+    global _PRIMED, _TORCH, _TORCH_NPU, _QUANT_ACT_CLS, _DENSE_ATTN_LIB
+    global _DENSE_ATTN_ACTIVE, _FUSE_NORM_QUANT, _FUSE_SWIGLU_QUANT
+    global _FUSE_QKV_MROPE, _FUSE_ATTN_OUT_GATE_QUANT, _QUANT_NZ_MODE
+
+    if _PRIMED and not refresh_flags:
+        return
+
+    _FUSE_NORM_QUANT = _env_flag("QWEN38_FUSE_NORM_QUANT", "1")
+    _FUSE_SWIGLU_QUANT = _env_flag("QWEN38_FUSE_SWIGLU_QUANT", "1")
+    _FUSE_QKV_MROPE = _env_flag("QWEN38_FUSE_QKV_MROPE", "1")
+    _FUSE_ATTN_OUT_GATE_QUANT = _env_flag("QWEN38_FUSE_ATTN_OUT_GATE_QUANT", "1")
+    _QUANT_NZ_MODE = _parse_quant_nz_mode()
+
+    if not _PRIMED:
+        _TORCH = _get_torch()
+        _TORCH_NPU = _get_torch_npu()
+        from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+
+        _QUANT_ACT_CLS = QuantizedActivation
+        get_qwen38_int8_pertoken_key()
+        _DENSE_ATTN_LIB = get_dense_attn_lib()
+        _DENSE_ATTN_ACTIVE = _TORCH_NPU is not None and _DENSE_ATTN_LIB is not None
+        _register_custom_ops()
+        _PRIMED = True
+
+
 def is_dense_attn_ascendc_active() -> bool:
+    if _PRIMED:
+        return _DENSE_ATTN_ACTIVE
     return _get_torch_npu() is not None and get_dense_attn_lib() is not None
 
 
 def _current_stream_ptr() -> int:
-    torch = _get_torch()
-    return int(torch.npu.current_stream().npu_stream)
+    return int(_TORCH.npu.current_stream().npu_stream)
 
 
 def _alloc_quant_out(rows: int, dim: int, device: torch.device, quant_nz: bool) -> torch.Tensor:
-    torch = _get_torch()
-    torch_npu = _get_torch_npu()
-    if quant_nz and torch_npu is not None:
-        return torch_npu.empty_with_format(
-            (rows, dim), dtype=torch.int8, device=device, acl_format=29
+    if quant_nz and _TORCH_NPU is not None:
+        return _TORCH_NPU.empty_with_format(
+            (rows, dim), dtype=_TORCH.int8, device=device, acl_format=29
         )
-    return torch.empty((rows, dim), dtype=torch.int8, device=device)
+    return _TORCH.empty((rows, dim), dtype=_TORCH.int8, device=device)
 
 
 def _scale_params(rows: int) -> tuple[int, tuple[int, ...]]:
@@ -294,20 +357,34 @@ def make_prequant_int8_activation(
     orig_shape: torch.Size | tuple[int, ...],
 ) -> QuantizedActivation:
     """Wrap pre-quantized INT8 data + FP32 per-token scale for W8A8_DYNAMIC linear."""
-    import torch
-    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-
-    return QuantizedActivation(
+    if not _PRIMED:
+        _prime_runtime_state()
+    return _QUANT_ACT_CLS(
         data=q_int8,
         scale=pertoken_scale,
         orig_dtype=orig_dtype,
-        orig_shape=torch.Size(orig_shape),
-        quant_key=get_qwen38_int8_pertoken_key(),
+        orig_shape=_TORCH.Size(orig_shape),
+        quant_key=_QWEN38_INT8_PERTOKEN_KEY,
     )
 
 
+def _get_cached_fp16_cos_sin(cos_sin_cache: torch.Tensor, target_dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Opaque-op helper: convert & cache cos_sin_cache without mutating nn.Module."""
+    if cos_sin_cache.dtype == target_dtype and cos_sin_cache.device == device and cos_sin_cache.is_contiguous():
+        return cos_sin_cache
+    key = (cos_sin_cache.data_ptr(), tuple(cos_sin_cache.shape), cos_sin_cache.dtype, target_dtype, device)
+    cached = _COS_SIN_FP16_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_COS_SIN_FP16_CACHE) >= 32:
+        _COS_SIN_FP16_CACHE.clear()
+    cs_c = cos_sin_cache.to(device=device, dtype=target_dtype).contiguous()
+    _COS_SIN_FP16_CACHE[key] = cs_c
+    return cs_c
+
+
 # ---------------------------------------------------------------------------
-# Custom-op registration (ACLGraph & torch.compile safe, mutates_args=[])
+# Custom-op registration (ACLGraph & torch.compile(fullgraph=True, dynamic=True) safe)
 # ---------------------------------------------------------------------------
 
 
@@ -323,6 +400,9 @@ def _register_custom_ops() -> None:
     # direct_register_custom_op without importing torch at module import time.
     globals()["torch"] = torch
 
+    def _fake_rows(t: torch.Tensor):
+        return t.shape[0] if t.ndim == 2 else (t.numel() // t.shape[-1])
+
     # 1A: Add + RMSNorm + Quant (no FP16 norm output)
     def _op_add_rmsnorm_quant(
         x: torch.Tensor,
@@ -330,18 +410,19 @@ def _register_custom_ops() -> None:
         weight: torch.Tensor,
         eps: float,
         add_one: bool,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         x_c = x.contiguous()
         r_c = residual.contiguous()
         w_c = weight.contiguous()
         rows = x_c.numel() // x_c.shape[-1]
         dim = x_c.shape[-1]
+        use_nz = _resolve_quant_nz_from_mode(rows, quant_nz_mode)
         ss, sc_shape = _scale_params(rows)
         res_out = torch.empty_like(x_c)
-        q_out = _alloc_quant_out(rows, dim, x_c.device, quant_nz)
+        q_out = _alloc_quant_out(rows, dim, x_c.device, use_nz)
         sc_pad = torch.empty(sc_shape, dtype=torch.float32, device=x_c.device)
         if rows > 0:
             lib.launch_dense_add_rmsnorm_quant_fp16(
@@ -360,10 +441,10 @@ def _register_custom_ops() -> None:
                 1 if add_one else 0,
                 0,
                 1,
-                1 if quant_nz else 0,
+                1 if use_nz else 0,
                 ss,
             )
-        return res_out, q_out, sc_pad
+        return res_out, q_out, _extract_scale_view(sc_pad, rows)
 
     def _fake_add_rmsnorm_quant(
         x: torch.Tensor,
@@ -371,15 +452,14 @@ def _register_custom_ops() -> None:
         weight: torch.Tensor,
         eps: float,
         add_one: bool,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        rows = x.numel() // x.shape[-1]
+        rows = _fake_rows(x)
         dim = x.shape[-1]
-        _, sc_shape = _scale_params(rows)
         return (
             torch.empty_like(x),
             torch.empty((rows, dim), dtype=torch.int8, device=x.device),
-            torch.empty(sc_shape, dtype=torch.float32, device=x.device),
+            torch.empty((rows,), dtype=torch.float32, device=x.device),
         )
 
     direct_register_custom_op(
@@ -396,19 +476,20 @@ def _register_custom_ops() -> None:
         weight: torch.Tensor,
         eps: float,
         add_one: bool,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         x_c = x.contiguous()
         r_c = residual.contiguous()
         w_c = weight.contiguous()
         rows = x_c.numel() // x_c.shape[-1]
         dim = x_c.shape[-1]
+        use_nz = _resolve_quant_nz_from_mode(rows, quant_nz_mode)
         ss, sc_shape = _scale_params(rows)
         res_out = torch.empty_like(x_c)
         norm_fp16 = torch.empty_like(x_c)
-        q_out = _alloc_quant_out(rows, dim, x_c.device, quant_nz)
+        q_out = _alloc_quant_out(rows, dim, x_c.device, use_nz)
         sc_pad = torch.empty(sc_shape, dtype=torch.float32, device=x_c.device)
         if rows > 0:
             lib.launch_dense_add_rmsnorm_quant_fp16(
@@ -427,10 +508,10 @@ def _register_custom_ops() -> None:
                 1 if add_one else 0,
                 1,
                 1,
-                1 if quant_nz else 0,
+                1 if use_nz else 0,
                 ss,
             )
-        return res_out, norm_fp16, q_out, sc_pad
+        return res_out, norm_fp16, q_out, _extract_scale_view(sc_pad, rows)
 
     def _fake_add_rmsnorm_fp16_quant(
         x: torch.Tensor,
@@ -438,16 +519,15 @@ def _register_custom_ops() -> None:
         weight: torch.Tensor,
         eps: float,
         add_one: bool,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        rows = x.numel() // x.shape[-1]
+        rows = _fake_rows(x)
         dim = x.shape[-1]
-        _, sc_shape = _scale_params(rows)
         return (
             torch.empty_like(x),
             torch.empty_like(x),
             torch.empty((rows, dim), dtype=torch.int8, device=x.device),
-            torch.empty(sc_shape, dtype=torch.float32, device=x.device),
+            torch.empty((rows,), dtype=torch.float32, device=x.device),
         )
 
     direct_register_custom_op(
@@ -463,16 +543,17 @@ def _register_custom_ops() -> None:
         weight: torch.Tensor,
         eps: float,
         add_one: bool,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         x_c = x.contiguous()
         w_c = weight.contiguous()
         rows = x_c.numel() // x_c.shape[-1]
         dim = x_c.shape[-1]
+        use_nz = _resolve_quant_nz_from_mode(rows, quant_nz_mode)
         ss, sc_shape = _scale_params(rows)
-        q_out = _alloc_quant_out(rows, dim, x_c.device, quant_nz)
+        q_out = _alloc_quant_out(rows, dim, x_c.device, use_nz)
         sc_pad = torch.empty(sc_shape, dtype=torch.float32, device=x_c.device)
         if rows > 0:
             lib.launch_dense_add_rmsnorm_quant_fp16(
@@ -491,24 +572,23 @@ def _register_custom_ops() -> None:
                 1 if add_one else 0,
                 0,
                 1,
-                1 if quant_nz else 0,
+                1 if use_nz else 0,
                 ss,
             )
-        return q_out, sc_pad
+        return q_out, _extract_scale_view(sc_pad, rows)
 
     def _fake_rmsnorm_quant(
         x: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
         add_one: bool,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = x.numel() // x.shape[-1]
+        rows = _fake_rows(x)
         dim = x.shape[-1]
-        _, sc_shape = _scale_params(rows)
         return (
             torch.empty((rows, dim), dtype=torch.int8, device=x.device),
-            torch.empty(sc_shape, dtype=torch.float32, device=x.device),
+            torch.empty((rows,), dtype=torch.float32, device=x.device),
         )
 
     direct_register_custom_op(
@@ -524,17 +604,18 @@ def _register_custom_ops() -> None:
         weight: torch.Tensor,
         eps: float,
         add_one: bool,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         x_c = x.contiguous()
         w_c = weight.contiguous()
         rows = x_c.numel() // x_c.shape[-1]
         dim = x_c.shape[-1]
+        use_nz = _resolve_quant_nz_from_mode(rows, quant_nz_mode)
         ss, sc_shape = _scale_params(rows)
         norm_fp16 = torch.empty_like(x_c)
-        q_out = _alloc_quant_out(rows, dim, x_c.device, quant_nz)
+        q_out = _alloc_quant_out(rows, dim, x_c.device, use_nz)
         sc_pad = torch.empty(sc_shape, dtype=torch.float32, device=x_c.device)
         if rows > 0:
             lib.launch_dense_add_rmsnorm_quant_fp16(
@@ -553,25 +634,24 @@ def _register_custom_ops() -> None:
                 1 if add_one else 0,
                 1,
                 1,
-                1 if quant_nz else 0,
+                1 if use_nz else 0,
                 ss,
             )
-        return norm_fp16, q_out, sc_pad
+        return norm_fp16, q_out, _extract_scale_view(sc_pad, rows)
 
     def _fake_rmsnorm_fp16_quant(
         x: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
         add_one: bool,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        rows = x.numel() // x.shape[-1]
+        rows = _fake_rows(x)
         dim = x.shape[-1]
-        _, sc_shape = _scale_params(rows)
         return (
             torch.empty_like(x),
             torch.empty((rows, dim), dtype=torch.int8, device=x.device),
-            torch.empty(sc_shape, dtype=torch.float32, device=x.device),
+            torch.empty((rows,), dtype=torch.float32, device=x.device),
         )
 
     direct_register_custom_op(
@@ -589,7 +669,7 @@ def _register_custom_ops() -> None:
         eps: float,
         add_one: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         x_c = x.contiguous()
         r_c = residual.contiguous()
@@ -643,7 +723,7 @@ def _register_custom_ops() -> None:
         eps: float,
         add_one: bool,
     ) -> torch.Tensor:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         x_c = x.contiguous()
         w_c = weight.contiguous()
@@ -690,15 +770,16 @@ def _register_custom_ops() -> None:
     # 2: SwiGLU + INT8 DynamicQuant
     def _op_swiglu_quant(
         gate_up: torch.Tensor,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         gu_c = gate_up.contiguous()
         rows = gu_c.numel() // gu_c.shape[-1]
         inter_dim = gu_c.shape[-1] // 2
+        use_nz = _resolve_quant_nz_from_mode(rows, quant_nz_mode)
         ss, sc_shape = _scale_params(rows)
-        q_out = _alloc_quant_out(rows, inter_dim, gu_c.device, quant_nz)
+        q_out = _alloc_quant_out(rows, inter_dim, gu_c.device, use_nz)
         sc_pad = torch.empty(sc_shape, dtype=torch.float32, device=gu_c.device)
         if rows > 0:
             lib.launch_dense_swiglu_quant_fp16(
@@ -708,21 +789,20 @@ def _register_custom_ops() -> None:
                 sc_pad.data_ptr(),
                 rows,
                 inter_dim,
-                1 if quant_nz else 0,
+                1 if use_nz else 0,
                 ss,
             )
-        return q_out, sc_pad
+        return q_out, _extract_scale_view(sc_pad, rows)
 
     def _fake_swiglu_quant(
         gate_up: torch.Tensor,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = gate_up.numel() // gate_up.shape[-1]
+        rows = _fake_rows(gate_up)
         inter_dim = gate_up.shape[-1] // 2
-        _, sc_shape = _scale_params(rows)
         return (
             torch.empty((rows, inter_dim), dtype=torch.int8, device=gate_up.device),
-            torch.empty(sc_shape, dtype=torch.float32, device=gate_up.device),
+            torch.empty((rows,), dtype=torch.float32, device=gate_up.device),
         )
 
     direct_register_custom_op(
@@ -751,12 +831,12 @@ def _register_custom_ops() -> None:
         sec1: int,
         sec2: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         qkv_c = qkv.contiguous()
         qw_c = q_weight.contiguous()
         kw_c = k_weight.contiguous()
-        cs_c = cos_sin_cache.contiguous()
+        cs_c = _get_cached_fp16_cos_sin(cos_sin_cache, qkv_c.dtype, qkv_c.device)
         pos_c = positions.contiguous()
         if pos_c.dtype != torch.int64:
             pos_c = pos_c.to(torch.int64)
@@ -838,16 +918,17 @@ def _register_custom_ops() -> None:
     def _op_full_attn_out_gate_quant(
         attn_out: torch.Tensor,
         gate: torch.Tensor,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        lib = get_dense_attn_lib()
+        lib = _DENSE_ATTN_LIB or get_dense_attn_lib()
         assert lib is not None
         a_c = attn_out.contiguous()
         g_c = gate.contiguous()
         rows = a_c.numel() // a_c.shape[-1]
         dim = a_c.shape[-1]
+        use_nz = _resolve_quant_nz_from_mode(rows, quant_nz_mode)
         ss, sc_shape = _scale_params(rows)
-        q_out = _alloc_quant_out(rows, dim, a_c.device, quant_nz)
+        q_out = _alloc_quant_out(rows, dim, a_c.device, use_nz)
         sc_pad = torch.empty(sc_shape, dtype=torch.float32, device=a_c.device)
         if rows > 0:
             lib.launch_full_attn_out_gate_quant_fp16(
@@ -859,22 +940,21 @@ def _register_custom_ops() -> None:
                 rows,
                 dim,
                 1,
-                1 if quant_nz else 0,
+                1 if use_nz else 0,
                 ss,
             )
-        return q_out, sc_pad
+        return q_out, _extract_scale_view(sc_pad, rows)
 
     def _fake_full_attn_out_gate_quant(
         attn_out: torch.Tensor,
         gate: torch.Tensor,
-        quant_nz: bool,
+        quant_nz_mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = attn_out.numel() // attn_out.shape[-1]
+        rows = _fake_rows(attn_out)
         dim = attn_out.shape[-1]
-        _, sc_shape = _scale_params(rows)
         return (
             torch.empty((rows, dim), dtype=torch.int8, device=attn_out.device),
-            torch.empty(sc_shape, dtype=torch.float32, device=attn_out.device),
+            torch.empty((rows,), dtype=torch.float32, device=attn_out.device),
         )
 
     direct_register_custom_op(
@@ -893,18 +973,17 @@ def _register_custom_ops() -> None:
 
 
 def _can_use_norm_kernel(x: torch.Tensor, weight: torch.Tensor, residual: torch.Tensor | None = None) -> bool:
-    torch = _get_torch()
     if (
-        x.device.type != "npu"
-        or x.dtype != torch.float16
-        or weight.dtype != torch.float16
-        or not is_dense_attn_ascendc_active()
+        not _DENSE_ATTN_ACTIVE
+        or x.device.type != "npu"
+        or x.dtype != _TORCH.float16
+        or weight.dtype != _TORCH.float16
     ):
         return False
     dim = x.shape[-1]
     if dim == 0 or (dim % 32) != 0 or dim > _MAX_NORM_DIM:
         return False
-    if residual is not None and (residual.dtype != torch.float16 or residual.shape != x.shape):
+    if residual is not None and (residual.dtype != _TORCH.float16 or residual.shape != x.shape):
         return False
     return True
 
@@ -922,33 +1001,34 @@ def dense_add_rmsnorm_quant(
     """Run fused Add + (Gemma)RMSNorm + INT8 DynamicQuant.
 
     Returns ``(norm_fp16_or_none, quantized_activation, updated_residual)``.
+    Zero SymInt branching: ``quant_nz_mode`` (0=ND, 1=NZ, 2=auto) is resolved
+    inside the opaque custom op.
     """
-    torch = _get_torch()
-    _register_custom_ops()
-    rows = x.numel() // x.shape[-1]
-    q_nz = _resolve_quant_nz(rows, quant_nz)
+    if not _PRIMED:
+        _prime_runtime_state()
+    q_nz_mode = _QUANT_NZ_MODE if quant_nz is None else (_QUANT_NZ_MODE_NZ if quant_nz else _QUANT_NZ_MODE_ND)
     if residual is None:
         if emit_fp16:
-            norm_fp16, q_out, sc_pad = torch.ops.vllm.qwen38_rmsnorm_fp16_quant_fp16(
-                x, weight, float(eps), bool(add_one), q_nz
+            norm_fp16, q_out, scale_1d = _TORCH.ops.vllm.qwen38_rmsnorm_fp16_quant_fp16(
+                x, weight, float(eps), bool(add_one), q_nz_mode
             )
         else:
             norm_fp16 = None
-            q_out, sc_pad = torch.ops.vllm.qwen38_rmsnorm_quant_fp16(
-                x, weight, float(eps), bool(add_one), q_nz
+            q_out, scale_1d = _TORCH.ops.vllm.qwen38_rmsnorm_quant_fp16(
+                x, weight, float(eps), bool(add_one), q_nz_mode
             )
         res_out = x
     else:
         if emit_fp16:
-            res_out, norm_fp16, q_out, sc_pad = torch.ops.vllm.qwen38_add_rmsnorm_fp16_quant_fp16(
-                x, residual, weight, float(eps), bool(add_one), q_nz
+            res_out, norm_fp16, q_out, scale_1d = _TORCH.ops.vllm.qwen38_add_rmsnorm_fp16_quant_fp16(
+                x, residual, weight, float(eps), bool(add_one), q_nz_mode
             )
         else:
             norm_fp16 = None
-            res_out, q_out, sc_pad = torch.ops.vllm.qwen38_add_rmsnorm_quant_fp16(
-                x, residual, weight, float(eps), bool(add_one), q_nz
+            res_out, q_out, scale_1d = _TORCH.ops.vllm.qwen38_add_rmsnorm_quant_fp16(
+                x, residual, weight, float(eps), bool(add_one), q_nz_mode
             )
-    q_act = make_prequant_int8_activation(q_out, _extract_scale_view(sc_pad, rows), x.dtype, x.shape)
+    q_act = make_prequant_int8_activation(q_out, scale_1d, x.dtype, x.shape)
     return norm_fp16, q_act, res_out
 
 
@@ -958,14 +1038,13 @@ def dense_swiglu_quant(
     quant_nz: bool | None = None,
 ) -> QuantizedActivation:
     """Run fused SwiGLU (silu(gate) * up) + INT8 DynamicQuant."""
-    torch = _get_torch()
-    _register_custom_ops()
-    rows = gate_up.numel() // gate_up.shape[-1]
-    q_nz = _resolve_quant_nz(rows, quant_nz)
+    if not _PRIMED:
+        _prime_runtime_state()
+    q_nz_mode = _QUANT_NZ_MODE if quant_nz is None else (_QUANT_NZ_MODE_NZ if quant_nz else _QUANT_NZ_MODE_ND)
     inter_dim = gate_up.shape[-1] // 2
-    q_out, sc_pad = torch.ops.vllm.qwen38_swiglu_quant_fp16(gate_up, q_nz)
+    q_out, scale_1d = _TORCH.ops.vllm.qwen38_swiglu_quant_fp16(gate_up, q_nz_mode)
     out_shape = gate_up.shape[:-1] + (inter_dim,)
-    return make_prequant_int8_activation(q_out, _extract_scale_view(sc_pad, rows), gate_up.dtype, out_shape)
+    return make_prequant_int8_activation(q_out, scale_1d, gate_up.dtype, out_shape)
 
 
 def full_attn_qkv_rmsnorm_mrope(
@@ -986,9 +1065,9 @@ def full_attn_qkv_rmsnorm_mrope(
     mrope_section: tuple[int, int, int] = (11, 11, 10),
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run fused QKV+Gate split + Q/K GemmaRMSNorm + Partial 1D/3D MRoPE."""
-    torch = _get_torch()
-    _register_custom_ops()
-    q_out, k_out, v_out, g_out = torch.ops.vllm.qwen38_full_attn_qkv_rmsnorm_mrope_fp16(
+    if not _PRIMED:
+        _prime_runtime_state()
+    q_out, k_out, v_out, g_out = _TORCH.ops.vllm.qwen38_full_attn_qkv_rmsnorm_mrope_fp16(
         qkv,
         q_weight,
         k_weight,
@@ -1016,12 +1095,11 @@ def full_attn_out_gate_quant(
     quant_nz: bool | None = None,
 ) -> QuantizedActivation:
     """Run fused Attn Output Gate (attn_out * sigmoid(gate)) + INT8 DynamicQuant."""
-    torch = _get_torch()
-    _register_custom_ops()
-    rows = attn_out.numel() // attn_out.shape[-1]
-    q_nz = _resolve_quant_nz(rows, quant_nz)
-    q_out, sc_pad = torch.ops.vllm.qwen38_full_attn_out_gate_quant_fp16(attn_out, gate, q_nz)
-    return make_prequant_int8_activation(q_out, _extract_scale_view(sc_pad, rows), attn_out.dtype, attn_out.shape)
+    if not _PRIMED:
+        _prime_runtime_state()
+    q_nz_mode = _QUANT_NZ_MODE if quant_nz is None else (_QUANT_NZ_MODE_NZ if quant_nz else _QUANT_NZ_MODE_ND)
+    q_out, scale_1d = _TORCH.ops.vllm.qwen38_full_attn_out_gate_quant_fp16(attn_out, gate, q_nz_mode)
+    return make_prequant_int8_activation(q_out, scale_1d, attn_out.dtype, attn_out.shape)
 
 
 # ---------------------------------------------------------------------------
@@ -1120,11 +1198,11 @@ def _patch_w8a8_dynamic_linear(mod: types.ModuleType | None = None) -> None:
     if cls is None or getattr(cls, "_qwen38_prequant_patched", False):
         return
 
-    import torch
-    import torch_npu
-    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-
-    key = get_qwen38_int8_pertoken_key()
+    _prime_runtime_state()
+    torch = _TORCH
+    torch_npu = _TORCH_NPU
+    QuantizedActivation = _QUANT_ACT_CLS
+    key = _QWEN38_INT8_PERTOKEN_KEY
     orig_apply = cls.apply
 
     @functools.wraps(orig_apply)
@@ -1140,7 +1218,9 @@ def _patch_w8a8_dynamic_linear(mod: types.ModuleType | None = None) -> None:
             quantized_x = x.data
             pertoken_scale = x.scale
             out_dtype = x.orig_dtype
-            if quantized_x.shape[0] == 0:
+            # Only guard zero-row in eager concrete-int mode; avoid SymInt s0==0 guard in fullgraph compile.
+            q_rows = quantized_x.shape[0]
+            if isinstance(q_rows, int) and q_rows == 0:
                 return torch.empty(
                     (*x.orig_shape[:-1], layer.weight_scale.shape[0]),
                     dtype=out_dtype,
@@ -1161,7 +1241,7 @@ def _patch_w8a8_dynamic_linear(mod: types.ModuleType | None = None) -> None:
             )
             if need_unsqz:
                 output = output.unsqueeze(dim=1)
-            if len(x.orig_shape) > 2 and output.shape[:-1] != x.orig_shape[:-1]:
+            if len(x.orig_shape) > 2:
                 output = output.view(*x.orig_shape[:-1], output.shape[-1])
             return output
         return orig_apply(self, layer, x, bias=bias, tp_rank=tp_rank)
@@ -1179,10 +1259,9 @@ def _patch_gemma_rmsnorm_310(mod: types.ModuleType | None = None) -> None:
     if cls is None or getattr(cls, "_qwen38_ascendc_patched", False):
         return
 
-    import torch
-    import torch_npu
-
-    _register_custom_ops()
+    _prime_runtime_state()
+    torch = _TORCH
+    torch_npu = _TORCH_NPU
     orig_forward_oot = cls.forward_oot
 
     @functools.wraps(orig_forward_oot)
@@ -1191,8 +1270,7 @@ def _patch_gemma_rmsnorm_310(mod: types.ModuleType | None = None) -> None:
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if _env_flag("QWEN38_FUSE_NORM_QUANT", "1") and _can_use_norm_kernel(x, self.weight, residual):
-            _register_custom_ops()
+        if _FUSE_NORM_QUANT and _can_use_norm_kernel(x, self.weight, residual):
             if residual is not None:
                 return torch.ops.vllm.qwen38_add_rmsnorm_fp16(
                     x, residual, self.weight, float(self.variance_epsilon), True
@@ -1200,11 +1278,12 @@ def _patch_gemma_rmsnorm_310(mod: types.ModuleType | None = None) -> None:
             return torch.ops.vllm.qwen38_rmsnorm_fp16(
                 x, self.weight, float(self.variance_epsilon), True
             )
-        # Fallback: cache (1.0 + weight) once so 1.0 + self.weight is never recomputed
+        # Fallback: compute (1.0 + weight) without mutating module state under torch.compile
         w1 = getattr(self, "_qwen38_weight_plus_one", None)
         if w1 is None or w1.device != self.weight.device or w1.dtype != self.weight.dtype:
             w1 = (self.weight.data.to(torch.float32) + 1.0).to(self.weight.dtype).contiguous()
-            self._qwen38_weight_plus_one = w1
+            if not torch.compiler.is_compiling():
+                self._qwen38_weight_plus_one = w1
         if residual is not None:
             orig_dtype = residual.dtype
             x = x + residual.to(x.dtype)
@@ -1230,7 +1309,15 @@ def _patch_qwen_gdn_forward_qkvz_arg(mod: types.ModuleType | None = None) -> Non
     if cls is None or getattr(cls, "_qwen38_qkvz_arg_patched", False):
         return
 
+    _prime_runtime_state()
+    orig_init = cls.__init__
     orig_forward = cls.forward
+
+    @functools.wraps(orig_init)
+    def _patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        fm = getattr(self, "_forward_method", None)
+        self._qwen38_use_forward_cuda = fm is not None and getattr(fm, "__name__", "") == "forward_cuda"
 
     @functools.wraps(orig_forward)
     def _patched_forward(
@@ -1238,10 +1325,11 @@ def _patch_qwen_gdn_forward_qkvz_arg(mod: types.ModuleType | None = None) -> Non
         hidden_states: torch.Tensor,
         qkvz_input: QuantizedActivation | None = None,
     ) -> torch.Tensor:
-        if qkvz_input is not None and getattr(self, "_forward_method", None) == self.forward_cuda:
+        if qkvz_input is not None and getattr(self, "_qwen38_use_forward_cuda", True):
             return self.forward_cuda(hidden_states, qkvz_input=qkvz_input)
         return orig_forward(self, hidden_states)
 
+    cls.__init__ = _patched_init
     cls.forward = _patched_forward
     cls._qwen38_qkvz_arg_patched = True
 
@@ -1256,7 +1344,7 @@ def _patch_qwen3_next_decoder_layer(mod: types.ModuleType | None = None) -> None
     if cls is None or getattr(cls, "_qwen38_ascendc_patched", False):
         return
 
-    _register_custom_ops()
+    _prime_runtime_state()
     orig_forward = cls.forward
 
     @functools.wraps(orig_forward)
@@ -1268,7 +1356,7 @@ def _patch_qwen3_next_decoder_layer(mod: types.ModuleType | None = None) -> None
         **kwargs: object,
     ):
         if (
-            not _env_flag("QWEN38_FUSE_NORM_QUANT", "1")
+            not _FUSE_NORM_QUANT
             or getattr(self, "use_attn_reduce_scatter_for_moe", False)
             or getattr(self, "layer_scale", False)
             or not _can_use_norm_kernel(hidden_states, self.input_layernorm.weight, residual)
@@ -1301,7 +1389,8 @@ def _patch_qwen3_next_decoder_layer(mod: types.ModuleType | None = None) -> None
             can_prequant_qkvz = (
                 in_proj_qkvz is not None
                 and _is_w8a8_dynamic_310_linear(in_proj_qkvz)
-                and getattr(self.linear_attn, "_forward_method", None) == getattr(self.linear_attn, "forward_cuda", None)
+                and getattr(self.linear_attn, "_qwen38_use_forward_cuda", True)
+                and hasattr(self.linear_attn, "forward_cuda")
             )
             if can_prequant_qkvz:
                 norm_fp16, q_act, residual = dense_add_rmsnorm_quant(
@@ -1359,16 +1448,15 @@ def _patch_qwen2_moe_mlp(mod: types.ModuleType | None = None) -> None:
     if cls is None or getattr(cls, "_qwen38_ascendc_patched", False):
         return
 
-    import torch
-
-    _register_custom_ops()
+    _prime_runtime_state()
+    torch = _TORCH
     orig_forward = cls.forward
 
     @functools.wraps(orig_forward)
     def _patched_forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         if (
-            not _env_flag("QWEN38_FUSE_SWIGLU_QUANT", "1")
-            or not is_dense_attn_ascendc_active()
+            not _FUSE_SWIGLU_QUANT
+            or not _DENSE_ATTN_ACTIVE
             or not _is_w8a8_dynamic_310_linear(self.down_proj)
         ):
             return orig_forward(self, x)
@@ -1397,17 +1485,6 @@ def _patch_qwen2_moe_mlp(mod: types.ModuleType | None = None) -> None:
     cls._qwen38_ascendc_patched = True
 
 
-def _get_fp16_cos_sin_cache(rotary_emb: Any, target_dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    cached = getattr(rotary_emb, "_qwen38_cos_sin_fp16", None)
-    if cached is not None and cached.dtype == target_dtype and cached.device == device:
-        return cached
-    cs = rotary_emb.cos_sin_cache
-    if cs.dtype != target_dtype or cs.device != device or not cs.is_contiguous():
-        cs = cs.to(device=device, dtype=target_dtype).contiguous()
-    rotary_emb._qwen38_cos_sin_fp16 = cs
-    return cs
-
-
 def _patch_qwen3_next_attention(mod: types.ModuleType | None = None) -> None:
     """Fuse Full-Attention _project_qkv_gate (QKV split + QK-Norm + Partial MRoPE)
     and post-attention Output Gate + INT8 DynamicQuant feeding o_proj."""
@@ -1418,9 +1495,8 @@ def _patch_qwen3_next_attention(mod: types.ModuleType | None = None) -> None:
     if cls is None or getattr(cls, "_qwen38_ascendc_patched", False):
         return
 
-    import torch
-
-    _register_custom_ops()
+    _prime_runtime_state()
+    torch = _TORCH
     orig_project = cls._project_qkv_gate
     orig_forward = cls.forward
 
@@ -1433,7 +1509,8 @@ def _patch_qwen3_next_attention(mod: types.ModuleType | None = None) -> None:
         rope = self.rotary_emb
         rope_dim = int(getattr(rope, "rotary_dim", self.head_dim))
         if (
-            _env_flag("QWEN38_FUSE_QKV_MROPE", "1")
+            _FUSE_QKV_MROPE
+            and _DENSE_ATTN_ACTIVE
             and qkv.device.type == "npu"
             and qkv.dtype == torch.float16
             and qkv.ndim == 2
@@ -1444,7 +1521,6 @@ def _patch_qwen3_next_attention(mod: types.ModuleType | None = None) -> None:
             and (rope_dim % 32) == 0
             and rope_dim <= self.head_dim
             and hasattr(rope, "cos_sin_cache")
-            and is_dense_attn_ascendc_active()
         ):
             mrope_sec = getattr(rope, "mrope_section", None)
             if mrope_sec is not None and len(mrope_sec) == 3:
@@ -1452,12 +1528,11 @@ def _patch_qwen3_next_attention(mod: types.ModuleType | None = None) -> None:
             else:
                 sec = (rope_dim // 2, 0, 0)
             mrope_interleaved = bool(getattr(rope, "mrope_interleaved", True))
-            cs_fp16 = _get_fp16_cos_sin_cache(rope, qkv.dtype, qkv.device)
             return full_attn_qkv_rmsnorm_mrope(
                 qkv,
                 self.q_norm.weight,
                 self.k_norm.weight,
-                cs_fp16,
+                rope.cos_sin_cache,
                 positions,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
@@ -1482,14 +1557,14 @@ def _patch_qwen3_next_attention(mod: types.ModuleType | None = None) -> None:
         attn_output = self.attn(q, k, v)
         if gate is not None:
             if (
-                _env_flag("QWEN38_FUSE_ATTN_OUT_GATE_QUANT", "1")
+                _FUSE_ATTN_OUT_GATE_QUANT
+                and _DENSE_ATTN_ACTIVE
                 and _is_w8a8_dynamic_310_linear(self.o_proj)
                 and attn_output.device.type == "npu"
                 and attn_output.dtype == torch.float16
                 and gate.dtype == torch.float16
                 and (attn_output.shape[-1] % 32) == 0
                 and attn_output.shape[-1] <= _MAX_ATTN_GATE_DIM
-                and is_dense_attn_ascendc_active()
             ):
                 attn_output = full_attn_out_gate_quant(attn_output, gate)
             else:
@@ -1566,15 +1641,14 @@ def install_dense_attn_ascendc_27b_patches(eager: bool = False) -> bool:
 
     if _INSTALLED:
         return True
-    lib = get_dense_attn_lib()
-    if lib is None:
+    _prime_runtime_state(refresh_flags=True)
+    if not _DENSE_ATTN_ACTIVE:
         logger.warning(
             "[qwen38_v2] libdense_attn_27b_310p.so not found; installing GemmaRMSNorm w+1 cache only."
         )
         _patch_gemma_rmsnorm_310()
         return False
 
-    _register_custom_ops()
     _patch_w8a8_dynamic_linear()
     _patch_gemma_rmsnorm_310()
     _patch_qwen_gdn_forward_qkvz_arg()
@@ -1586,10 +1660,10 @@ def install_dense_attn_ascendc_27b_patches(eager: bool = False) -> bool:
     logger.info(
         "[qwen38_v2] Installed Ascend C++ dense/full-attn patches "
         "(norm_quant=%d, swiglu_quant=%d, qkv_mrope=%d, out_gate_quant=%d, quant_nz=%s).",
-        int(_env_flag("QWEN38_FUSE_NORM_QUANT", "1")),
-        int(_env_flag("QWEN38_FUSE_SWIGLU_QUANT", "1")),
-        int(_env_flag("QWEN38_FUSE_QKV_MROPE", "1")),
-        int(_env_flag("QWEN38_FUSE_ATTN_OUT_GATE_QUANT", "1")),
+        int(_FUSE_NORM_QUANT),
+        int(_FUSE_SWIGLU_QUANT),
+        int(_FUSE_QKV_MROPE),
+        int(_FUSE_ATTN_OUT_GATE_QUANT),
         os.environ.get("QWEN38_QUANT_NZ", "auto"),
     )
     return True
