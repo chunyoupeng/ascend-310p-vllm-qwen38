@@ -57,12 +57,20 @@ from typing import Any
 
 import numpy as np
 
-from qwen38_v2.patches.sampling_27b_310p import (
-    SparseDraftProbs,
-    _get_req_cpu_rng,
-    _get_staging_ring,
-    get_dflash2_ascendc_lib,
-)
+try:
+    from qwen38_v2.patches.sampling_27b_310p import (
+        SparseDraftProbs,
+        _get_req_cpu_rng,
+        _get_staging_ring,
+        get_dflash2_ascendc_lib,
+    )
+except ModuleNotFoundError:
+    from sampling_27b_310p import (  # type: ignore[no-redef]
+        SparseDraftProbs,
+        _get_req_cpu_rng,
+        _get_staging_ring,
+        get_dflash2_ascendc_lib,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +296,13 @@ def _build_linear_310p():
 class DFlash2ModelOpt310P:
     """5-layer DFlash2 block-diffusion model + CandidateSelector with Ascend C++ fusion."""
 
+    def modules(self):
+        return iter(())
+
+    def parameters(self, recurse: bool = True):
+        del recurse
+        return iter(())
+
     def __init__(
         self,
         model_dir: str | Path,
@@ -345,6 +360,7 @@ class DFlash2ModelOpt310P:
         self.logit_softcap = softcap if softcap > 0 else None
 
         rope_params = self.config.get("rope_parameters", {})
+        self._init_dummy_modules = ()
         self.rope_theta = float(rope_params.get("rope_theta", self.config.get("rope_theta", 10000000.0)))
         self.inv_freq = (
             1.0 / (self.rope_theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
@@ -856,9 +872,17 @@ class DFlash2Speculator310P:
 
         self.model: DFlash2ModelOpt310P | None = None
         self.attn_groups: list[Any] = []
+        self.attn_backends: dict[str, Any] = {}
+        self.use_flashmla = False
+        self.dcp_size = 1
+        self.pcp_manager = None
+        self.num_query_per_req = 1
         self.draft_logits: SparseDraftProbs | None = None
+        self.draft_token_confidence_probs: Any = None
+        self.update_stream: Any = None
         self._last_num_rejected_cpu: Any = None
         self._sampler_ref: Any = None
+        self._runner_ref: Any = None
         self._slot_req_id: list[str | None] = [None] * self.max_slots
 
         self._graphs_contig: dict[int, dict[str, Any]] = {}
@@ -1203,7 +1227,9 @@ class DFlash2Speculator310P:
             if commit is not None:
                 _ASYNC_DFLASH2_COMMIT.set(None)
                 commit()
-            return torch.zeros((max(num_reqs, 1), self.num_spec_tokens), dtype=torch.int32, device=self.device)[:num_reqs]
+            dt_dtype = getattr(getattr(self, "req_states", None), "draft_tokens", None)
+            out_dtype = dt_dtype.dtype if dt_dtype is not None else torch.int64
+            return torch.zeros((max(num_reqs, 1), self.num_spec_tokens), dtype=out_dtype, device=self.device)[:num_reqs]
 
         num_tokens = int(input_batch.num_tokens)
         idx_mapping = input_batch.idx_mapping[:num_reqs]
@@ -1369,7 +1395,9 @@ class DFlash2Speculator310P:
             _ASYNC_DFLASH2_COMMIT.set(None)
             commit()
 
-        return draft_tokens
+        dt_buf = getattr(getattr(self, "req_states", None), "draft_tokens", None)
+        out_dtype = dt_buf.dtype if dt_buf is not None else torch.int64
+        return draft_tokens if draft_tokens.dtype == out_dtype else draft_tokens.to(out_dtype)
 
 
 # ---------------------------------------------------------------------------
