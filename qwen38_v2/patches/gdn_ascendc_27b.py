@@ -152,11 +152,14 @@ def _cdiv(a: int, b: int) -> int:
 
 def _find_lib_path() -> str | None:
     env_path = os.environ.get("QWEN38_GDN_ASCENDC_LIB", "").strip()
+    csrc_dir = os.environ.get("QWEN38_CSRC_DIR", "").strip()
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         env_path,
+        os.path.join(csrc_dir, "libgdn_27b_ascendc_310p.so") if csrc_dir else "",
         os.path.join(os.path.dirname(here), "csrc", "libgdn_27b_ascendc_310p.so"),
         os.path.join(here, "libgdn_27b_ascendc_310p.so"),
+        "/home/models/qwen38_v2_work/csrc/libgdn_27b_ascendc_310p.so",
         "/home/models/qwen38_v2_work/qwen38_v2/csrc/libgdn_27b_ascendc_310p.so",
         "/home/models/qwen38_v2_gdn/qwen38_v2/csrc/libgdn_27b_ascendc_310p.so",
     ]
