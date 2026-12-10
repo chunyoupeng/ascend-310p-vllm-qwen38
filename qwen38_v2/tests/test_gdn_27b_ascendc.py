@@ -718,12 +718,100 @@ def run_benchmarks(device: torch.device) -> None:
         )
 
 
+def test_torch_compile_fullgraph_dynamic(device: torch.device) -> None:
+    """Verify 100% torch.compile(fullgraph=True, dynamic=True) safety across T=8 & T=128."""
+    print("\n=== [TEST 6] torch.compile(fullgraph=True, dynamic=True) Zero-Recompile Verification ===")
+    from qwen38_v2.patches.gdn_ascendc_27b import (
+        _patch_310p_layernorm_module,
+        _patch_qwen_gdn_output_projection,
+        _init_runtime_state,
+    )
+    import vllm_ascend._310p.ops.layernorm as ln_mod
+    import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as qwen_gdn_mod
+    from vllm_ascend.utils import maybe_trans_nz
+
+    _init_runtime_state()
+    _patch_310p_layernorm_module(ln_mod)
+    _patch_qwen_gdn_output_projection(qwen_gdn_mod)
+
+    norm_w = torch.randn((D,), dtype=torch.float16, device=device) * 0.3 + 1.0
+    w_i8 = torch.randint(-64, 64, (5120, HV * D), dtype=torch.int8, device=device)
+    w_nz_t = maybe_trans_nz(w_i8).transpose(0, 1)
+    w_scale = torch.rand((5120,), dtype=torch.float32, device=device) * 0.02 + 0.005
+
+    class _DummyOutProj(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(w_nz_t, requires_grad=False)
+            self.weight_scale = torch.nn.Parameter(w_scale, requires_grad=False)
+            self.bias = None
+            self.reduce_results = False
+            self.tp_size = 1
+
+    class _DummyNorm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(norm_w, requires_grad=False)
+            self.eps = 1e-6
+            self.group_size = None
+            self.norm_before_gate = True
+            self.activation = "silu"
+
+        def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+            return ln_mod.AscendRMSNormGated310.forward_oot(self, x, z)
+
+    class _DummyGDNOutMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = _DummyNorm()
+            self.out_proj = _DummyOutProj()
+
+        def forward(self, x: torch.Tensor, z: torch.Tensor):
+            # 1. Patched QwenGatedDeltaNetAttention._output_projection (quant_nz_mode=2 auto -> NZ at T=8, ND at T=128)
+            out_mm = qwen_gdn_mod.QwenGatedDeltaNetAttention._output_projection(self, x, z)
+            # 2. Direct opaque quant_int8 custom op (quant_nz_mode=2 auto)
+            qx, sc = torch.ops.vllm.qwen38_gdn_rmsnorm_gated_quant_int8_310p(x, z, self.norm.weight, 1e-6, 1, 2)
+            # 3. Patched AscendRMSNormGated310.forward_oot (FP16 path)
+            out_fp16 = self.norm(x, z)
+            return out_mm, qx, sc, out_fp16
+
+    mod = _DummyGDNOutMod().to(device).eval()
+    torch._dynamo.reset()
+    compile_calls = 0
+
+    def _counting_backend(gm, example_inputs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return gm
+
+    compiled = torch.compile(mod, fullgraph=True, dynamic=True, backend=_counting_backend)
+
+    for T_dyn in (8, 128, 16, 256):
+        qkvz = torch.randn((T_dyn, QKVZ_DIM), dtype=torch.float16, device=device) * 0.4
+        z_str = qkvz[:, CONV_DIM:].view(T_dyn, HV, D)
+        x_t = torch.randn((T_dyn, HV, D), dtype=torch.float16, device=device) * 0.4
+
+        out_mm_c, qx_c, sc_c, out_fp16_c = compiled(x_t, z_str)
+        out_mm_e, qx_e, sc_e, out_fp16_e = mod(x_t, z_str)
+        torch.npu.synchronize()
+
+        assert max_abs(out_mm_c, out_mm_e) == 0.0, f"Compiled vs eager out_mm mismatch at T={T_dyn}!"
+        assert max_abs(sc_c, sc_e) == 0.0, f"Compiled vs eager scale mismatch at T={T_dyn}!"
+        assert max_abs(out_fp16_c, out_fp16_e) == 0.0, f"Compiled vs eager fp16 mismatch at T={T_dyn}!"
+        assert qx_c.shape == (T_dyn, HV * D) and sc_c.shape == (T_dyn,)
+        print(f"  T={T_dyn:3d}: fullgraph=True dynamic=True OK (compile_calls={compile_calls}, max_diff=0.000000)")
+
+    assert compile_calls == 1, f"Expected 1 dynamic fullgraph compilation across T=8,128,16,256, got {compile_calls}!"
+    print("  [PASS] Zero graph breaks, zero recompiles across T=8 (NZ) <-> T=128/256 (ND)!")
+
+
 def main() -> None:
     torch.npu.set_device(0)
     device = torch.device("npu:0")
     assert get_gdn_27b_lib() is not None, "Failed to load libgdn_27b_ascendc_310p.so!"
     test_correctness(device)
     test_npugraph_100x(device)
+    test_torch_compile_fullgraph_dynamic(device)
     run_benchmarks(device)
     print("\nALL TESTS & BENCHMARKS PASSED!")
 

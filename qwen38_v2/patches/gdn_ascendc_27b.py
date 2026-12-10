@@ -54,12 +54,27 @@ logger = logging.getLogger(__name__)
 
 _INSTALLED = False
 _INSTALLED_HOOKS = False
+_RUNTIME_INITIALIZED = False
+_OPS_REGISTERED = False
 _HOOK_FINDER: "_GdnPostImportFinder | None" = None
+
+# Pre-cached plain flags/ints populated in _init_runtime_state() inside Worker
+# post-import hooks BEFORE torch._dynamo fullgraph capture (zero os.environ /
+# os.path / ctypes calls inside traced forward methods!).
+_GDN_LIB: ctypes.CDLL | None = None
+_GDN_ACTIVE: bool = False
+_HAS_TORCH_NPU: bool = False
+_USE_FUSED_CONV: bool = True
+_USE_CUSTOM_RGDR: bool = True
+_USE_NORM_QUANT: bool = True
+_USE_PREFILL: bool = True
+_USE_PREFILL_FWD: bool = True
+_QUANT_NZ_MODE: int = 2  # 0=nd, 1=nz, 2=auto (T <= 64 -> FRACTAL_NZ, T > 64 -> ND)
 
 
 def _ensure_torch() -> Any:
     """Lazily import torch & torch_npu only when runtime kernels or hooks fire."""
-    global torch, torch_npu
+    global torch, torch_npu, _HAS_TORCH_NPU
     if torch is None:
         import torch as _torch
 
@@ -69,9 +84,47 @@ def _ensure_torch() -> Any:
             import torch_npu as _torch_npu
 
             torch_npu = _torch_npu
+            _HAS_TORCH_NPU = True
         except ImportError:
             torch_npu = None
+            _HAS_TORCH_NPU = False
+    else:
+        _HAS_TORCH_NPU = True
     return torch
+
+
+def _parse_quant_nz_mode() -> int:
+    mode = os.environ.get("QWEN38_QUANT_NZ", "auto").strip().lower()
+    if mode in ("0", "false", "off", "no", "nd"):
+        return 0
+    if mode in ("1", "true", "on", "yes", "nz"):
+        return 1
+    return 2
+
+
+def _init_runtime_state() -> None:
+    """Eagerly preload torch_npu, .so lib, custom ops, and plain env flags.
+
+    Called inside Worker post-import hooks (NEVER during lazy sitecustomize.py
+    startup) so torch.compile(fullgraph=True, dynamic=True) never sees os.path,
+    os.environ, ctypes, or importlib calls in traced forward() methods.
+    """
+    global _RUNTIME_INITIALIZED, _GDN_LIB, _GDN_ACTIVE
+    global _USE_FUSED_CONV, _USE_CUSTOM_RGDR, _USE_NORM_QUANT
+    global _USE_PREFILL, _USE_PREFILL_FWD, _QUANT_NZ_MODE
+    _ensure_torch()
+    if _RUNTIME_INITIALIZED:
+        return
+    _GDN_LIB = get_gdn_27b_lib()
+    _GDN_ACTIVE = (_GDN_LIB is not None) and _HAS_TORCH_NPU
+    _USE_FUSED_CONV = _env_flag("QWEN38_GDN_CONV_PREP_ASCENDC", "1")
+    _USE_CUSTOM_RGDR = _env_flag("QWEN38_GDN_RECURRENT_ASCENDC", "1")
+    _USE_NORM_QUANT = _env_flag("QWEN38_GDN_NORM_QUANT_ASCENDC", "1")
+    _USE_PREFILL = _env_flag("QWEN38_GDN_PREFILL_ASCENDC", "1")
+    _USE_PREFILL_FWD = _env_flag("QWEN38_GDN_PREFILL_FWD_ASCENDC", "1")
+    _QUANT_NZ_MODE = _parse_quant_nz_mode()
+    _register_custom_ops_if_vllm_available()
+    _RUNTIME_INITIALIZED = True
 
 GDN_CHUNK_SIZE = 64
 GDN_MAX_HEAD_DIM = 128
@@ -84,13 +137,13 @@ def _env_flag(name: str, default: str = "1") -> bool:
     return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off")
 
 
-def _resolve_quant_nz(rows: int, quant_nz: bool | None = None) -> bool:
+def _resolve_quant_nz(rows: int, quant_nz: bool | None = None, quant_nz_mode: int | None = None) -> bool:
     if quant_nz is not None:
         return bool(quant_nz)
-    mode = os.environ.get("QWEN38_QUANT_NZ", "auto").strip().lower()
-    if mode in ("0", "false", "off", "no", "nd"):
+    mode = _QUANT_NZ_MODE if quant_nz_mode is None else int(quant_nz_mode)
+    if mode == 0:
         return False
-    if mode in ("1", "true", "on", "yes", "nz"):
+    if mode == 1:
         return True
     return rows <= _AUTO_NZ_MAX_ROWS
 
@@ -877,11 +930,13 @@ def chunk_gated_delta_rule_27b_fast(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Drop-in Ascend C++ accelerated replacement for ``chunk_gated_delta_rule_310``."""
     _ensure_torch()
-    lib = get_gdn_27b_lib()
+    lib = _GDN_LIB if _RUNTIME_INITIALIZED else get_gdn_27b_lib()
     ascend_ops = getattr(torch.ops, "_C_ascend", None)
+    use_prefill = _USE_PREFILL if _RUNTIME_INITIALIZED else _env_flag("QWEN38_GDN_PREFILL_ASCENDC", "1")
+    use_prefill_fwd = _USE_PREFILL_FWD if _RUNTIME_INITIALIZED else _env_flag("QWEN38_GDN_PREFILL_FWD_ASCENDC", "1")
     use_fused_fwd = (
         lib is not None
-        and _env_flag("QWEN38_GDN_PREFILL_FWD_ASCENDC", "1")
+        and use_prefill_fwd
         and q.shape[-1] == 128
     )
     has_stock_fwd = (
@@ -891,7 +946,7 @@ def chunk_gated_delta_rule_27b_fast(
     )
     can_fast = (
         lib is not None
-        and _env_flag("QWEN38_GDN_PREFILL_ASCENDC", "1")
+        and use_prefill
         and not head_first
         and not _is_torch_compiling()
         and g is not None
@@ -1081,14 +1136,58 @@ def chunk_gated_delta_rule_27b_fast(
 
 
 def _register_custom_ops_if_vllm_available() -> None:
+    global _OPS_REGISTERED
+    if _OPS_REGISTERED:
+        return
     _ensure_torch()
     try:
         from vllm.utils.torch_utils import direct_register_custom_op
     except ImportError:
         return
 
+    # Make `torch` visible in module globals for PEP 563 schema inference inside
+    # direct_register_custom_op without importing torch at module import time.
+    globals()["torch"] = torch
+
+    if not hasattr(torch.ops.vllm, "qwen38_gdn_rmsnorm_gated_quant_int8_310p"):
+        def _op_quant(
+            x: torch.Tensor,
+            z: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+            act_mode: int,
+            quant_nz_mode: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            use_nz = (quant_nz_mode == 1) or (quant_nz_mode == 2 and int(x.shape[0]) <= _AUTO_NZ_MAX_ROWS)
+            return gdn_rmsnorm_gated_quant_int8_ascendc(
+                x, z, weight, eps, act_mode, quant_nz=use_nz
+            )
+
+        def _fake_quant(
+            x: torch.Tensor,
+            z: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+            act_mode: int,
+            quant_nz_mode: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            del z, weight, eps, act_mode, quant_nz_mode
+            rows = x.shape[0]
+            dim = x.shape[1] * x.shape[2] if x.ndim == 3 else x.shape[1]
+            return (
+                x.new_empty((rows, dim), dtype=torch.int8),
+                x.new_empty((rows,), dtype=torch.float32),
+            )
+
+        direct_register_custom_op(
+            op_name="qwen38_gdn_rmsnorm_gated_quant_int8_310p",
+            op_func=_op_quant,
+            fake_impl=_fake_quant,
+            mutates_args=[],
+        )
+
     if not hasattr(torch.ops.vllm, "qwen38_gdn_rmsnorm_gated_quant_matmul_310p"):
-        def _op(
+        def _op_mm(
             x: torch.Tensor,
             z: torch.Tensor,
             norm_weight: torch.Tensor,
@@ -1096,10 +1195,12 @@ def _register_custom_ops_if_vllm_available() -> None:
             proj_weight_scale: torch.Tensor,
             eps: float,
             act_mode: int,
+            quant_nz_mode: int,
         ) -> torch.Tensor:
             assert torch_npu is not None
+            use_nz = (quant_nz_mode == 1) or (quant_nz_mode == 2 and int(x.shape[0]) <= _AUTO_NZ_MAX_ROWS)
             qx, x_scale = gdn_rmsnorm_gated_quant_int8_ascendc(
-                x, z, norm_weight, eps, act_mode, quant_nz=_resolve_quant_nz(int(x.shape[0]))
+                x, z, norm_weight, eps, act_mode, quant_nz=use_nz
             )
             return torch_npu.npu_quant_matmul(
                 qx,
@@ -1110,7 +1211,7 @@ def _register_custom_ops_if_vllm_available() -> None:
                 output_dtype=x.dtype,
             )
 
-        def _fake(
+        def _fake_mm(
             x: torch.Tensor,
             z: torch.Tensor,
             norm_weight: torch.Tensor,
@@ -1118,16 +1219,16 @@ def _register_custom_ops_if_vllm_available() -> None:
             proj_weight_scale: torch.Tensor,
             eps: float,
             act_mode: int,
+            quant_nz_mode: int,
         ) -> torch.Tensor:
-            del z, norm_weight, proj_weight, eps, act_mode
+            del z, norm_weight, proj_weight, eps, act_mode, quant_nz_mode
             return x.new_empty((x.shape[0], proj_weight_scale.shape[0]))
 
         direct_register_custom_op(
             op_name="qwen38_gdn_rmsnorm_gated_quant_matmul_310p",
-            op_func=_op,
-            fake_impl=_fake,
+            op_func=_op_mm,
+            fake_impl=_fake_mm,
             mutates_args=[],
-            dispatch_key="PrivateUse1",
         )
 
     if not hasattr(torch.ops.vllm, "qwen38_gdn_rmsnorm_gated_fp16_310p"):
@@ -1138,7 +1239,7 @@ def _register_custom_ops_if_vllm_available() -> None:
             eps: float,
             act_mode: int,
         ) -> torch.Tensor:
-            if get_gdn_27b_lib() is not None and x.device.type == "npu" and x.dtype == torch.float16 and z.dtype == torch.float16:
+            if _GDN_ACTIVE and x.device.type == "npu" and x.dtype == torch.float16 and z.dtype == torch.float16:
                 return gdn_rmsnorm_gated_fp16_ascendc(x, z, weight, eps, act_mode)
             y, _ = torch_npu.npu_rms_norm(x, weight, eps)
             g = torch.sigmoid(z) if act_mode == 0 else torch.nn.functional.silu(z)
@@ -1159,8 +1260,9 @@ def _register_custom_ops_if_vllm_available() -> None:
             op_func=_op_fp16,
             fake_impl=_fake_fp16,
             mutates_args=[],
-            dispatch_key="PrivateUse1",
         )
+
+    _OPS_REGISTERED = True
 
 
 # ---------------------------------------------------------------------------
@@ -1253,7 +1355,7 @@ def _get_cached_decode_meta(
 
 
 def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
-    _ensure_torch()
+    _init_runtime_state()
     # Also ensure chunk_gated_delta_rule_310 rebind if prefill patch already installed
     chunk_mod_loaded = sys.modules.get("vllm_ascend._310p.ops.fla.chunk_gated_delta_rule")
     if (
@@ -1274,6 +1376,9 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
     from vllm_ascend.utils import enable_sp
 
     orig_forward_core = cls._forward_core
+    gdn_active = _GDN_ACTIVE
+    use_fused_conv = _USE_FUSED_CONV
+    use_custom_rgdr = _USE_CUSTOM_RGDR
 
     @functools.wraps(orig_forward_core)
     def _forward_core_ascendc(
@@ -1283,8 +1388,7 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
     ):
-        lib = get_gdn_27b_lib()
-        if lib is None or mixed_qkv.dtype != torch.float16 or mixed_qkv.device.type != "npu":
+        if not gdn_active or mixed_qkv.dtype != torch.float16 or mixed_qkv.device.type != "npu":
             return orig_forward_core(self, mixed_qkv, b, a, core_attn_out)
 
         forward_context = get_forward_context()
@@ -1322,8 +1426,6 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
         if num_v_heads > 32 or (num_v_heads % num_k_heads != 0):
             return orig_forward_core(self, mixed_qkv, b, a, core_attn_out)
 
-        use_fused_conv = _env_flag("QWEN38_GDN_CONV_PREP_ASCENDC", "1")
-        use_custom_rgdr = _env_flag("QWEN38_GDN_RECURRENT_ASCENDC", "1")
         step_cache = _get_step_cache(forward_context)
         neg_exp_a, dt_bias_f, conv_w_t = _get_or_cache_gdn_params(self)
         conv_state = self.kv_cache[0]
@@ -1509,30 +1611,29 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
 
 
 def _patch_qwen_gdn_output_projection(gdn_linear_mod: types.ModuleType) -> None:
-    _ensure_torch()
+    _init_runtime_state()
     cls = getattr(gdn_linear_mod, "QwenGatedDeltaNetAttention", None)
     if cls is None or cls.__dict__.get("_qwen38_norm_quant_patched", False):
         return
-    if not _env_flag("QWEN38_GDN_NORM_QUANT_ASCENDC", "1"):
+    if not _USE_NORM_QUANT:
         return
 
-    _register_custom_ops_if_vllm_available()
-    has_lib = get_gdn_27b_lib() is not None
     has_op = hasattr(torch.ops.vllm, "qwen38_gdn_rmsnorm_gated_quant_matmul_310p")
-    if not (has_lib and has_op):
+    if not (_GDN_ACTIVE and has_op):
         return
 
     from vllm.distributed import tensor_model_parallel_all_reduce
 
     orig_output_projection = cls._output_projection
+    quant_nz_mode = _QUANT_NZ_MODE
 
-    def _can_use_fused_norm_quant(self, core_attn_out: torch.Tensor, z: torch.Tensor) -> bool:
+    @functools.wraps(orig_output_projection)
+    def _output_projection_fused(self, core_attn_out: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         out_proj = self.out_proj
         w = getattr(out_proj, "weight", None)
         ws = getattr(out_proj, "weight_scale", None)
-        return (
-            torch_npu is not None
-            and core_attn_out.device.type == "npu"
+        if (
+            core_attn_out.device.type == "npu"
             and core_attn_out.dtype == torch.float16
             and z.dtype == torch.float16
             and self.norm.group_size is None
@@ -1544,54 +1645,53 @@ def _patch_qwen_gdn_output_projection(gdn_linear_mod: types.ModuleType) -> None:
             and isinstance(ws, torch.Tensor)
             and ws.dtype == torch.float32
             and ws.ndim == 1
-        )
-
-    @functools.wraps(orig_output_projection)
-    def _output_projection_fused(self, core_attn_out: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-        if _can_use_fused_norm_quant(self, core_attn_out, z):
+        ):
             act_mode = 0 if self.norm.activation == "sigmoid" else 1
             out_parallel = torch.ops.vllm.qwen38_gdn_rmsnorm_gated_quant_matmul_310p(
                 core_attn_out,
                 z,
                 self.norm.weight,
-                self.out_proj.weight,
-                self.out_proj.weight_scale,
+                w,
+                ws,
                 float(self.norm.eps),
                 act_mode,
+                quant_nz_mode,
             )
-            if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
+            if out_proj.reduce_results and out_proj.tp_size > 1:
                 return tensor_model_parallel_all_reduce(out_parallel)
             return out_parallel
         return orig_output_projection(self, core_attn_out, z)
 
     cls._output_projection = _output_projection_fused
     cls._qwen38_norm_quant_patched = True
-    logger.info("[gdn_ascendc_27b] Patched QwenGatedDeltaNetAttention._output_projection (fused RMSNormGated+INT8Quant+Matmul).")
+    logger.info(
+        "[gdn_ascendc_27b] Patched QwenGatedDeltaNetAttention._output_projection "
+        "(fused RMSNormGated+INT8Quant+Matmul, quant_nz_mode=%d).",
+        quant_nz_mode,
+    )
 
 
 def _patch_310p_layernorm_module(ln_mod: types.ModuleType) -> None:
-    _ensure_torch()
+    _init_runtime_state()
     cls = getattr(ln_mod, "AscendRMSNormGated310", None)
     if cls is None or cls.__dict__.get("_qwen38_gdn_ascendc_patched", False):
         return
-    _register_custom_ops_if_vllm_available()
-    has_lib = get_gdn_27b_lib() is not None
     has_op = hasattr(torch.ops.vllm, "qwen38_gdn_rmsnorm_gated_fp16_310p")
+    if not (_GDN_ACTIVE and has_op):
+        return
     orig_forward_oot = cls.forward_oot
 
     @functools.wraps(orig_forward_oot)
     def _forward_oot_ascendc(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         if (
-            has_lib
-            and has_op
-            and z is not None
+            z is not None
             and self.group_size is None
             and self.norm_before_gate
             and x.device.type == "npu"
             and x.dtype == torch.float16
             and z.dtype == torch.float16
             and x.ndim in (2, 3)
-            and (int(x.shape[-1]) % 16 == 0)
+            and (x.shape[-1] % 16 == 0)
             and self.activation in ("sigmoid", "silu", "swish")
         ):
             act_mode = 0 if self.activation == "sigmoid" else 1
@@ -1603,8 +1703,8 @@ def _patch_310p_layernorm_module(ln_mod: types.ModuleType) -> None:
 
 
 def _patch_310p_prefill_chunk_gdr(chunk_mod: types.ModuleType) -> None:
-    _ensure_torch()
-    if not _env_flag("QWEN38_GDN_PREFILL_ASCENDC", "1"):
+    _init_runtime_state()
+    if not _USE_PREFILL:
         return
     if chunk_mod.__dict__.get("_qwen38_gdn_prefill_patched", False):
         return
