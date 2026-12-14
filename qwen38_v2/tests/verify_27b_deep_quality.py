@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
 """Deep anti-garbled, anti-gibberish, and semantic integrity verifier for Qwen3.8-27B.
 
-Validates:
-  1. Zero UTF-8 corruption (\\ufffd) and zero stray control chars in SSE streaming & non-streaming
-  2. Zero degenerate repetition loops across T=0.6, T=1.0, and T=0.0
-  3. Exact math reasoning (verifiable numeric answers in Chinese & English)
-  4. Real executable Python code generation (extracted & executed with unit assertions)
-  5. Chinese tool-calling & anti-refusal audit (catches GDN in_proj_ba / quant drift traps)
-  6. 3-turn prefix-caching memory recall (verifies GDN/Mamba align-mode & CoW state fidelity)
-  7. ~18K-token long-context 3-needle-in-a-haystack (beginning / middle / end)
-  8. B=4 concurrent cross-request isolation (zero CoW contamination between distinct sessions)
+Seven checks: two streaming Chinese math answers, sandboxed Python, Chinese
+parallel tools, three-turn prefix recall, cold + warm long-context retrieval,
+and B=4 cross-request isolation. Exit nonzero unless all seven pass.
 """
 
 from __future__ import annotations
@@ -18,6 +12,7 @@ import argparse
 import concurrent.futures
 import json
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -57,13 +52,15 @@ def _http_stream_chat(url: str, payload: dict[str, Any], timeout: int = 240) -> 
     usage: dict[str, Any] = {}
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
+            line = raw_line.decode("utf-8").strip()
             if not line.startswith("data:"):
                 continue
             s = line[5:].strip()
             if s == "[DONE]":
                 break
             obj = json.loads(s)
+            if "error" in obj:
+                raise ValueError(f"SSE server error: {obj['error']}")
             if obj.get("usage"):
                 usage = obj["usage"]
             choices = obj.get("choices") or []
@@ -81,6 +78,8 @@ def _http_stream_chat(url: str, payload: dict[str, Any], timeout: int = 240) -> 
                 content_chunks.append(c)
             if r:
                 reasoning_chunks.append(r)
+        else:
+            raise ValueError("SSE ended before [DONE]")
     t1 = time.perf_counter()
     return {
         "finish_reason": finish_reason,
@@ -139,7 +138,61 @@ print(json.dumps([fn(case) for case in (
     return json.loads(result.stdout) == [[[1, 6], [8, 10], [15, 18]], [[1, 5]], [], [[1, 7]]]
 
 
-def run_suite(base_url: str, model: str) -> int:
+def _tool_args_ok(calls: list[dict[str, Any]]) -> bool:
+    if len(calls) != 2:
+        return False
+    by_name = {}
+    for call in calls:
+        fn = call.get("function") or {}
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return False
+        if not isinstance(args, dict):
+            return False
+        by_name[fn.get("name")] = args
+    deploy = by_name.get("deploy_service", {})
+    city = by_name.get("get_weather", {}).get("city")
+    return (deploy.get("service_name") == "payment-gateway"
+            and deploy.get("env") == "staging"
+            and deploy.get("note") == "修复🚀支付回调超时"
+            and city in ("成都", "成都市", "四川省成都", "四川省成都市"))
+
+
+def _needle_pair(chat_url: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    # A fresh salt prevents previous suite runs from warming the cold request.
+    payload = dict(payload, cache_salt=secrets.token_hex(24))
+    cold_prompt = None
+    details = []
+    passed = True
+    for phase in ("cold", "warm"):
+        response = _http_stream_chat(chat_url, payload)
+        text = response["content"]
+        clean, hygiene = _check_text_hygiene(text)
+        tokens = set(re.findall(r"[A-Za-z0-9_-]+", text))
+        hits = len(tokens.intersection(("ALPHA-8831-ZEBRA", "MIDWAY-4097-ORION", "OMEGA-6215-LOTUS")))
+        usage = response["usage"]
+        prompt = usage.get("prompt_tokens")
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        valid = type(prompt) is int and prompt >= 18000 and type(cached) is int
+        if phase == "cold":
+            cold_prompt = prompt
+            cache_ok = valid and cached == 0
+        else:
+            # Same prompt: require reuse up to the last draft history window,
+            # not merely a hit on a short shared template.
+            cache_ok = valid and prompt == cold_prompt and 0 < prompt - cached < 2048
+        ok = (clean and hits == 3 and cache_ok and response["bad_utf8_chunks"] == 0
+              and response["finish_reason"] == "stop")
+        passed = passed and ok
+        details.append(f"{phase}: prompt_tokens={prompt}, cached_tokens={cached}, "
+                       f"ttft={response['ttft_s']:.2f}s, hits={hits}/3, {hygiene}, ok={ok}")
+    return passed, "; ".join(details)
+
+
+def run_suite(base_url: str, model: str, recall_ack_tokens: int = 64) -> int:
     chat_url = base_url.rstrip("/") + "/v1/chat/completions"
     results: list[tuple[str, bool, str]] = []
 
@@ -168,8 +221,11 @@ def run_suite(base_url: str, model: str) -> int:
         )
         full = (res["reasoning"] + "\n" + res["content"]).strip()
         hyg_ok, hyg_msg = _check_text_hygiene(full)
-        ans_ok = ("105" in res["content"]) or ("105" in full[-80:])
-        ok = hyg_ok and ans_ok and res["bad_utf8_chunks"] == 0
+        # Only the final visible line counts, not an intermediate or hidden calculation.
+        last = res["content"].strip().split("\n")[-1]
+        last = last.strip("*`$ ").replace(r"\boxed{105}", "105")
+        ans_ok = bool(re.fullmatch(r"(?:(?:最终)?答案[是为:：\s]*)?[*`$ ]*105[*`$ ]*(?:本书?)?[。.]?", last))
+        ok = hyg_ok and ans_ok and res["bad_utf8_chunks"] == 0 and res["finish_reason"] == "stop"
         excerpt = res["content"].replace("\n", " ")[:100]
         record(
             f"Math+CN Stream (T={temp})",
@@ -273,16 +329,10 @@ def run_suite(base_url: str, model: str) -> int:
     )
     msg_tool = res_tool["choices"][0]["message"]
     tcalls = msg_tool.get("tool_calls") or []
-    names = [tc["function"]["name"] for tc in tcalls]
-    args_str = json.dumps([tc["function"]["arguments"] for tc in tcalls], ensure_ascii=False)
-    tool_ok = (
-        "deploy_service" in names
-        and "get_weather" in names
-        and "payment-gateway" in args_str
-        and "staging" in args_str
-        and "成都" in args_str
-        and "\ufffd" not in args_str
-    )
+    names = [(tc.get("function") or {}).get("name") for tc in tcalls]
+    args_str = json.dumps([(tc.get("function") or {}).get("arguments") for tc in tcalls], ensure_ascii=False)
+    tool_ok = (_tool_args_ok(tcalls) and "\ufffd" not in args_str
+               and res_tool["choices"][0].get("finish_reason") in ("tool_calls", "stop"))
     record(
         "CN Tool-Call + Anti-Refusal (T=0.6)",
         tool_ok,
@@ -293,26 +343,41 @@ def run_suite(base_url: str, model: str) -> int:
     prefix_pad = "背景技术规范摘要：" + ("昇腾310P推理优化要求保持FP32累加与严格的KV块写时复制隔离。" * 45)
     msgs: list[dict[str, str]] = [
         {"role": "system", "content": prefix_pad},
-        {"role": "user", "content": "请记住两个机密代号：项目代号是“苍穹-7492”，负责人是“林知遥”。收到请只回复“已记住”。"},
     ]
-    r1 = _http_post_json(chat_url, {"model": model, "temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_tokens": 64, "messages": msgs})
-    msgs.append({"role": "assistant", "content": r1["choices"][0]["message"].get("content") or "已记住"})
-    msgs.append({"role": "user", "content": "再记住第三个信息：上线城市是“重庆渝中区”。收到请简短确认。"})
-    r2 = _http_post_json(chat_url, {"model": model, "temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_tokens": 64, "messages": msgs})
-    msgs.append({"role": "assistant", "content": r2["choices"][0]["message"].get("content") or "好的"})
-    msgs.append({"role": "user", "content": "请把前面记住的项目代号、负责人和上线城市全部准确复述出来。"})
-    r3 = _http_post_json(chat_url, {"model": model, "temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_tokens": 512, "messages": msgs})
-    c3 = r3["choices"][0]["message"].get("content") or ""
-    cached3 = ((r3.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    hyg3, hmsg3 = _check_text_hygiene(c3)
-    mt_ok = hyg3 and ("7492" in c3) and ("林知遥" in c3) and ("重庆" in c3) and (cached3 > 0)
+    details = []
+    turns_ok = True
+    for turn, (question, cap) in enumerate((
+        ("请记住两个机密代号：项目代号是“苍穹-7492”，负责人是“林知遥”。收到请只回复“已记住”。", recall_ack_tokens),
+        ("再记住第三个信息：上线城市是“重庆渝中区”。收到请简短确认。", recall_ack_tokens),
+        ("请把前面记住的项目代号、负责人和上线城市全部准确复述出来。", 512),
+    ), 1):
+        msgs.append({"role": "user", "content": question})
+        response = _http_post_json(chat_url, {
+            "model": model, "temperature": 0.6, "top_p": 0.95, "top_k": 20,
+            "max_tokens": cap, "messages": msgs,
+        })
+        choice = response["choices"][0]
+        msg = choice["message"]
+        content = msg.get("content") or ""
+        usage = response.get("usage") or {}
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
+        clean, hygiene = _check_text_hygiene(content)
+        valid = choice.get("finish_reason") == "stop" and bool(content.strip()) and clean
+        turns_ok = turns_ok and valid
+        details.append(f"turn={turn} finish={choice.get('finish_reason')} "
+                       f"tokens={usage.get('completion_tokens')}/{cap} visible_chars={len(content.strip())} "
+                       f"reasoning_chars={len(reasoning)} cached={cached} {hygiene}")
+        msgs.append({"role": "assistant", "content": content})
+    recalled = all(k in content for k in ("苍穹-7492", "林知遥", "重庆", "渝中区"))
+    cache_ok = type(cached) is int and 0 < cached <= usage.get("prompt_tokens", 0)
     record(
         "3-Turn PrefixCache Recall (T=0.6)",
-        mt_ok,
-        f"cached_tokens={cached3}, {hmsg3}, content={c3.replace(chr(10), ' ')[:120]!r}",
+        turns_ok and recalled and cache_ok,
+        f"turns_ok={turns_ok}, recalled={recalled}, cache_ok={cache_ok} | " + "; ".join(details),
     )
 
-    # 5. ~18K Long-Context 3-Needle-in-a-Haystack (T=0.6)
+    # 5. >=18K Long-Context 3-Needle-in-a-Haystack (T=0.6)
     filler_para = (
         "在分布式异构计算系统中，内存带宽、缓存局部性与通信重叠决定了大语言模型长上下文推理的端到端延迟。"
         "工程团队通常需要结合硬件片上缓冲区容量、总线带宽与张量分片粒度对算子进行联合调度与验证。\n"
@@ -322,7 +387,7 @@ def run_suite(base_url: str, model: str) -> int:
     chunks.insert(210, "[关键记录B] 中部机房的校验令牌是 MIDWAY-4097-ORION。\n")
     chunks.insert(395, "[关键记录C] 西部机房的校验令牌是 OMEGA-6215-LOTUS。\n")
     haystack = "".join(chunks)
-    r_needle = _http_stream_chat(
+    needle_ok, needle_detail = _needle_pair(
         chat_url,
         {
             "model": model,
@@ -338,15 +403,7 @@ def run_suite(base_url: str, model: str) -> int:
             ],
         },
     )
-    n_text = r_needle["content"]
-    n_hyg, n_hmsg = _check_text_hygiene(n_text)
-    ptoks = (r_needle["usage"] or {}).get("prompt_tokens", 0)
-    hits = [k for k in ("ALPHA-8831-ZEBRA", "MIDWAY-4097-ORION", "OMEGA-6215-LOTUS") if k in n_text]
-    record(
-        "Long-Ctx 3-Needle (~18K, T=0.6)",
-        n_hyg and len(hits) == 3 and r_needle["bad_utf8_chunks"] == 0,
-        f"prompt_tokens={ptoks}, ttft={r_needle['ttft_s']:.2f}s, hits={len(hits)}/3, {n_hmsg}",
-    )
+    record("Long-Ctx 3-Needle (>=18K, T=0.6)", needle_ok, needle_detail)
 
     # 6. B=4 Concurrent Cross-Request CoW Isolation (T=0.6)
     shared_sys = "以下是共享系统前缀：" + ("多路并发请求共享相同的系统提示词但各自拥有独立会话上下文。" * 40)
@@ -379,7 +436,7 @@ def run_suite(base_url: str, model: str) -> int:
         txt = resp["choices"][0]["message"].get("content") or ""
         hyg, _ = _check_text_hygiene(txt)
         leaked = [other[1] for other in sessions if other[0] != sid and other[1] in txt]
-        ok = hyg and (code in txt) and (animal in txt) and (not leaked)
+        ok = hyg and code in txt and animal in txt and not leaked and resp["choices"][0].get("finish_reason") == "stop"
         return sid, ok, f"has_code={code in txt}, leaked={leaked}"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -394,15 +451,19 @@ def run_suite(base_url: str, model: str) -> int:
     passed = sum(1 for _, ok, _ in results if ok)
     total = len(results)
     print(f"\nSUMMARY: {passed}/{total} deep quality checks PASSED.", flush=True)
-    return 0 if passed == total else 1
+    return 0 if passed == total == 7 else 1
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8004")
     ap.add_argument("--model", default="Qwen3.8-27B")
+    ap.add_argument("--recall-ack-tokens", type=int, default=64,
+                    help="first two recall turn budgets (default 64; use 512 for a separate diagnostic)")
     args = ap.parse_args()
-    sys.exit(run_suite(args.base_url, args.model))
+    if args.recall_ack_tokens < 1:
+        ap.error("--recall-ack-tokens must be positive")
+    sys.exit(run_suite(args.base_url, args.model, args.recall_ack_tokens))
 
 
 if __name__ == "__main__":

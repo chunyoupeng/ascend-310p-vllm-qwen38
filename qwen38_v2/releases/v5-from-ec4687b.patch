@@ -1,0 +1,200 @@
+--- a/qwen38_v2/patches/draft_prefix_27b.py
++++ b/qwen38_v2/patches/draft_prefix_27b.py
+@@ -5,22 +5,18 @@
+ chunk. The suffix has never entered the model. A later admission must hit
+ that exact boundary in the native cache. No slot, page number, request ID
+ or API-supplied parameter is a cache key. Never touch KV ownership/refcounts.
+-With PREFIX_CHAIN, a new admission can restore at the start of a non-final
+-chunk and publish at its end. It cannot bridge gaps using a previous tail.
+ """
+ from __future__ import annotations
+
+ import functools
+ import hashlib
+ import logging
+-import os
+ import secrets
+
+ import numpy as np
+
+ logger = logging.getLogger(__name__)
+ _WINDOW = 2048
+-_CHAIN = os.getenv('QWEN38_DFLASH2_PREFIX_CHAIN') == '1'
+
+
+ def _generation(scheduler, req, boundary):
+@@ -41,8 +37,6 @@
+         if column >= len(blocks):
+             return None
+         block = blocks[column]
+-        if block is None:
+-            return None
+         key = block.block_hash
+         if (block.is_null or block.ref_cnt <= 0 or block.block_hash_num_tokens != boundary
+                 or key != digest + manager.kv_cache_group_id.to_bytes(4, 'big')
+@@ -55,21 +49,6 @@
+     return None
+
+
+-def _restore_nonce(scheduler, req, output, start):
+-    new = output.scheduled_new_reqs
+-    if len(new) != 1 or new[0].req_id != req.request_id or new[0].num_computed_tokens != start:
+-        return None  # existing request's next chunk is NOT a cache hit
+-    witness = _generation(scheduler, req, start)
+-    if witness is None:
+-        logger.warning('[DraftPrefix] miss H=%d: no native block witness', start)
+-        return None
+-    old = getattr(scheduler, '_draft_checkpoint', None)
+-    if old is None or old[0] is not witness[0] or old[1] is not witness[1]:
+-        logger.warning('[DraftPrefix] miss H=%d: different generation', start)
+-        return None
+-    return old[2]
+-
+-
+ def _issue(scheduler, output):
+     scheduled = output.num_scheduled_tokens
+     if (len(scheduled) != 1 or output.scheduled_spec_decode_tokens
+@@ -80,7 +59,7 @@
+     start = req.num_computed_tokens
+     end = start + count
+     prompt = req.num_prompt_tokens
+-    if (req.request_id != rid or end > prompt or count <= 0 or prompt <= scheduler.max_num_scheduled_tokens
++    if (end > prompt or count <= 0 or prompt <= scheduler.max_num_scheduled_tokens
+             or scheduler.connector is not None or scheduler.ec_connector is not None
+             or not scheduler.cache_config.enable_prefix_caching
+             or getattr(scheduler.cache_config, "prefix_caching_hash_algo", None) not in ('sha256', 'sha256_cbor')
+@@ -89,22 +68,31 @@
+             or req.prompt_is_token_ids is not None or req.prefix_cache_hit_limit is not None
+             or req.num_tokens != prompt):
+         return
+-    # Validate the old insertion BEFORE replacing the single checkpoint.
+-    # Failure at either boundary does not authorize or veto the other one.
+-    restore_nonce = save_nonce = None
+-    if (end == prompt or _CHAIN) and start >= _WINDOW and prompt - start < _WINDOW:
+-        restore_nonce = _restore_nonce(scheduler, req, output, start)
+-    if end >= _WINDOW and 0 < prompt - end < _WINDOW:
+-        witness = _generation(scheduler, req, end)
+-        if witness is None:
+-            logger.warning('[DraftPrefix] miss H=%d: no native block witness', end)
+-        else:
+-            save_nonce = secrets.token_bytes(32)
+-            scheduler._draft_checkpoint = (*witness, save_nonce)
++    save = end < prompt
++    boundary = end if save else start
++    if boundary < _WINDOW or prompt - boundary >= _WINDOW:
++        return
++    if not save:
++        new = output.scheduled_new_reqs
++        if len(new) != 1 or new[0].req_id != rid or new[0].num_computed_tokens != boundary:
++            return  # existing request's final chunk is NOT a cache hit
++    witness = _generation(scheduler, req, boundary)
++    if witness is None:
++        logger.warning('[DraftPrefix] miss H=%d: no native block witness', boundary)
++        return
++    block, key = witness
++    if save:
++        nonce = secrets.token_bytes(32)
++        scheduler._draft_checkpoint = (block, key, nonce)
++    else:
++        old = getattr(scheduler, '_draft_checkpoint', None)
++        if old is None or old[0] is not block or old[1] is not key:
++            logger.warning('[DraftPrefix] miss H=%d: different generation', boundary)
++            return
++        nonce = old[2]
+     # SchedulerOutput is internal pickled metadata; never use sampling_params,
+     # user-provided extra_args, a session identifier, or a client-provided hash.
+-    if save_nonce is not None or restore_nonce is not None:
+-        output._draft_ticket = (rid, start, end, save_nonce, restore_nonce)
++    output._draft_ticket = (rid, start, end, save, nonce)
+
+
+ def _patch_scheduler(module):
+@@ -152,9 +140,8 @@
+     """Called after projection on save, after mandatory slot clear on restore."""
+     import torch
+
+-    rid, start, end, save_nonce, restore_nonce = ticket
+-    nonce = save_nonce if save else restore_nonce
+-    if (nonce is None or batch.num_reqs != 1 or batch.req_ids[0] != rid
++    rid, start, end, publishing, nonce = ticket
++    if (save != publishing or batch.num_reqs != 1 or batch.req_ids[0] != rid
+             or batch.num_draft_tokens or batch.num_tokens != end - start
+             or int(batch.num_computed_tokens_np[0]) != start or int(batch.seq_lens_np[0]) != end
+             or spec.W != _WINDOW or not isinstance(nonce, bytes) or len(nonce) != 32):
+@@ -163,11 +150,9 @@
+     states = spec.req_states
+     boundary = end if save else start
+     prompt = int(batch.prefill_len_np[0])
+-    if (not 0 <= slot < spec.max_slots or states.req_id_to_index.get(rid) != slot
+-            or states.index_to_req_id.get(slot) != rid or spec._slot_req_id[slot] != rid
+-            or int(states.prompt_len.np[slot]) != prompt or not 0 <= start < end <= prompt
+-            or boundary < _WINDOW or not 0 < prompt - boundary < spec.W
+-            or (not save and end != prompt and not _CHAIN)):
++    if (states.req_id_to_index.get(rid) != slot or states.index_to_req_id.get(slot) != rid
++            or spec._slot_req_id[slot] != rid or int(states.prompt_len.np[slot]) != prompt
++            or not 0 < prompt - boundary < spec.W or (not save and end != prompt)):
+         return
+     # The 310P staged tensor is CPU-owned. Hash ALL prefix IDs, not just the
+     # scheduled suffix in input_ids_cpu; don't retain or log prompt content.
+@@ -186,7 +171,7 @@
+         mask = valid.view(1, 1, spec.W, 1)
+         spec._draft_snapshot = (identity, low, torch.where(mask, k, 0.),
+                                 torch.where(mask, v, 0.), torch.where(valid, pos, -1))
+-        logger.warning('[DraftPrefix] snapshot H=%d rows=%d rank=%d', boundary, boundary - low, spec.model.tp_rank)
++        logger.warning('[DraftPrefix] snapshot H=%d rows=%d', boundary, boundary - low)
+     else:
+         saved = spec._draft_snapshot
+         if saved is None or saved[0] != identity:
+@@ -197,4 +182,4 @@
+         v.copy_(old_v)
+         pos.copy_(old_pos)
+         spec._ctx_start_cpu[slot] = low
+-        logger.warning('[DraftPrefix] restored H=%d rows=%d rank=%d', boundary, boundary - low, spec.model.tp_rank)
++        logger.warning('[DraftPrefix] restored H=%d rows=%d', boundary, boundary - low)
+--- a/qwen38_v2/patches/v5_mm.py
++++ b/qwen38_v2/patches/v5_mm.py
+@@ -17,13 +17,11 @@
+            (5120, 4096): 'qkvz', (1536, 5120): 'out'}
+
+
+-def _load(*, down=False):
+-    key = 'QWEN38_V6_DOWN_LIB' if down else 'QWEN38_V5_MM_LIB'
+-    path = os.environ.get(key, '')
++def _load():
++    path = os.environ.get('QWEN38_V5_MM_LIB', '')
+     if not os.path.isabs(path):
+-        raise ValueError(f'{key} must be an absolute path')
+-    lib = ctypes.CDLL(path)
+-    fn = lib.launch_dense_v6_mm if down else lib.launch_dense_v5_mm
++        raise ValueError('QWEN38_V5_MM=1 requires an absolute QWEN38_V5_MM_LIB path')
++    fn = ctypes.CDLL(path).launch_dense_v5_mm
+     fn.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_uint32] * 3
+     fn.restype = ctypes.c_int
+     return fn
+@@ -96,7 +94,6 @@
+         return
+     globals()['torch'] = torch  # PEP 563 schema inference
+     launch = _load()
+-    down = _load(down=True) if os.getenv('QWEN38_V6_DOWN_LIB') else None
+     on_module_imported('vllm_ascend._310p.worker.v2.aclgraph', _patch_capture)
+
+     def _op(q: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, xs: torch.Tensor) -> torch.Tensor:
+@@ -107,14 +104,11 @@
+                 k, n = w.shape
+                 out = torch.empty((8, n), dtype=torch.float16, device=q.device)
+                 # Order 0 is the unique FP16 bitwise match: FP32(dot) * ws * xs.
+-                shape = _SHAPES[k, n]
+-                use_down = down is not None and shape == 'down'
+-                fn = down if use_down else launch
+-                rc = fn(torch.npu.current_stream().npu_stream, q.data_ptr(), w.data_ptr(),
+-                        ws.data_ptr(), xs.data_ptr(), out.data_ptr(), k, n, 0)
++                rc = launch(torch.npu.current_stream().npu_stream, q.data_ptr(), w.data_ptr(),
++                            ws.data_ptr(), xs.data_ptr(), out.data_ptr(), k, n, 0)
+                 if rc:
+-                    raise RuntimeError(f'{shape} projection failed: {rc}')
+-                counts['v6_down' if use_down else shape] += 1
++                    raise RuntimeError(f'launch_dense_v5_mm failed: {rc}')
++                counts[_SHAPES[k, n]] += 1
+                 return out
+             counts['fallback_' + reason] += 1
+         return torch_npu.npu_quant_matmul(q, w, ws, pertoken_scale=xs, output_dtype=torch.float16)
