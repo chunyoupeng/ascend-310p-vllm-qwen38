@@ -10,6 +10,8 @@ that fixes upstream Ascend 310P MRv2 hybrid GDN + Full-Attention prefix-caching 
    - Snapshots all source slices before mutating destinations so cyclic CoW swaps
      (e.g. ``A->B, B->A``) never corrupt KV or Mamba states.
    - Preserves exact ``blocks_per_kv_block`` ratios across Full-Attn (NZ) and GDN (ND).
+   - Opt-in ``QWEN38_PREFIX_COW_DIRECT=1`` skips snapshots for disjoint copies on
+     contiguous tensors and coalesces adjacent pairs in scheduler order.
 
 2. **Hardened 310P Mamba Align-Mode State Transitions (PR #24705)**:
    - ``add_request``: uses ``mamba_block_size`` instead of ``cache_config.block_size``.
@@ -95,6 +97,23 @@ def _iter_unique_kv_cache_tensors(kv_caches: Sequence[Any]) -> list[Any]:
     return result
 
 
+def _disjoint_copy_runs(pairs: list[tuple[int, int]]) -> list[tuple[int, int, int]]:
+    """Return (src, dst, length) runs in logical blocks, or [] if snapshots are needed."""
+    sources = {src for src, _ in pairs}
+    if any(dst in sources for _, dst in pairs):
+        return []
+    # Do not sort: repeated destinations must retain last-writer-wins semantics.
+    runs: list[tuple[int, int, int]] = []
+    for src, dst in pairs:
+        if runs:
+            start_src, start_dst, length = runs[-1]
+            if src == start_src + length and dst == start_dst + length:
+                runs[-1] = (start_src, start_dst, length + 1)
+                continue
+        runs.append((src, dst, 1))
+    return runs
+
+
 def _copy_kv_cache_blocks_cyclic_safe(
     kv_caches: Sequence[Any],
     attn_copy_params: Sequence[tuple[Any, Any, int]],
@@ -149,9 +168,19 @@ def _copy_kv_cache_blocks_cyclic_safe(
         if dim0 > 0 and (dim0 % num_blocks) == 0:
             _add_tensor(t, dim0 // num_blocks)
 
-    copied_tensors = 0
+    direct = os.environ.get("QWEN38_PREFIX_COW_DIRECT") == "1"
+    runs = _disjoint_copy_runs(pairs) if direct else []
+    direct_tensors = 0
     for tensor, bpk in work_items:
         work = tensor.view(torch.int8) if tensor.dtype == torch.float8_e4m3fn else tensor
+        # Only dense block rows guarantee physically disjoint slices. Keep the
+        # snapshot path for strided views and incomplete attention slabs.
+        if (runs and work.is_contiguous() and work.shape[0] >= num_blocks * bpk
+                and work.stride(0) * bpk * work.element_size() % 32 == 0):
+            for src, dst, length in runs:
+                work[dst * bpk : (dst + length) * bpk].copy_(work[src * bpk : (src + length) * bpk])
+            direct_tensors += 1
+            continue
         snapshots: list[tuple[int, int, torch.Tensor]] = []
         for src_id, dst_id in pairs:
             src_start = src_id * bpk
@@ -161,8 +190,13 @@ def _copy_kv_cache_blocks_cyclic_safe(
             )
         for dst_start, dst_end, snap in snapshots:
             work[dst_start:dst_end].copy_(snap)
-        copied_tensors += 1
-    return copied_tensors
+    if direct and _debug_enabled():
+        print(
+            f"[prefix_cache_27b_310p] CoW direct={direct_tensors}/{len(work_items)} tensors, "
+            f"runs={len(runs)} for {len(pairs)} valid pairs",
+            flush=True,
+        )
+    return len(work_items)
 
 
 def _patch_310p_model_runner_prefix_cache(mr310_mod: types.ModuleType) -> None:
@@ -518,6 +552,8 @@ def _patch_310p_kv_block_zeroer_module(zeroer_mod: types.ModuleType) -> None:
 
     def _coalesce_block_ranges(block_ids: list[int], ratio: int) -> list[tuple[int, int]]:
         sorted_ids = sorted(set(int(b) for b in block_ids))
+        if sorted_ids[0] < 0:
+            raise ValueError("negative KV block ID in zeroing plan")
         ranges: list[tuple[int, int]] = []
         run_start = run_prev = sorted_ids[0]
         for bid in sorted_ids[1:]:

@@ -1341,6 +1341,7 @@ def _get_cached_decode_meta(
         cu_seqlens.data_ptr(),
         tuple(cu_seqlens.shape),
         cache_indices.data_ptr(),
+        tuple(cache_indices.stride()),
         num_accepted_tokens.data_ptr() if num_accepted_tokens is not None else 0,
         total_tokens,
     )
@@ -1349,7 +1350,10 @@ def _get_cached_decode_meta(
         return cached
 
     cu_i32 = cu_seqlens.to(torch.int32).contiguous()
-    cidx_i32 = cache_indices.to(torch.int32).contiguous()
+    # 310P can supply [request, checkpoint]. The fused conv reads one
+    # cache line per request, while the recurrent kernel needs the full row.
+    conv_slots = cache_indices[:, 0] if cache_indices.ndim == 2 else cache_indices
+    cidx_i32 = conv_slots.to(torch.int32).contiguous()
     if ssm_state_indices.ndim == 1:
         state_indices = ssm_state_indices[:total_tokens].to(torch.int32).contiguous()
     else:

@@ -1,61 +1,174 @@
 #!/usr/bin/env python3
 """Phase-level & op-level decode/prefill profiler for Qwen3.8-27B on Ascend 310P3 (TP=4).
 
-Supports two modes:
-1. ``--mode parse``: Parses ``[PROF_DECODE]`` (v0.23) or ``[QWEN38_STEP_TIMER]`` (v0.34)
-   serving logs into a clean phase-level breakdown table (Target fwd, Sampling/Rejection,
-   DFlash2 draft, Host/Python gap, Total wall ms/step).
-2. ``--mode micro``: Runs a fast, exact-shape Ascend 310P3 NPU-event micro-breakdown
-   (single-rank NPU compute + optional SHM-HCCL collective estimate) across:
-   - 48x GDN layers (in_proj_qkvz W8A8, in_proj_ba FP16, conv1d, gating, recurrent GDN,
-     RMSNormGated, out_proj W8A8)
-   - 16x Full-Attn layers (qkv_proj W8A8, q/k GemmaRMSNorm, partial MRoPE, paged/splitfuse
-     attention at ctx=1K/8K/20K, sigmoid gate, o_proj W8A8)
-   - 64x Dense MLP layers (gate_up_proj W8A8, SwiGLU, down_proj W8A8)
-   - 129x GemmaRMSNorm + residual add
-   - Target lm_head W8A8 ([T, 5120] -> [T, 62080])
-   - DFlash2 5L (context fc+KV proj, 5x layer [2-tap conv, QKV, RoPE, ring SDPA W=2048,
-     O-proj, MLP], CandidateSelector rank=256 top_k=16, lm_head, 7-step path walk)
-   - SHM-HCCL collectives (128 target AR + 10 DFlash2 AR + 1 logits/cand AG)
+Offline (no torch, network or model required):
+  python3 profile_27b_breakdown.py --mode parse --log-file run.log --metrics before.prom after.prom
+Use logs and /metrics snapshots from one server, one isolated run. The timer,
+SHM-HCCL stats and Prometheus counters have different reporting intervals.
+
+``--mode micro`` is a synthetic single-rank NPU benchmark. It does NOT measure
+TP, production fused attention/conv, graph replay or end-to-end service time.
 """
 
 from __future__ import annotations
 
 import argparse
-import math
 import re
 import statistics
 import sys
-import time
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 
-def parse_server_logs(log_text: str) -> dict[str, Any]:
-    """Parse [PROF_DECODE] or [QWEN38_STEP_TIMER] lines from container logs."""
-    # v0.23 PROF_DECODE format (from shm_hccl/model_runner_310p_v3.py):
-    # [PROF_DECODE] n=20 ntok=8 cg=FULL wall=66.4ms | fwd=46.1ms samp=2.3ms drft=11.2ms | host_exec=...
-    prof_rows: list[dict[str, float]] = []
-    re_v23 = re.compile(
-        r"\[PROF_DECODE\].*?ntok=(?P<ntok>\d+).*?wall=(?P<wall>[\d.]+)ms.*?"
+def parse_server_logs(log_text: str | Iterable[str]) -> dict[str, Any]:
+    """Extract only numeric samples and fixed tags. Never echo raw log lines."""
+    # v0.23 model_runner_310p_v3.py emits NPU events, not the older [PROF_DECODE] format.
+    legacy = re.compile(
+        r"\[PROF_DECODE\](?:\s+n=(?P<n>[1-9]\d*))?.*?ntok=(?P<ntok>\d+).*?wall=(?P<wall>[\d.]+)ms.*?"
         r"fwd=(?P<fwd>[\d.]+)ms.*?samp=(?P<samp>[\d.]+)ms.*?drft=(?P<drft>[\d.]+)ms"
     )
-    re_v34 = re.compile(
-        r"\[QWEN38_STEP_TIMER\s+(?P<tag>\w+).*?tok=(?P<ntok>\d+)\]\s+"
+    events = re.compile(
+        r"\[PROF step=\d+ ntok=(?P<ntok>\d+) cg=[^\]]*\] wall=(?P<wall>[\d.]+)ms \| "
+        r"NPU=(?P<npu>[\d.]+)ms \(prep=(?P<prep>[\d.]+) fwd=(?P<fwd>[\d.]+) lm=(?P<lm>[\d.]+) "
+        r"samp=(?P<samp>[\d.]+) drft=(?P<drft>[\d.]+)\)"
+    )
+    timer = re.compile(
+        r"\[QWEN38_STEP_TIMER (?P<tag>ASYNC|SYNC) rank=(?P<rank>\d+) n=(?P<n>[1-9]\d*) tok=(?P<ntok>\d+)\]\s+"
         r"wall=(?P<wall>[\d.]+)ms\s+\|\s+exec=(?P<exec>[\d.]+)ms\s+\|\s+"
         r"sample_tok=(?P<st>[\d.]+)ms\s+\(sample=(?P<samp>[\d.]+)\s+post=(?P<post>[\d.]+)\s+"
         r"propose=(?P<drft>[\d.]+)\)\s+\|\s+eng_gap=(?P<gap>[\d.]+)ms"
     )
-    for line in log_text.splitlines():
-        m = re_v23.search(line)
-        if m:
-            prof_rows.append({k: float(v) for k, v in m.groupdict().items()})
+    ar = re.compile(
+        r"\[shm_hccl_v7 stats rank=(\d+)\] AR calls=(\d+) avg_B=(\d+) \| "
+        r"d2h=([\d.]+)us wait=([\d.]+)us red=([\d.]+)us h2d=([\d.]+)us tot=([\d.]+)us"
+    )
+    spec = re.compile(r"SpecDecoding metrics: .*?Accepted: (\d+) tokens, Drafted: (\d+) tokens,")
+    rows, tp, acceptance = [], {}, []
+    for line in log_text.splitlines() if isinstance(log_text, str) else log_text:
+        if m := ar.search(line):
+            # These are cumulative means, not independent 2000-call samples.
+            tp[int(m[1])] = tuple(float(v) for v in m.groups()[1:])
+        elif m := spec.search(line):
+            acceptance.append((int(m[1]), int(m[2])))
+        elif m := timer.search(line) or events.search(line) or legacy.search(line):
+            d = m.groupdict()
+            tag = d.pop("tag", "NPU_EVENTS" if m.re is events else "PROF_DECODE")
+            row = {k: float(v) for k, v in d.items() if v is not None}
+            row.setdefault("n", 1)
+            row.setdefault("rank", 0)
+            row.update(tag=tag, is_sync=tag == "SYNC")
+            rows.append(row)
+    return {"rows": rows, "tp": tp, "acceptance": acceptance}
+
+
+def _spec_snapshot(text: str) -> dict[tuple, dict[str | int, int]]:
+    counter = re.compile(
+        r"^vllm:spec_decode_num_(drafts|draft_tokens|accepted_tokens(?:_per_pos)?)(?:_total)?"
+        r"(?:\{(.*)\})?\s+(\S+)"
+    )
+    out = {}
+    for line in text.splitlines():
+        if not (m := counter.match(line)):
             continue
-        m = re_v34.search(line)
-        if m:
-            d = {k: float(v) for k, v in m.groupdict().items() if k != "tag"}
-            d["is_sync"] = 1.0 if m.group("tag") == "SYNC" else 0.0
-            prof_rows.append(d)
-    return {"rows": prof_rows}
+        name, labels, raw = m.groups()
+        fields = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', labels or ""))
+        pos = fields.pop("position", None)
+        if (pos is not None) != name.endswith("_per_pos") or (pos is not None and not pos.isdecimal()):
+            raise ValueError("invalid speculative position label")
+        key = int(pos) if pos is not None else name
+        series = out.setdefault(tuple(sorted(fields.items())), {})
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError("invalid speculative counter") from None
+        if key in series or not value.is_integer() or value < 0:
+            raise ValueError("invalid or duplicate speculative counter")
+        series[key] = int(value)
+    return out
+
+
+def spec_delta(before: str, after: str) -> dict[str, Any]:
+    """Check each engine first: growth on another can mask a reset when summed."""
+    a, b = _spec_snapshot(before), _spec_snapshot(after)
+    if not a or a.keys() != b.keys():
+        raise ValueError("missing or changed speculative counter series")
+    names = next(iter(a.values())).keys()
+    if not {"drafts", "draft_tokens", "accepted_tokens"} <= names:
+        raise ValueError("incomplete speculative counters")
+    totals = dict.fromkeys(names, 0)
+    positions = sorted(k for k in names if isinstance(k, int))
+    for labels in a:
+        if names != a[labels].keys() or names != b[labels].keys():
+            raise ValueError("changed speculative counter names or positions")
+        delta = {k: b[labels][k] - a[labels][k] for k in names}
+        if min(delta.values()) < 0:
+            raise ValueError("speculative counter reset")
+        drafts = delta["drafts"]
+        drafted = delta["draft_tokens"]
+        accepted = delta["accepted_tokens"]
+        per_pos = [delta[p] for p in positions]
+        if (accepted > drafted or (drafted and not drafts)
+                or (per_pos and (sum(per_pos) != accepted or max(per_pos) > drafts))):
+            raise ValueError("inconsistent speculative counters; retry with idle snapshots")
+        for k in names:
+            totals[k] += delta[k]
+    per_position = {p: totals.pop(p) for p in positions}
+    return {**totals, "positions": per_position}
+
+
+def print_report(result: dict[str, Any], metrics: dict[str, Any] | None = None) -> None:
+    groups = {}
+    for r in result["rows"]:
+        key = (r["tag"], int(r["rank"]), int(r["ntok"]))
+        groups.setdefault(key, []).append(r)
+    if not groups:
+        print("No step timer rows found.")
+    for (tag, rank, ntok), group in sorted(groups.items()):
+        n = int(sum(r["n"] for r in group))
+        timed = tag in ("ASYNC", "SYNC")
+        tok_field = "last_tok" if timed else "ntok"
+        print(f"\n{tag} rank={rank} {tok_field}={ntok} windows={len(group)} samples={n} (ms)")
+        if timed:
+            print("  Host start-to-start wall; last_tok is not the window batch size.")
+            print("  ASYNC includes enqueue/waits, NOT NPU time; SYNC adds selected stream barriers.")
+        if tag == "NPU_EVENTS":
+            print("  Sampled stream events; wall refers to the previous step, not these events.")
+        names = {"st": "sample_tok (incl.)", "samp": "  sample hook", "post": "  post", "drft": "  propose"}
+        for k in ("wall", "npu", "prep", "fwd", "lm", "exec", "st", "samp", "post", "drft", "gap"):
+            if k not in group[0]:
+                continue
+            mean = sum(r[k] * r["n"] for r in group) / n
+            median = statistics.median(r[k] for r in group)
+            label = names.get(k, k) if timed else k
+            print(f"  {label:<18} mean={mean:.2f} window_median={median:.2f}")
+        if timed and any(r["samp"] == 0 for r in group):
+            print("  WARNING: sharded sampling can bypass the sample hook; zero does not mean free.")
+
+    print("\nTP: SHM v7 ring all-reduce only, latest cumulative us/call per rank (not additive to wall).")
+    if not result["tp"]:
+        print("  Unavailable: SHM_HCCL_STATS=1 emits rank 0 every 2000 AR calls.")
+    for rank, values in sorted(result["tp"].items()):
+        calls, size, d2h, wait, red, h2d, total = values
+        print(f"  rank={rank} calls={calls:.0f} avg_B={size:.0f} d2h={d2h} wait={wait} red={red} h2d={h2d} tot={total}")
+
+    if metrics is not None:
+        drafts = metrics["drafts"]
+        accepted, drafted = metrics["accepted_tokens"], metrics["draft_tokens"]
+        print(f"\nSpec: server-wide /metrics delta; drafts={drafts} (per request, NOT batch steps)")
+        if drafts:
+            print(f"  mean length incl. bonus={1 + accepted / drafts:.3f}")
+            positions = sorted(metrics["positions"].items())
+            if positions:
+                print("  accepted/drafts by position: " + " ".join(f"{i}:{v/drafts:.2%}" for i, v in positions))
+    elif result["acceptance"]:
+        print("\nSpec: logged intervals (not aligned to timer windows)")
+        accepted, drafted = map(sum, zip(*result["acceptance"]))
+    else:
+        print("\nSpec: unavailable; supply --metrics BEFORE AFTER")
+        return
+    rate = f"{accepted/drafted:.2%}" if drafted else "n/a"
+    print(f"  accepted/draft_tokens={accepted}/{drafted} ({rate})")
 
 
 def _bench_npu(fn, iters: int = 50, warmup: int = 10) -> float:
@@ -346,28 +459,27 @@ def run_micro_breakdown(batch_size: int = 1, q_len: int = 8, ctx_len: int = 1024
 def main() -> None:
     parser = argparse.ArgumentParser(description="Qwen3.8-27B phase & op breakdown profiler")
     parser.add_argument("--mode", choices=["parse", "micro"], default="micro")
-    parser.add_argument("--log-file", default="")
+    parser.add_argument("--log-file", default="", help="Serving logs (default: stdin)")
+    parser.add_argument("--metrics", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="Isolated /metrics text snapshots for --mode parse")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--q-len", type=int, default=8)
     parser.add_argument("--ctx-len", type=int, default=1024)
     args = parser.parse_args()
 
     if args.mode == "parse":
-        txt = open(args.log_file).read() if args.log_file else sys.stdin.read()
-        res = parse_server_logs(txt)
-        rows = res["rows"]
-        if not rows:
-            print("No [PROF_DECODE] or [QWEN38_STEP_TIMER] rows found.")
-            return
-        by_tok: dict[int, list[dict[str, float]]] = {}
-        for r in rows:
-            by_tok.setdefault(int(r["ntok"]), []).append(r)
-        for ntok, group in sorted(by_tok.items()):
-            print(f"\n--- ntok={ntok} (n_windows={len(group)}) ---")
-            for k in ("wall", "fwd", "exec", "samp", "post", "drft", "gap"):
-                vals = [g[k] for g in group if k in g]
-                if vals:
-                    print(f"  {k:<8}: mean={statistics.mean(vals):.2f} ms  median={statistics.median(vals):.2f} ms")
+        if args.log_file:
+            with open(args.log_file, errors="replace") as f:
+                result = parse_server_logs(f)
+        else:
+            result = parse_server_logs(() if args.metrics and sys.stdin.isatty() else sys.stdin)
+        try:
+            metrics = spec_delta(*(p.read_text() for p in args.metrics)) if args.metrics else None
+        except ValueError as exc:
+            parser.error(str(exc))
+        print_report(result, metrics)
+    elif args.metrics or args.log_file:
+        parser.error("--log-file and --metrics require --mode parse")
     else:
         run_micro_breakdown(batch_size=args.batch_size, q_len=args.q_len, ctx_len=args.ctx_len)
 

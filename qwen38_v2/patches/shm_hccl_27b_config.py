@@ -23,6 +23,13 @@ Why these settings beat both ``libshm_hccl_v4.so`` and stock ``libshm_hccl_v7.so
 - ``SHM_HCCL_OMP_MIN_ELEMS`` and ``SHM_HCCL_OMP_MAX_ELEMS`` default to ``65536``
   and ``262144`` inside ``shm_hccl_v7.cpp`` so Qwen4 (<=16 KB decode) has zero
   behavioral change and zero regression.
+
+Optional T=8 host tuning (not a serving default): export
+``SHM_HCCL_OMP_MAX_ELEMS=40960`` before launch to use 10 instead of 4
+threads for 40960..65535 elements. On a dual-socket Kunpeng-920, TP4 T=8
+CPU reduction alone took ~12 vs ~15 us (max-rank median; see the
+``--bench-920`` instructions in ``shm_hccl/test_v7_fp32.cpp``). DMA, other
+CPU work and end-to-end latency are not covered; validate on an idle node first.
 """
 
 from __future__ import annotations

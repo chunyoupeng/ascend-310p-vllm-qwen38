@@ -153,6 +153,31 @@ def _on_module_imported(fullname: str, cb: Callable[[types.ModuleType], None]) -
 # ---------------------------------------------------------------------------
 
 
+def _context_token_indices(
+    ctx_slices: list[tuple[int, int, int]], num_tokens: int, device: Any, use_views: bool,
+) -> Any:
+    """Select scheduled token rows for ring KV projection, not request slots.
+
+    Rows for concurrent requests can be adjacent even if their slots are
+    reversed or scattered. A single basic slice then replaces B aranges, a
+    cat and advanced indexing of positions and each TP-local auxiliary layer.
+    Keep the original gather for holes left by chunked/windowed prefill.
+    """
+    start, stop = ctx_slices[0][1], ctx_slices[-1][2]
+    if len(ctx_slices) == 1 and start == 0 and stop == num_tokens:
+        return None  # Existing single-request fast path, also trims graph padding.
+    if use_views and all(
+        ctx_slices[i - 1][2] == ctx_slices[i][1] for i in range(1, len(ctx_slices))
+    ):
+        return slice(start, stop)
+
+    import torch
+
+    return torch.cat([
+        torch.arange(lo, hi, dtype=torch.int64, device=device) for _, lo, hi in ctx_slices
+    ])
+
+
 def _maybe_trans_nz(t: Any) -> Any:
     import torch_npu
     return torch_npu.npu_format_cast(t.contiguous(), 29)
@@ -209,6 +234,33 @@ def _grouped_conv_taps2_pt(
 # ---------------------------------------------------------------------------
 # DFlash2 Optimized Model Modules (Selective W8A8 + Ascend C++ Fused Kernels)
 # ---------------------------------------------------------------------------
+
+
+def _candidate_topk(logits: Any, k: int, vocab_start: int, tp_group: Any, via_i32: bool) -> tuple[Any, Any]:
+    """Keep TP payload, top-k order and returned dtypes unchanged on 310P."""
+    import torch
+
+    local_vals, local_idx = torch.topk(logits, k=k, dim=-1)
+    local_ids = local_idx.to(torch.int64) + vocab_start
+    if tp_group.world_size <= 1:
+        return local_vals.to(torch.float32), local_ids
+
+    # Native i64 <-> f32 can dispatch to AI_CPU even for 7x16 integers.
+    # Token IDs in this vocabulary (including shard padding) fit exactly
+    # in both i32 and f32. Do not narrow the logits or any probabilities.
+    via_i32 = via_i32 and 0 <= vocab_start and vocab_start + logits.shape[-1] <= 2**24
+    if via_i32:
+        local_ids = local_ids.to(torch.int32)
+    packed = torch.cat((local_vals.to(torch.float32), local_ids.to(torch.float32)), dim=-1)
+    rows = logits.shape[0]
+    gathered = tp_group.all_gather(packed, dim=0).view(tp_group.world_size, rows, 2 * k)
+    g_vals = gathered[:, :, :k].permute(1, 0, 2).reshape(rows, tp_group.world_size * k)
+    g_ids = gathered[:, :, k:].permute(1, 0, 2).reshape(rows, tp_group.world_size * k)
+    if via_i32:
+        g_ids = g_ids.to(torch.int32)
+    g_ids = g_ids.to(torch.int64)
+    unary_vals, top_sel = torch.topk(g_vals, k=k, dim=-1)
+    return unary_vals, g_ids.gather(-1, top_sel)
 
 
 def _build_linear_310p():
@@ -371,6 +423,7 @@ class DFlash2ModelOpt310P:
         self.num_groups = self.hidden_size // self.conv_group_size
         self.selector_rank = int(dc["selector_rank"])
         self.selector_top_k = int(dc["selector_top_k"])
+        self._cast_ids_via_i32 = os.getenv("QWEN38_DFLASH2_ID_CAST", "0") == "1" and self.vocab_size <= 2**24
         self.target_layer_ids = [int(x) for x in dc["target_layer_ids"]]
         # Qwen3_5Model (Qwen3NextModel) uses 1-based layer_idx + 1
         self.aux_hidden_state_layers = tuple(x + 1 for x in self.target_layer_ids)
@@ -568,7 +621,6 @@ class DFlash2ModelOpt310P:
         token_indices: Any | None = None,
     ) -> tuple[Any, Any]:
         import torch
-        import torch_npu
 
         if token_indices is not None:
             parts = [aux_hidden_states[idx][token_indices, s0:s1] for idx, s0, s1 in self._aux_slices]
@@ -576,6 +628,12 @@ class DFlash2ModelOpt310P:
             t_sel = context_positions.shape[0]
             parts = [aux_hidden_states[idx][:t_sel, s0:s1] for idx, s0, s1 in self._aux_slices]
         local_aux = torch.cat(parts, dim=-1).contiguous()
+        return self._project_packed_context_kv(local_aux, context_positions)
+
+    def _project_packed_context_kv(self, local_aux: Any, context_positions: Any) -> tuple[Any, Any]:
+        import torch
+        import torch_npu
+
         ctx = self.fc(local_aux)
         ctx = _npu_rms_norm(ctx, self.hidden_norm_w, self.rms_norm_eps).to(torch.float16)
         all_kv = self.fused_ctx_kv_proj(ctx)
@@ -832,20 +890,7 @@ class DFlash2ModelOpt310P:
         else:
             vocab_start = self.tp_rank * logits.shape[-1]
 
-        local_vals, local_idx = torch.topk(logits, k=k, dim=-1)
-        local_ids = local_idx.to(torch.int64) + vocab_start
-
-        tp_group = get_tp_group()
-        if tp_group.world_size > 1:
-            packed = torch.cat((local_vals.to(torch.float32), local_ids.to(torch.float32)), dim=-1)
-            gathered = tp_group.all_gather(packed, dim=0).view(tp_group.world_size, b * s_len, 2 * k)
-            g_vals = gathered[:, :, :k].permute(1, 0, 2).reshape(b * s_len, tp_group.world_size * k)
-            g_ids = gathered[:, :, k:].permute(1, 0, 2).reshape(b * s_len, tp_group.world_size * k).to(torch.int64)
-            unary_vals, top_sel = torch.topk(g_vals, k=k, dim=-1)
-            cand_ids = g_ids.gather(-1, top_sel)
-        else:
-            unary_vals = local_vals.to(torch.float32)
-            cand_ids = local_ids
+        unary_vals, cand_ids = _candidate_topk(logits, k, vocab_start, get_tp_group(), self._cast_ids_via_i32)
 
         if self.output_multiplier != 1.0:
             unary_vals = unary_vals * self.output_multiplier
@@ -892,6 +937,7 @@ class DFlash2Speculator310P:
         self.model_dir = str(model_dir)
         self.max_slots = int(req_states.max_num_reqs)
         self.enable_prob_draft = os.getenv("DFLASH2_PROB_DRAFT", "1") != "0"
+        self.enable_ctx_views = os.getenv("QWEN38_DFLASH2_CTX_VIEWS", "0") == "1"
         self.enable_aclgraph = os.getenv("DFLASH2_ACLGRAPH", "1") != "0" and not vllm_config.model_config.enforce_eager
 
         self.model: DFlash2ModelOpt310P | None = None
@@ -911,6 +957,8 @@ class DFlash2Speculator310P:
 
         self._graphs_contig: dict[tuple[int, int], dict[str, Any]] = {}
         self._graphs_indexed: dict[int, dict[str, Any]] = {}
+        self._ctx_graphs: dict[int | None, dict[str, Any]] = {}
+        self._slot_bases: Any = None
         self._graph_sizes = [b for b in (1, 2, 4, 8) if b <= self.max_slots]
 
         # Read config early for metadata sizing before load_model
@@ -972,6 +1020,22 @@ class DFlash2Speculator310P:
         self.k_ring = torch.zeros((self.max_slots, L, H_kv, self.W, D), dtype=torch.float16, device=self.device)
         self.v_ring = torch.zeros((self.max_slots, L, H_kv, self.W, D), dtype=torch.float16, device=self.device)
         self.ring_pos = torch.full((self.max_slots, self.W), -1, dtype=torch.int32, device=self.device)
+        if os.getenv("QWEN38_DFLASH2_FLAT_RING", "0") == "1":
+            self._init_flat_ring()
+
+    def _init_flat_ring(self) -> None:
+        import torch
+
+        # One 32-byte slot offset row per slot. Use the same CPU slot as the
+        # eager path to select an immutable device row; no new H2D or sync.
+        if (self.block_size != 8 or self.W < 8 or self.model.head_dim % 16
+                or not all(x.is_contiguous() for x in (self.k_ring, self.v_ring, self.ring_pos))):
+            raise ValueError("Flat DFlash2 ring requires contiguous buffers, aligned FP16 heads and Q8")
+        self._slot_bases = torch.tensor([[i * self.W] * 8 for i in range(self.max_slots)],
+                                        dtype=torch.int32, device=self.device)
+        heads = self.model.num_layers * self.model.num_kv_heads
+        self._head_bases = torch.tensor([[i * self.W] for i in range(heads)],
+                                        dtype=torch.int64, device=self.device)
 
     def set_attn(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -1102,6 +1166,107 @@ class DFlash2Speculator310P:
             sorted(self._graphs_contig.keys()), sorted(self._graphs_indexed.keys()),
         )
 
+        if os.getenv("QWEN38_DFLASH2_CTX_GRAPH", "0") == "1" and self.W >= Q:
+            # Match the two fixed B=1 draft layouts. Do not swallow capture
+            # errors: fc includes a TP collective and every rank must participate.
+            # Project before draft replay, not in capture order. Isolate scratch
+            # from the existing draft graphs and their still-live selector outputs.
+            context_pool = torch.npu.graph_pool_handle()
+            if self._slot_bases is not None:
+                self._capture_context_graph(None, context_pool)  # one dynamic-slot graph
+            else:
+                for slot in sorted({0, self.max_slots - 1}):
+                    self._capture_context_graph(slot, context_pool)
+            logger.info("[DFlash2-Opt-310P] Captured B1 context graphs for slots %s",
+                        "all" if None in self._ctx_graphs else sorted(self._ctx_graphs))
+
+    def _ring_columns(self, positions: Any) -> Any:
+        import torch
+
+        cols = positions.to(torch.int64)
+        return cols & (self.W - 1) if (self.W & (self.W - 1)) == 0 else cols % self.W
+
+    def _write_single_context(self, slot: int, aux: Any, pos: Any, token_indices: Any = None,
+                              *, packed: bool = False, slot_base: Any = None) -> None:
+        if packed:
+            k, v = self.model._project_packed_context_kv(aux, pos)
+        else:
+            k, v = self.model.project_context_kv(aux, pos, token_indices=token_indices)
+        cols = self._ring_columns(pos)
+        if slot_base is not None:
+            # index_copy_(2) transposes the whole window twice per tensor on
+            # 310P. [slot, layer, head, W, D] is contiguous, so scatter only
+            # the new [layer, head, Q, D] rows along dim 0 instead.
+            d = self.model.head_dim
+            rows = (self._head_bases + (cols + slot_base * self._head_bases.numel())).view(-1)
+            self.k_ring.view(-1, d).index_copy_(0, rows, k.view(-1, d))
+            self.v_ring.view(-1, d).index_copy_(0, rows, v.view(-1, d))
+            self.ring_pos.view(-1).index_copy_(0, cols + slot_base, pos)
+            return
+        self.k_ring[slot].index_copy_(2, cols, k)
+        self.v_ring[slot].index_copy_(2, cols, v)
+        self.ring_pos[slot].index_copy_(0, cols, pos)
+
+    def _capture_context_graph(self, slot: int | None, graph_pool: Any) -> None:
+        """Capture the unchanged TP projection, RoPE and three ring writes.
+
+        All input addresses are private to this graph. Only the auxiliary
+        layers consumed by this rank (two of five at TP4) require staging.
+        No host sequence length is used to synthesize device positions.
+        """
+        import torch
+
+        q = self.block_size
+        pos = torch.arange(q, dtype=torch.int32, device=self.device)
+        width = sum(end - start for _, start, end in self.model._aux_slices)
+        local_aux = torch.zeros((q, width), dtype=torch.float16, device=self.device)
+        # Warmup touches only these columns. Leave even a populated ring intact.
+        warm_slot = 0 if slot is None else slot
+        base = torch.zeros_like(self._slot_bases[0]) if slot is None else None
+        views = (self.k_ring[warm_slot, :, :, :q], self.v_ring[warm_slot, :, :, :q], self.ring_pos[warm_slot, :q])
+        saved = [v.clone() for v in views]
+        try:
+            for _ in range(2):
+                self._write_single_context(warm_slot, local_aux, pos, packed=True, slot_base=base)
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, pool=graph_pool):
+                self._write_single_context(warm_slot, local_aux, pos, packed=True, slot_base=base)
+            torch.npu.synchronize()
+        finally:
+            for view, original in zip(views, saved):
+                view.copy_(original)
+        self._ctx_graphs[slot] = {"graph": graph, "pos": pos, "local_aux": local_aux, "base": base}
+
+    def _replay_context_graph(self, slot: int, aux: list[Any], pos: Any) -> bool:
+        import torch
+
+        entry = self._ctx_graphs.get(None if self._slot_bases is not None else slot)
+        if entry is None:
+            return False
+        q = self.block_size
+        if pos.shape != (q,) or pos.dtype != entry["pos"].dtype or pos.device != entry["pos"].device:
+            return False
+        # Non-contiguous input cat may invoke an uncapturable aclop Slice on
+        # 310P. Pack just this rank's columns directly into graph input storage.
+        dest = entry["local_aux"]
+        parts = []
+        for i, start, end in self.model._aux_slices:
+            source = aux[i]
+            if (source.dtype != dest.dtype or source.device != dest.device or source.ndim != 2
+                    or source.shape[0] < q or source.shape[1] != self.model.hidden_size):
+                return False  # Never silently cast or broadcast an unexpected auxiliary layout.
+            parts.append(source[:q, start:end])
+        torch.cat(parts, dim=-1, out=dest)
+        entry["pos"].copy_(pos)
+        if entry["base"] is not None:
+            entry["base"].copy_(self._slot_bases[slot])
+        entry["graph"].replay()
+        if not entry.get("used"):
+            entry["used"] = True
+            logger.info("[DFlash2-Opt-310P] First B1 context graph replay (slot=%d)", slot)
+        return True
+
     def reset_req_slot(self, req_idx: int, init_pos: int = 0) -> None:
         if 0 <= req_idx < self.max_slots:
             self.ring_pos[req_idx].fill_(-1)
@@ -1147,21 +1312,22 @@ class DFlash2Speculator310P:
                 valid_mask=valid.view(num_rows),
             )
 
-        # General heterogeneous batch
-        c_ids = torch.zeros((num_rows, K), dtype=torch.int32, device=self.device)
-        c_probs = torch.zeros((num_rows, K), dtype=torch.float32, device=self.device)
-        d_toks = torch.full((num_rows,), -1, dtype=torch.int32, device=self.device)
-        valid = torch.zeros((num_rows,), dtype=torch.int32, device=self.device)
-        for b in range(num_reqs):
-            s0, s1 = int(cu_np[b]), int(cu_np[b + 1])
-            n_draft = max(0, (s1 - s0) - 1)
-            r_idx = int(idx_map_np[b])
-            if 0 < n_draft <= S and 0 <= r_idx < self.max_slots:
-                c_ids[s0 : s0 + n_draft] = self._slot_cand_ids[r_idx, :n_draft]
-                c_probs[s0 : s0 + n_draft] = self._slot_draft_probs[r_idx, :n_draft]
-                d_toks[s0 : s0 + n_draft] = self._slot_draft_tokens[r_idx, :n_draft]
-                valid[s0 : s0 + n_draft] = self._slot_is_prob[r_idx, :n_draft]
-        return SparseDraftProbs(c_ids, c_probs, d_toks, valid)
+        # Short or mixed verification: every slot's last row is the invalid
+        # bonus. Gather entire outputs, never copy unaligned int32 sub-slices.
+        rows = np.full(num_rows, S, dtype=np.int64)
+        for b, count in enumerate(counts):
+            n = int(count) - 1
+            slot = int(idx_map_np[b])
+            if 0 < n <= S and 0 <= slot < self.max_slots:
+                start = int(cu_np[b])
+                rows[start : start + n] = slot * width + np.arange(n)
+        take = torch.from_numpy(rows).to(self.device)
+        return SparseDraftProbs(
+            self._slot_cand_ids.view(-1, K).index_select(0, take),
+            self._slot_draft_probs.view(-1, K).index_select(0, take),
+            self._slot_draft_tokens.view(-1).index_select(0, take),
+            self._slot_is_prob.view(-1).index_select(0, take),
+        )
 
     def _store_sparse_draft_probs(
         self, indices: Any, cand_ids: Any, draft_probs: Any, draft_tokens: Any, is_prob: Any,
@@ -1326,23 +1492,18 @@ class DFlash2Speculator310P:
 
         # 2. Project context KV in one fused GEMM & write into ring buffer
         if ctx_slices:
-            if len(ctx_slices) == 1 and ctx_slices[0][1] == 0 and ctx_slices[0][2] == num_tokens:
-                ctx_idx = None
-                ctx_pos = pos_1d_i32
-            else:
-                ctx_idx = torch.cat(
-                    [torch.arange(c0_e, c1_e, dtype=torch.int64, device=self.device) for _, c0_e, c1_e in ctx_slices],
-                    dim=0,
-                )
-                ctx_pos = pos_1d_i32[ctx_idx]
-            all_k, all_v = self.model.project_context_kv(aux_hidden_states, ctx_pos, token_indices=ctx_idx)
-            ring_cols = (ctx_pos.to(torch.int64) & (self.W - 1)) if (self.W & (self.W - 1)) == 0 else (ctx_pos.to(torch.int64) % self.W)
+            ctx_idx = _context_token_indices(ctx_slices, num_tokens, self.device, self.enable_ctx_views)
+            ctx_pos = pos_1d_i32 if ctx_idx is None else pos_1d_i32[ctx_idx]
             if len(ctx_slices) == 1:
                 s0 = ctx_slices[0][0]
-                self.k_ring[s0].index_copy_(2, ring_cols, all_k)
-                self.v_ring[s0].index_copy_(2, ring_cols, all_v)
-                self.ring_pos[s0].index_copy_(0, ring_cols, ctx_pos)
+                full_decode = (num_reqs == 1 and ctx_idx is None and seq_lens_np[0] > prefill_len_np[0]
+                               and num_tokens == self.block_size)
+                if not (full_decode and self._ctx_graphs and self._replay_context_graph(s0, aux_hidden_states, ctx_pos)):
+                    base = self._slot_bases[s0] if full_decode and self._slot_bases is not None else None
+                    self._write_single_context(s0, aux_hidden_states, ctx_pos, ctx_idx, slot_base=base)
             else:
+                all_k, all_v = self.model.project_context_kv(aux_hidden_states, ctx_pos, token_indices=ctx_idx)
+                ring_cols = self._ring_columns(ctx_pos)
                 cursor = 0
                 for s_slot, c0_e, c1_e in ctx_slices:
                     cnt = c1_e - c0_e

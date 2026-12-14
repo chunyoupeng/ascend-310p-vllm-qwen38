@@ -846,6 +846,9 @@ extern "C" __global__ __aicore__ void full_attn_qkv_rmsnorm_mrope_fp16_kernel(
     uint32_t halfRope = ropeDim >> 1;
     uint32_t qMult = (hasGate != 0U) ? 2U : 1U;
     uint64_t qkvRowStride = static_cast<uint64_t>(qMult * numQHeads + 2U * numKVHeads) * headDim;
+    // Read [Q0,G0,...,Qn,Gn,K,V] in one burst; bound the extra UB to 16 KiB.
+    const bool bulk = rowParallel && hasGate && qkvRowStride <= 4096U;
+    const uint32_t packedDim = bulk ? headsPerRow * headDim : headDim;
 
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::QuePosition::VECIN, 1> inXQ;
@@ -870,12 +873,12 @@ extern "C" __global__ __aicore__ void full_attn_qkv_rmsnorm_mrope_fp16_kernel(
     AscendC::TBuf<AscendC::TPosition::VECCALC> rot0Buf;
     AscendC::TBuf<AscendC::TPosition::VECCALC> rot1Buf;
 
-    pipe.InitBuffer(inXQ, 1, headDim * sizeof(half));
+    pipe.InitBuffer(inXQ, 1, (bulk ? 2U * packedDim : headDim) * sizeof(half));
     pipe.InitBuffer(inCopyQ, 1, headDim * sizeof(half));
     pipe.InitBuffer(inWQ, 1, headDim * sizeof(half));
     pipe.InitBuffer(inCsQ, 1, ropeDim * sizeof(half));
-    pipe.InitBuffer(outQ, 1, headDim * sizeof(half));
-    pipe.InitBuffer(outCopyQ, 1, headDim * sizeof(half));
+    pipe.InitBuffer(outQ, 1, packedDim * sizeof(half));
+    pipe.InitBuffer(outCopyQ, 1, packedDim * sizeof(half));
 
     pipe.InitBuffer(xF32Buf, headDim * sizeof(float));
     pipe.InitBuffer(qwP1Buf, headDim * sizeof(float));
@@ -963,6 +966,40 @@ extern "C" __global__ __aicore__ void full_attn_qkv_rmsnorm_mrope_fp16_kernel(
                 csGm, inCsQ, cs0F32, cs1F32, cs2F32, cosL, sinL,
                 p0, p1, p2, ropeDim, maxPos, isMrope, mropeInterleaved, sec0, sec1, sec2);
 
+            if (bulk) {
+                auto src = inXQ.AllocTensor<half>();
+                AscendC::DataCopy(src, qkvGm[rowBase], 2U * packedDim);
+                inXQ.EnQue(src);
+                src = inXQ.DeQue<half>();
+                auto norm = outQ.AllocTensor<half>();
+                auto copy = outCopyQ.AllocTensor<half>();
+                for (uint32_t h = 0; h < headsPerRow; ++h) {
+                    const bool isQ = h < numQHeads;
+                    const uint32_t off = (isQ ? 2U * h : numQHeads + h) * headDim;
+                    AscendC::DataCopy(copy[h * headDim], src[off + (isQ ? 1U : numKVHeads) * headDim], headDim);
+                    AscendC::Cast(xF32, src[off], AscendC::RoundMode::CAST_NONE, headDim);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    ApplyGemmaRmsNormAndNeoXRopeF32(
+                        xF32, isQ ? qwP1 : kwP1, tmpF32, workL, sumL, scalarL,
+                        cosL, sinL, rot0L, rot1L, headDim, ropeDim, invHeadDim, isQ ? qEps : kEps);
+                    AscendC::Cast(norm[h * headDim], xF32, AscendC::RoundMode::CAST_NONE, headDim);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                inXQ.FreeTensor(src);
+                outQ.EnQue(norm);
+                outCopyQ.EnQue(copy);
+                norm = outQ.DeQue<half>();
+                copy = outCopyQ.DeQue<half>();
+                const uint32_t nq = numQHeads * headDim;
+                const uint32_t nk = numKVHeads * headDim;
+                AscendC::DataCopy(qOutGm[row * nq], norm, nq);
+                AscendC::DataCopy(kOutGm[row * nk], norm[nq], nk);
+                AscendC::DataCopy(gateOutGm[row * nq], copy, nq);
+                AscendC::DataCopy(vOutGm[row * nk], copy[nq], nk);
+                outQ.FreeTensor(norm);
+                outCopyQ.FreeTensor(copy);
+                continue;
+            }
             for (uint32_t localH = 0; localH < headsPerRow; ++localH) {
                 ProcessQkvHeadF32(
                     row, localH, rowBase, numQHeads, numKVHeads, headDim, ropeDim,

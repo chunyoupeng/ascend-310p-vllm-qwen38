@@ -2,6 +2,16 @@
 
 面向 4× Atlas 300I Pro（Ascend 310P3，21.5 GB/卡，Kunpeng-920 ARM64，无硬件 BF16/FP8/Triton/PCIe P2P）的 `Qwen3.8-27B`（64 层稠密混合架构：48 层 GDN + 16 层 Full-Attention + 5 层 DFlash2 块扩散投机）新一代全栈推理优化套件，基于 `quay.io/ascend/vllm-ascend:v0.34.0rc1-310p`（CANN 9.3.0 `bisheng` `dav-m200`）。
 
+## Sprint v4：单请求解码
+
+3 号机同机对照，W8A8 主模型、DFlash2 1+7、FP32 通信归约均不变。短题六条合并 39.77 → 40.60 tok/s，输出文本摘要全部相同；100K 两题合并 28.24 → 38.07 tok/s，步时 120.78 → 93.78 ms。扩大到四个种子、八次长文生成后合计 33.21 tok/s。未稳定达到 60 和 40–50 tok/s，冷预填充未提速。
+
+`QWEN38_DFLASH2_CTX_GRAPH=1`、`QWEN38_DFLASH2_FLAT_RING=1`、`QWEN38_DFLASH2_ID_CAST=1` 优化草稿侧；`QWEN38_SPLIT_KV=1` 在 B1 完整 Q8 图中为长度超过 2048 的上下文选用独立 Split-KV 图。新增开关默认关闭，构建和部署同时启用 Split-KV 时必须保留 `QWEN38_ISOLATE_LONG_PREFILL=1`。长图计算顺序与 ATB 不同，不能承诺逐位相同；多请求和预填充不进入该内核。实测口径、设备时间线、原生因果掩码边界、验收和回滚见 `qwen38_v2/SPRINT_V4.md`。
+
+## Sprint v3 部署基线
+
+LJSAN 四台的 `qwen38-27b-v3-safe` 各自通过 7/7 深度验收。8080 入口使用共享前缀亲和（4096 字节）和长请求加权（16384 字节）。四机实测三组 Agent、87 条客服和两轮 20K + 16 路混跑均正确，混跑客服首响应 P95 为 3.87 秒。长短混跑在单机仍需隔离，未解决底层混批错误。具体测试、未达标项、发布路径和回滚步骤见 `qwen38_v2/EXPERIMENTS.md`。下方 v2 对照表是历史结果。
+
 ## 核心优化架构
 
 1. **Runtime 与 PrefixCache 底座（`patches/register_qwen38_27b_310p.py`、`runtime_27b_310p.py`、`prefix_cache_27b_310p.py`）**
@@ -35,6 +45,36 @@
 | `B=4 T=0.0 (greedy)` | `65.84 Agg` (`153.5 ms`) | `90.97 Agg` (`123.4 ms`) | **`94.51 Agg`** (`119.7 ms`) | **`+43.5%` (`-33.8 ms`)** |
 | `20K-Cold Prefill (T=0.6)` | `29.95 s` / Dec `27.21` | `23.43 s` / Dec `30.04` | **`23.04 s` / Dec `47.09`** | **`-6.91 s TTFT (-23.1%)`** |
 | `20K-Warm Prefill (T=0.6)` | `1.92 s` / Dec `23.37` | **`0.99 s`** / Dec `36.38` | `1.04 s` / Dec **`40.33`** | **`-48.4% TTFT / +72.6% Dec`** |
+
+## Agent 和客服：长前缀复用实验
+
+在 `scripts/vllm_router.py` 上设置 `ROUTER_SHARED_PREFIX_MIN_BYTES=4096`，让新会话在负载（含 `load_bias`）相同的健康节点间优先选择最近开始返回相同长前缀数据的节点。默认 `0` 关闭。会话粘性优先；前缀键只对开头的纯文本 system/developer 消息和工具定义取摘要，并区分模型、`cache_salt` 和 `chat_template_kwargs`。这是选路提示，不传输 KV，也不保证服务器缓存仍在。客户端应为不同会话使用不同的 `X-Session-Id`，同一工具链路保持不变。
+
+四台 LJSAN 上保持原有 27B TP4 `mlp` 服务不变，用两个独立的回环路由比较原版和新策略。下表是固定长度随机版本号隔离冷缓存的单轮合成测试，含首次冷请求。Agent 每会话先检查 `lookup_order` 的函数和参数，再回填工具结果并检查对应取件码。首响应从发请求计到第一个非空正文或工具调用片段，不是纯解码速度。
+
+| 负载 | 首轮有缓存的请求数（原→新） | 首轮平均首响应 | 全批完成时间 |
+| :--- | :--- | :--- | :--- |
+| Agent，9,541 token，串行 6 个双轮会话 | 3/6 → 5/6 | 6.161 → 2.662 s | 47.307 → 25.718 s |
+| 中文客服，6,240 token，串行 6 个新会话 | 3/6 → 5/6 | 3.888 → 1.737 s | 27.647 → 15.159 s |
+| 中文客服，6,240 token，4 并发共 12 个会话 | 8/12 → 8/12 | 2.908 → 2.896 s | 11.948 → 11.919 s |
+
+收益来自少做两次相同前缀的预填充。突发并发会同时预热多台机器，本次没有明显提速。复测时分别对两个路由地址执行下列命令；每次启动会生成新版本号，不需要清服务器缓存。
+
+```bash
+python3 qwen38_v2/tests/bench_agent_support.py --base "$BASE" --case agent --lines 384 --sessions 6
+python3 qwen38_v2/tests/bench_agent_support.py --base "$BASE" --case support --lines 256 --sessions 6
+python3 qwen38_v2/tests/bench_agent_support.py --base "$BASE" --case support --lines 256 --sessions 12 --concurrency 4
+```
+
+推理侧的三项实验独立于路由，均在 `qwen38_v2/scripts/run_qwen38_27b_v034_310p.sh` 默认关闭。`QWEN38_DFLASH2_CTX_VIEWS=1` 用视图截取连续上下文，`QWEN38_PREFIX_COW_DIRECT=1` 对无源目标交集的连续整块直接复制，`QWEN38_MROPE_BULK_STAGE=1` 批量写入纯文本 MRoPE 位置。上表的路由对照未启用这些开关；正式 v3 容器另行显式启用三项，并开启下述长请求隔离。
+
+`tests/test_dflash2_ctx_views_27b.py --device npu:0 --bench` 在 ljsan1 单张 310P3 上测得：仅计算上下文选取和 TP 局部拼接，`Q=8` 下 B=1/2/4/8 的中位耗时分别为 `159.7→159.4`、`414.1→168.1`、`490.2→174.5`、`611.0→167.9 µs`；B=1、Q=4096 截取窗口尾部 2048 行为 `1660.3→882.8 µs`。这些数字不含 GEMM、通信和目标模型验证。另在真卡上对 FP16 K/V、GDN conv、SSM 三种形状校验了单块、连续块、同源分叉和双向交换，开关前后与 CPU 快照结果一致。
+
+## 整模型复测
+
+完整对照、并发错码复现和真卡验证见 `qwen38_v2/EXPERIMENTS.md`。当前 27B 的卷积核只接收每请求首列索引，GDN 递推则保留整行检查点；两者不能共用同一块展平的二维表。构建时需要使用本版 `shm_hccl/shm_hccl_v7.cpp` 和 `qwen38_v2/csrc/dense_attn_27b_ascendc_310p.cpp`。原始 v2 表格不代表本次部署的性能。
+
+复现组合使用 `DFLASH2_W8A8_MODE=mlp`（调用 `deploy_27b_v2_node.sh` 时）或 `QWEN38_DFLASH2_W8A8_MODE=mlp`（直接启动时），以及 `QWEN38_PREFIX_COW_DIRECT=1 QWEN38_DFLASH2_CTX_VIEWS=1 QWEN38_MROPE_BULK_STAGE=1 QWEN38_ISOLATE_LONG_PREFILL=1`。最后一个开关是长短混跑错码的保守规避策略：超过单步 token 预算的长请求独占其所在节点，短请求可能排队；不要仅根据分开跑的 Agent、客服测试判断能否上线。保留默认 7 个草稿、4096 预填充块、16 个请求槽和 65536 元素的通信阈值。只在隔离节点复测，默认部署脚本会替换同名容器。验收脚本 `verify_27b_deep_quality.py` 的生成代码用宿主 Docker 隔离执行，需要本地已有 `quay.io/ascend/vllm-ascend:v0.34.0rc1-310p`，不会自动拉取。
 
 ## 质量与防乱码验证
 

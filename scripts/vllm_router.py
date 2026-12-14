@@ -23,6 +23,8 @@ MAX_ACTIVE_PER_NODE = int(os.environ.get("ROUTER_MAX_ACTIVE_PER_NODE", "12"))
 SESSION_TTL_SECONDS = int(os.environ.get("ROUTER_SESSION_TTL", "7200"))
 MAX_SESSIONS = int(os.environ.get("ROUTER_MAX_SESSIONS", "20000"))
 HEALTH_CHECK_INTERVAL = float(os.environ.get("ROUTER_HEALTH_INTERVAL", "3.0"))
+SHARED_PREFIX_MIN_BYTES = int(os.environ.get("ROUTER_SHARED_PREFIX_MIN_BYTES", "0"))
+LONG_REQUEST_BYTES = int(os.environ.get("ROUTER_LONG_REQUEST_BYTES", "0"))
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -53,10 +55,16 @@ class Backend:
     load_bias: int = 0
     healthy: bool = True
     active_requests: int = 0
+    active_long: int = 0
     total_requests: int = 0
     failed_requests: int = 0
     last_error: str = ""
     last_check_ts: float = field(default_factory=time.time)
+
+    @property
+    def load(self) -> int:
+        # A long prompt can reserve this backend. Size is only a routing hint.
+        return self.active_requests + self.load_bias + self.active_long * (MAX_ACTIVE_PER_NODE - 1)
 
 
 LJSAN1_LOAD_BIAS = int(os.environ.get("ROUTER_LJSAN1_LOAD_BIAS", "1"))
@@ -107,6 +115,7 @@ class SessionStore:
 
 
 SESSION_STORE = SessionStore()
+PREFIX_STORE = SessionStore()
 RR_COUNTER = 0
 
 
@@ -119,23 +128,51 @@ def _normalize_content(content) -> str:
         return str(content)
 
 
-def extract_routing_key(headers: web.BaseRequest.headers, body_bytes: bytes) -> Optional[str]:
+def extract_routing_keys(headers: web.BaseRequest.headers, body_bytes: bytes) -> Tuple[Optional[str], Optional[str]]:
+    header_key = None
     for h in SESSION_HEADERS:
         val = headers.get(h, "").strip()
         if val:
-            return f"hdr:{ hashlib.sha256(val.encode('utf-8', 'ignore')).hexdigest()[:20] }"
+            header_key = f"hdr:{hashlib.sha256(val.encode('utf-8', 'ignore')).hexdigest()[:20]}"
+            break
 
-    if not body_bytes:
-        return None
-
+    check_prefix = 0 < SHARED_PREFIX_MIN_BYTES <= len(body_bytes)
+    if not body_bytes or (header_key and not check_prefix):
+        return header_key, None
     try:
         data = json.loads(body_bytes)
-    except Exception:
-        return None
-
+    except (ValueError, RecursionError):
+        return header_key, None
     if not isinstance(data, dict):
-        return None
+        return header_key, None
 
+    session = header_key or _session_key(data)
+    if not session or not check_prefix:
+        return session, None
+    # Never use a customer's first question as the shared handbook/tool prefix.
+    messages = data.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return session, None
+    system = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") not in ("system", "developer"):
+            break
+        if not isinstance(msg.get("content"), str):
+            return session, None
+        system.append((msg["role"], msg["content"]))
+    tools = data.get("tools")
+    if not system and not tools:
+        return session, None
+    prefix = json.dumps([system, tools], ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+    if len(prefix) < SHARED_PREFIX_MIN_BYTES:
+        return session, None
+    scope = json.dumps([data.get("model"), data.get("cache_salt"), data.get("chat_template_kwargs")])
+    digest = hashlib.sha256(scope.encode())
+    digest.update(prefix)
+    return session, digest.hexdigest()
+
+
+def _session_key(data: dict) -> Optional[str]:
     for field_name in ("session_id", "conversation_id", "prompt_cache_key", "user"):
         val = data.get(field_name)
         if isinstance(val, str) and val.strip():
@@ -180,7 +217,7 @@ def hrw_score(key: str, backend_name: str) -> int:
     return int.from_bytes(digest[:8], "big")
 
 
-def select_backend(routing_key: Optional[str], exclude: set) -> Tuple[Backend, str]:
+def select_backend(routing_key: Optional[str], exclude: set, prefix_key: Optional[str] = None) -> Tuple[Backend, str]:
     global RR_COUNTER
     candidates = [b for b in BACKENDS if b.healthy and b.name not in exclude]
     if not candidates:
@@ -197,24 +234,23 @@ def select_backend(routing_key: Optional[str], exclude: set) -> Tuple[Backend, s
                 if cached_backend.active_requests <= min_active:
                     return cached_backend, "hit"
 
-        # New session or previous backend overloaded/unhealthy:
-        # Pick the least-loaded healthy backend, breaking ties via round-robin so both
-        # sequential and concurrent new sessions spread evenly across all 4 nodes.
+        # A recent successful prefix is only a tie-breaker, never a reason to queue.
+        preferred = PREFIX_STORE.get(prefix_key) if prefix_key else None
         n = len(BACKENDS)
         order = {BACKENDS[(RR_COUNTER + i) % n].name: i for i in range(n)}
         RR_COUNTER = (RR_COUNTER + 1) % n
         chosen = min(
             candidates,
-            key=lambda b: (b.active_requests + b.load_bias, order[b.name]),
+            key=lambda b: (b.load, b.name != preferred, order[b.name]),
         )
         SESSION_STORE.put(routing_key, chosen.name)
-        return chosen, "new"
+        return chosen, "prefix" if chosen.name == preferred else "new"
 
     # No routing key: pick least-loaded backend with round-robin tie-breaking
     RR_COUNTER = (RR_COUNTER + 1) % len(BACKENDS)
     n = len(BACKENDS)
     order = {BACKENDS[(RR_COUNTER + i) % n].name: i for i in range(n)}
-    chosen = min(candidates, key=lambda b: (b.active_requests + b.load_bias, order[b.name]))
+    chosen = min(candidates, key=lambda b: (b.load, order[b.name]))
     return chosen, "least-conn"
 
 
@@ -259,6 +295,7 @@ async def handle_router_status(request: web.Request) -> web.Response:
                     "url": b.url,
                     "healthy": b.healthy,
                     "active_requests": b.active_requests,
+                    "active_long": b.active_long,
                     "load_bias": b.load_bias,
                     "total_requests": b.total_requests,
                     "failed_requests": b.failed_requests,
@@ -278,7 +315,9 @@ async def handle_health(request: web.Request) -> web.Response:
 
 async def handle_proxy(request: web.Request) -> web.StreamResponse:
     body_bytes = await request.read()
-    routing_key = extract_routing_key(request.headers, body_bytes)
+    routing_key, prefix_key = extract_routing_keys(request.headers, body_bytes)
+    long_request = (0 < LONG_REQUEST_BYTES <= len(body_bytes)
+                    and request.path in ("/v1/chat/completions", "/v1/completions", "/v1/responses"))
 
     fwd_headers = {
         k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS
@@ -289,11 +328,12 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
     last_exc: Optional[Exception] = None
 
     for attempt in range(len(BACKENDS)):
-        backend, affinity = select_backend(routing_key, tried)
+        backend, affinity = select_backend(routing_key, tried, prefix_key)
         tried.add(backend.name)
         target_url = f"{backend.url}{request.rel_url}"
 
         backend.active_requests += 1
+        backend.active_long += int(long_request)
         backend.total_requests += 1
         start_ts = time.time()
         stream_resp = None
@@ -322,8 +362,14 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
                 )
                 await stream_resp.prepare(request)
 
+                # SSE clients may close at [DONE] before write_eof. Remember the
+                # backend once it starts producing data, not on headers alone.
+                remember_prefix = prefix_key if upstream_resp.status == 200 else None
                 async for chunk in upstream_resp.content.iter_any():
                     if chunk:
+                        if remember_prefix:
+                            PREFIX_STORE.put(remember_prefix, backend.name)
+                            remember_prefix = None
                         await stream_resp.write(chunk)
 
                 await stream_resp.write_eof()
@@ -361,6 +407,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
             return web.Response(status=499, text="Client closed request")
         finally:
             backend.active_requests = max(0, backend.active_requests - 1)
+            backend.active_long -= int(long_request)
 
     logger.error("All backends failed for %s %s: %s", request.method, request.path, last_exc)
     return web.json_response(

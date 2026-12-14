@@ -596,11 +596,13 @@ static inline void reduce_ptrs_to_dst(
                 p2_all = (const float16_t*)srcs[0] + start_elem;
                 p3_all = (const float16_t*)srcs[1] + start_elem;
             }
-            size_t blk_per_t = (nt > 1) ? (((count + (size_t)nt - 1) / (size_t)nt + 63UL) & ~63UL) : count;
             #pragma omp parallel num_threads(nt) if(nt > 1)
             {
-                int tid = (nt > 1) ? omp_get_thread_num() : 0;
-                size_t ts = (size_t)tid * blk_per_t;
+                // num_threads is a request: nested regions, OMP_DYNAMIC or
+                // OMP_THREAD_LIMIT can shrink the team. Cover the entire tail.
+                const size_t team = (size_t)omp_get_num_threads();
+                const size_t blk_per_t = ((count + team - 1) / team + 63UL) & ~63UL;
+                const size_t ts = (size_t)omp_get_thread_num() * blk_per_t;
                 if (ts < count) {
                     size_t tc = count - ts;
                     if (tc > blk_per_t) tc = blk_per_t;

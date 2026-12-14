@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import json
 import re
+import subprocess
 import sys
 import time
 import urllib.request
@@ -52,6 +53,7 @@ def _http_stream_chat(url: str, payload: dict[str, Any], timeout: int = 240) -> 
     content_chunks: list[str] = []
     reasoning_chunks: list[str] = []
     bad_utf8_chunks = 0
+    finish_reason = None
     usage: dict[str, Any] = {}
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
@@ -67,6 +69,7 @@ def _http_stream_chat(url: str, payload: dict[str, Any], timeout: int = 240) -> 
             choices = obj.get("choices") or []
             if not choices:
                 continue
+            finish_reason = choices[0].get("finish_reason") or finish_reason
             delta = choices[0].get("delta") or {}
             c = delta.get("content") or ""
             r = delta.get("reasoning_content") or delta.get("reasoning") or ""
@@ -80,6 +83,7 @@ def _http_stream_chat(url: str, payload: dict[str, Any], timeout: int = 240) -> 
                 reasoning_chunks.append(r)
     t1 = time.perf_counter()
     return {
+        "finish_reason": finish_reason,
         "content": "".join(content_chunks),
         "reasoning": "".join(reasoning_chunks),
         "ttft_s": (first_tok_t - t0) if first_tok_t is not None else (t1 - t0),
@@ -112,6 +116,27 @@ def _check_text_hygiene(text: str) -> tuple[bool, str]:
 def _extract_python_code(text: str) -> str:
     m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.S | re.I)
     return m.group(1).strip() if m else text.strip()
+
+
+def _check_generated_code(code: str) -> bool:
+    # The answer is untrusted. Never execute it in the client or serving container.
+    harness = """import json, sys
+ns = {}
+exec(sys.stdin.read(), ns, ns)
+fn = ns['merge_intervals']
+print(json.dumps([fn(case) for case in (
+    [[1, 3], [2, 6], [8, 10], [15, 18]], [[1, 4], [4, 5]], [], [[5, 7], [1, 2], [2, 6]]
+)]))
+"""
+    result = subprocess.run([
+        "docker", "run", "--rm", "--pull=never", "-i", "--network=none", "--read-only",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534",
+        "--pids-limit=16", "--memory=128m", "--cpus=1", "--log-driver=none",
+        "--entrypoint=/usr/bin/timeout", "quay.io/ascend/vllm-ascend:v0.34.0rc1-310p",
+        "-k", "1", "5", "python3", "-ISB", "-c", harness,
+    ], input=code, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+       check=True, timeout=25)
+    return json.loads(result.stdout) == [[[1, 6], [8, 10], [15, 18]], [[1, 5]], [], [[1, 7]]]
 
 
 def run_suite(base_url: str, model: str) -> int:
@@ -180,20 +205,22 @@ def run_suite(base_url: str, model: str) -> int:
     exec_ok = False
     exec_err = ""
     try:
-        ns: dict[str, Any] = {}
-        exec(code_str, ns, ns)
-        fn = ns["merge_intervals"]
-        assert fn([[1, 3], [2, 6], [8, 10], [15, 18]]) == [[1, 6], [8, 10], [15, 18]]
-        assert fn([[1, 4], [4, 5]]) == [[1, 5]]
-        assert fn([]) == []
-        assert fn([[5, 7], [1, 2], [2, 6]]) == [[1, 7]]
-        exec_ok = True
-    except Exception as exc:
-        exec_err = f"{type(exc).__name__}: {exc}"
+        if res_code["finish_reason"] != "stop" or not code_str:
+            exec_err = "missing or incomplete code"
+        else:
+            exec_ok = _check_generated_code(code_str)
+            if not exec_ok:
+                exec_err = "incorrect merge_intervals output"
+    except subprocess.CalledProcessError as exc:
+        exec_err = f"sandbox exit={exc.returncode}"
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        exec_err = type(exc).__name__
     record(
         "Python Code Exec (T=0.6)",
         hyg_ok and exec_ok and res_code["bad_utf8_chunks"] == 0,
-        f"exec_ok={exec_ok} ({exec_err or '4/4 assertions'}), {hyg_msg}",
+        f"exec_ok={exec_ok} ({exec_err or '4/4 assertions'}), {hyg_msg}, "
+        f"finish={res_code['finish_reason']}, tokens={res_code['usage'].get('completion_tokens')}, "
+        f"code_chars={len(code_str)}",
     )
 
     # 3. Chinese Tool-Calling & Anti-Refusal Audit (catches GDN in_proj_ba drift!)

@@ -529,6 +529,13 @@ def install_all(*, strict_ops: bool = False, eager: bool = False) -> dict[str, s
     for name, spec in _PLUGIN_REGISTRY.items():
         status[name] = _activate_plugin(spec, eager=eager, strict=strict_ops)
 
+    if os.getenv("QWEN38_SPLIT_KV") == "1":
+        split = _import_peer_module("v4_split_attn")
+        if split is None:
+            raise ModuleNotFoundError("QWEN38_SPLIT_KV=1 requires v4_split_attn.py")
+        split.install(on_module_imported)
+        status["v4_split_attn"] = "ok"
+
     _INSTALLED = True
     _INSTALLED_STATUS = status
     logger.debug("[qwen38_27b_310p] Installed status (eager=%s): %s", eager, status)

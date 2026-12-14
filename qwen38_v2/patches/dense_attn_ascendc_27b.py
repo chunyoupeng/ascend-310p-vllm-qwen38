@@ -45,6 +45,7 @@ Environment flags:
   - ``QWEN38_FUSE_NORM_QUANT=1``
   - ``QWEN38_FUSE_SWIGLU_QUANT=1``
   - ``QWEN38_FUSE_QKV_MROPE=1``
+  - ``QWEN38_MROPE_BULK_STAGE=1`` (opt-in: bulk CPU MRoPE staging for text prompts)
   - ``QWEN38_FUSE_ATTN_OUT_GATE_QUANT=1``
   - ``QWEN38_QUANT_NZ=auto`` (default ``auto``: FRACTAL_NZ INT8 for decode ``T<=64``,
     ND INT8 for prefill ``T>64``; set ``0`` or ``1`` to force ND or NZ)
@@ -1577,6 +1578,65 @@ def _patch_qwen3_next_attention(mod: types.ModuleType | None = None) -> None:
     cls._qwen38_ascendc_patched = True
 
 
+def _patch_mrope_bulk_stage(mod: types.ModuleType) -> None:
+    """Avoid three tensor -> Python list -> list -> NumPy copies on request admission."""
+    cls = getattr(mod, "Ascend310PRopeState", None)
+    orig = getattr(cls, "init_prefill_positions", None)
+    if orig is None or getattr(cls, "_qwen38_bulk_stage", False):
+        return
+
+    import numpy as np
+    import torch
+
+    @functools.wraps(orig)
+    def _bulk_stage(self, req_idx, model, prefill_token_ids, mm_features):
+        if mm_features or not prefill_token_ids or getattr(self, "num_dims", None) != 3:
+            return orig(self, req_idx, model, prefill_token_ids, mm_features)
+
+        staged = getattr(self, "prefill_positions", None)
+        dest = getattr(staged, "np", None)
+        dirty = getattr(staged, "_dirty_indices", None)
+        length = len(prefill_token_ids)
+        start = self.num_dims * int(req_idx)
+        end = start + self.num_dims
+        # Only target the CPU-owned, UVA-backed staging buffer in v0.34.0rc1-310p.
+        if (
+            not getattr(staged, "uva_instead_of_gpu", False)
+            or not isinstance(dirty, set)
+            or not isinstance(dest, np.ndarray)
+            or dest.ndim != 2
+            or dest.dtype != np.int32
+            or not dest.flags.writeable
+            or start < 0
+            or end > dest.shape[0]
+            or length > dest.shape[1]
+        ):
+            return orig(self, req_idx, model, prefill_token_ids, mm_features)
+
+        positions, delta = model.get_mrope_input_positions(prefill_token_ids, mm_features)
+        self.prefill_delta.np[req_idx] = delta
+        if (
+            isinstance(positions, torch.Tensor)
+            and positions.device.type == "cpu"
+            and positions.layout == torch.strided
+            and not positions.is_neg()
+            and positions.shape == (self.num_dims, length)
+            and positions.dtype in (torch.int32, torch.int64)
+        ):
+            src = positions.numpy()
+            # Do not silently truncate values that list-based int32 assignment rejects.
+            if src.dtype == np.int32 or (src.min() >= -(2**31) and src.max() < 2**31):
+                dest[start:end, :length] = src
+                dirty.update(range(start, end))
+                return
+        # Keep the upstream fallback without calling the model twice.
+        for dim in range(self.num_dims):
+            staged.stage_write(start + dim, 0, positions[dim].tolist())
+
+    cls.init_prefill_positions = _bulk_stage
+    cls._qwen38_bulk_stage = True
+
+
 def _patch_qwen3_next_module(mod: types.ModuleType) -> None:
     _patch_qwen3_next_decoder_layer(mod)
     _patch_qwen3_next_attention(mod)
@@ -1618,6 +1678,8 @@ def install_dense_attn_ascendc_27b_patches(eager: bool = False) -> bool:
         return False
 
     _apply_shm_hccl_27b_env_if_enabled()
+    if not _INSTALLED_HOOKS and os.environ.get("QWEN38_MROPE_BULK_STAGE") == "1":
+        _on_module_imported("vllm_ascend._310p.worker.v2.rope", _patch_mrope_bulk_stage)
 
     if not eager:
         if _INSTALLED_HOOKS:
