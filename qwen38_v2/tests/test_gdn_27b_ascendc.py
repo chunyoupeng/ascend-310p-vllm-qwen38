@@ -184,6 +184,7 @@ def ref_rgdr_fp32(
             out_slot = int(ssm_state_indices[tok].item())
             if 0 <= out_slot < state.shape[0]:
                 state[out_slot] = S.to(state.dtype)
+            S = S.to(state.dtype).float()
     return out, state
 
 
@@ -413,6 +414,61 @@ def test_correctness(device: torch.device) -> None:
         print(f"  {desc:22s}: out_cos={cs_o:.7f} max_abs={max_abs(out_fast, out_ref):.5f} | "
               f"state_cos={cs_s:.7f} max_abs={max_abs(st_fast, st_ref):.5f}")
         assert cs_o >= 0.99999 and cs_s >= 0.99999
+
+
+def test_recurrent_split_parity(device: torch.device) -> None:
+    """The next token must not depend on where draft acceptance stopped."""
+    torch.manual_seed(913)
+    q, k = (F.normalize(torch.randn(8, HK, D), dim=-1).half().to(device) for _ in range(2))
+    v = torch.randn(8, HV, D).half().to(device)
+    g = -torch.rand(8, HV).to(device)
+    beta = torch.rand(8, HV).half().to(device)
+    initial = torch.randn(8, HV, D, D).half().to(device)
+    inputs = (q, k, v, g, beta)
+
+    def run(state: torch.Tensor, start: int, end: int, slots: list[int], accepted: int = 1) -> torch.Tensor:
+        return gdn_recurrent_decode_ascendc(
+            *(t[start:end] for t in inputs), state,
+            torch.tensor([0, end - start], device=device, dtype=torch.int32),
+            torch.tensor(slots, device=device, dtype=torch.int32),
+            num_accepted_tokens=torch.tensor([accepted], device=device, dtype=torch.int32),
+        )
+
+    full = initial.clone()
+    expected = run(full, 0, 8, list(range(8)))
+    serial = initial.clone()
+    for i in range(8):
+        out = run(serial, i, i + 1, [0])
+        torch.testing.assert_close(out, expected[i:i + 1], rtol=0, atol=0)
+        torch.testing.assert_close(serial[0], full[i], rtol=0, atol=0)
+
+    # Roll back an already verified suffix, as in a partial acceptance.
+    for accepted in range(1, 8):
+        resumed = full.clone()
+        out = run(resumed, accepted, 8, [accepted - 1] * (8 - accepted))
+        torch.testing.assert_close(out, expected[accepted:], rtol=0, atol=0)
+        torch.testing.assert_close(resumed[accepted - 1], full[7], rtol=0, atol=0)
+        if accepted <= 4:
+            resumed = full.clone()
+            out = run(resumed, accepted, 8, list(range(8 - accepted)), accepted)
+            torch.testing.assert_close(out, expected[accepted:], rtol=0, atol=0)
+    # A short query can resume from a later checkpoint of the prior block.
+    rows = torch.arange(24, dtype=torch.int32, device=device).view(3, 8)
+    batched = initial.repeat(3, 1, 1, 1)
+    serial = batched.clone()
+    actual = gdn_recurrent_decode_ascendc(
+        *inputs, batched, torch.tensor([0, 3, 3, 8], device=device, dtype=torch.int32), rows,
+        num_accepted_tokens=torch.tensor([6, 0, 2], device=device, dtype=torch.int32),
+    )
+    for start, end, base, accepted in [(0, 3, 0, 6), (3, 8, 16, 2)]:
+        for i in range(start, end):
+            src = base + (accepted - 1 if i == start else i - start - 1)
+            dst = base + i - start
+            serial[dst].copy_(serial[src])
+            out = run(serial, i, i + 1, [dst])
+            torch.testing.assert_close(actual[i:i + 1], out, rtol=0, atol=0)
+    torch.testing.assert_close(batched, serial, rtol=0, atol=0)
+    print("  [PASS] GDN Q=8 vs Q=1, ragged rows and partial rollback: exact parity")
 
 
 def test_npugraph_100x(device: torch.device) -> None:
@@ -810,6 +866,7 @@ def main() -> None:
     device = torch.device("npu:0")
     assert get_gdn_27b_lib() is not None, "Failed to load libgdn_27b_ascendc_310p.so!"
     test_correctness(device)
+    test_recurrent_split_parity(device)
     test_npugraph_100x(device)
     test_torch_compile_fullgraph_dynamic(device)
     run_benchmarks(device)

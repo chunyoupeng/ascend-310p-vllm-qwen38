@@ -252,11 +252,11 @@ def get_gdn_27b_lib() -> ctypes.CDLL | None:
         ]
         lib.launch_gdn_post_conv_prep_fp16.restype = rc_t
 
-        lib.launch_gdn_recurrent_decode_fp16.argtypes = [
+        lib.launch_gdn_recurrent_decode_strided_fp16.argtypes = [
             vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
-            u32, u32, u32, u32, u32, u32, u32, f32,
+            u32, u32, u32, u32, u32, u32, u32, u32, f32,
         ]
-        lib.launch_gdn_recurrent_decode_fp16.restype = rc_t
+        lib.launch_gdn_recurrent_decode_strided_fp16.restype = rc_t
 
         lib.launch_gdn_rmsnorm_gated_quant_int8.argtypes = [
             vp, vp, vp, vp, vp, vp, vp,
@@ -487,7 +487,7 @@ def gdn_recurrent_decode_ascendc(
     beta: torch.Tensor,
     state: torch.Tensor,
     cu_seqlens: torch.Tensor,
-    flat_state_indices: torch.Tensor,
+    state_indices: torch.Tensor,
     *,
     num_accepted_tokens: torch.Tensor | None = None,
     valid_tokens: torch.Tensor | None = None,
@@ -505,7 +505,8 @@ def gdn_recurrent_decode_ascendc(
     scale_val = (D ** -0.5) if scale is None else float(scale)
 
     cu_i32 = cu_seqlens if (cu_seqlens.dtype == torch.int32 and cu_seqlens.is_contiguous()) else cu_seqlens.to(torch.int32).contiguous()
-    fs_i32 = flat_state_indices if (flat_state_indices.dtype == torch.int32 and flat_state_indices.is_contiguous()) else flat_state_indices.to(torch.int32).contiguous()
+    fs_i32 = state_indices.to(torch.int32).contiguous()
+    state_row_width = fs_i32.shape[1] if fs_i32.ndim == 2 else 0
     acc_i32 = (
         num_accepted_tokens if (num_accepted_tokens is None or (num_accepted_tokens.dtype == torch.int32 and num_accepted_tokens.is_contiguous()))
         else num_accepted_tokens.to(torch.int32).contiguous()
@@ -519,7 +520,7 @@ def gdn_recurrent_decode_ascendc(
     else:
         assert out.is_contiguous() and out.shape[:3] == (T, Hv, D)
 
-    rc = lib.launch_gdn_recurrent_decode_fp16(
+    rc = lib.launch_gdn_recurrent_decode_strided_fp16(
         _current_npu_stream_ptr(),
         q.data_ptr(),
         k.data_ptr(),
@@ -537,12 +538,13 @@ def gdn_recurrent_decode_ascendc(
         Hk,
         Hv,
         num_state_slots,
+        state_row_width,
         1 if acc_i32 is not None else 0,
         1 if vt_i32 is not None else 0,
         float(scale_val),
     )
     if rc != 0:
-        raise RuntimeError(f"launch_gdn_recurrent_decode_fp16 failed with rc={rc}")
+        raise RuntimeError(f"launch_gdn_recurrent_decode_strided_fp16 failed with rc={rc}")
     return out
 
 
@@ -1313,6 +1315,17 @@ def _pack_ba_zero_copy(b: torch.Tensor, a: torch.Tensor) -> tuple[torch.Tensor, 
     return torch.cat((b.to(torch.float16), a.to(torch.float16)), dim=-1).contiguous(), 0
 
 
+def _pack_state_rows(rows: torch.Tensor, cu: torch.Tensor, total_tokens: int) -> torch.Tensor:
+    """The stock recurrent op expects packed indices, not per-request rows."""
+    if rows.ndim == 1:
+        return rows
+    pos = torch.arange(total_tokens, device=rows.device, dtype=torch.int32)
+    req = (pos[:, None] >= cu[None, 1:-1]).sum(dim=1)
+    col = pos - cu.index_select(0, req)
+    indices = req * rows.shape[1] + col
+    return rows.flatten().index_select(0, indices.clamp_max(rows.numel() - 1))
+
+
 def _get_cached_decode_meta(
     step_cache: dict[Any, Any],
     ssm_state_indices: torch.Tensor,
@@ -1338,10 +1351,11 @@ def _get_cached_decode_meta(
     cu_i32 = cu_seqlens.to(torch.int32).contiguous()
     cidx_i32 = cache_indices.to(torch.int32).contiguous()
     if ssm_state_indices.ndim == 1:
-        flat_state_indices = ssm_state_indices[:total_tokens].to(torch.int32).contiguous()
+        state_indices = ssm_state_indices[:total_tokens].to(torch.int32).contiguous()
     else:
-        num_seqs = int(cu_i32.shape[0]) - 1
-        flat_state_indices = ssm_state_indices[:num_seqs].reshape(-1)[:total_tokens].to(torch.int32).contiguous()
+        # Keep every checkpoint in each row, including those beyond this
+        # round's query length that may be needed for partial acceptance.
+        state_indices = ssm_state_indices[:cu_i32.shape[0] - 1].to(torch.int32).contiguous()
 
     actual_seq_lengths = (cu_i32[1:] - cu_i32[:-1]).contiguous()
     accepted_tokens = None
@@ -1349,9 +1363,64 @@ def _get_cached_decode_meta(
         acc = num_accepted_tokens[: actual_seq_lengths.shape[0]].to(torch.int32).contiguous()
         accepted_tokens = torch.where(actual_seq_lengths > 0, acc, torch.zeros_like(acc)).contiguous()
 
-    res = (cu_i32, cidx_i32, flat_state_indices, actual_seq_lengths, accepted_tokens)
+    res = (cu_i32, cidx_i32, state_indices, actual_seq_lengths, accepted_tokens)
     step_cache[key] = res
     return res
+
+
+def _patch_ragged_spec_recurrent(gdn_mod: types.ModuleType) -> None:
+    """Keep full checkpoint rows in the stock mixed prefill/spec forward path."""
+    from vllm_ascend._310p.ops.fla import gdn_310 as stock
+    from vllm_ascend.utils import enable_sp
+
+    original = stock.npu_recurrent_gated_delta_rule_310
+    if getattr(gdn_mod, "npu_recurrent_gated_delta_rule_310", None) is not original:
+        return
+
+    @functools.wraps(original)
+    def recurrent(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor | None,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        ssm_state_indices: torch.Tensor,
+        num_accepted_tokens: torch.Tensor | None = None,
+        use_qk_l2norm_in_kernel: bool = True,
+    ) -> torch.Tensor:
+        # The vendor kernel returns early when the *previous* acceptance exceeds
+        # this step's row length. Compacting the table loses that checkpoint.
+        rows = cu_seqlens.shape[0] - 1
+        tokens = v.shape[1]
+        if (
+            num_accepted_tokens is None or g is None
+            or cu_seqlens.ndim != 1 or num_accepted_tokens.shape != (rows,)
+            or ssm_state_indices.shape != (rows, GDN_MAX_SPEC_Q)
+            or not 0 < tokens < rows * GDN_MAX_SPEC_Q
+            or q.shape != (1, tokens, 4, 128) or k.shape != q.shape
+            or v.shape != (1, tokens, 12, 128) or g.shape != v.shape[:-1] or beta.shape != g.shape
+            or state.shape[1:] != (12, 128, 128) or state.dtype != torch.float16 or not state.is_contiguous()
+            or state.device.type != "npu" or enable_sp() or stock._EXTRA_CTX.capturing
+            or torch.compiler.is_compiling() or state.device.index != torch.npu.current_device()
+            or any(x.device != state.device for x in (q, k, v, g, beta, cu_seqlens, ssm_state_indices, num_accepted_tokens))
+            or state.data_ptr() % 32 != 0
+        ):
+            return original(q, k, v, g, beta, state, cu_seqlens, ssm_state_indices,
+                            num_accepted_tokens, use_qk_l2norm_in_kernel)
+
+        if use_qk_l2norm_in_kernel:
+            q, k = stock.l2norm_310p(q), stock.l2norm_310p(k)
+        return gdn_recurrent_decode_ascendc(
+            q.squeeze(0).half().contiguous(), k.squeeze(0).half().contiguous(),
+            v.squeeze(0).half().contiguous(), g.squeeze(0).float().contiguous(),
+            beta.squeeze(0).half().contiguous(), state, cu_seqlens, ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+        ).unsqueeze(0)
+
+    # The attention module imports the helper by name; leave the global op alone.
+    gdn_mod.npu_recurrent_gated_delta_rule_310 = recurrent
 
 
 def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
@@ -1379,6 +1448,8 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
     gdn_active = _GDN_ACTIVE
     use_fused_conv = _USE_FUSED_CONV
     use_custom_rgdr = _USE_CUSTOM_RGDR
+    if gdn_active and use_custom_rgdr:
+        _patch_ragged_spec_recurrent(gdn_mod)
 
     @functools.wraps(orig_forward_core)
     def _forward_core_ascendc(
@@ -1521,7 +1592,8 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
                 co = torch.ops._C_ascend.npu_recurrent_gated_delta_rule_310(
                     query=q_in, key=k_in, value=v_in, g=g_in, gk=None, beta=beta_in,
                     state=ssm_state, actual_seq_lengths=asl_i32,
-                    ssm_state_indices=fs_i32, num_accepted_tokens=acc_i32,
+                    ssm_state_indices=_pack_state_rows(fs_i32, cu_i32, num_actual_tokens),
+                    num_accepted_tokens=acc_i32,
                     scale_value=head_dim ** -0.5,
                 )
                 core_attn_out[:num_actual_tokens] = co
@@ -1598,7 +1670,7 @@ def _patch_310p_gdn_module(gdn_mod: types.ModuleType) -> None:
                 co = torch.ops._C_ascend.npu_recurrent_gated_delta_rule_310(
                     query=q_in, key=k_in, value=v_in, g=g_in, gk=None, beta=beta_in,
                     state=ssm_state, actual_seq_lengths=asl_i32,
-                    ssm_state_indices=fs_i32, num_accepted_tokens=None,
+                    ssm_state_indices=fs_i32.reshape(-1)[:num_decodes], num_accepted_tokens=None,
                     scale_value=head_dim ** -0.5,
                 )
                 core_attn_out[:num_decodes] = co

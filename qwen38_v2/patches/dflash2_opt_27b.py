@@ -293,6 +293,27 @@ def _build_linear_310p():
     return _LinearOpt310P
 
 
+def _load_dflash2_config(model_dir: Path) -> dict:
+    """Read native and Speculators layouts without executing checkpoint code."""
+    with (model_dir / "config.json").open() as f:
+        cfg = json.load(f)
+    if cfg.get("speculators_model_type") == "dflash2":
+        target = cfg["speculators_config"]["verifier"]["name_or_path"]
+        if target != "Qwen/Qwen3.8-27B" or cfg.get("sample_from_anchor", False):
+            raise ValueError(f"Unsupported DFlash2 verifier or anchor policy: {target}")
+        dc = {key: cfg[key] for key in (
+            "block_size", "mask_token_id", "conv_kernel_size", "conv_group_size",
+            "selector_rank", "selector_top_k",
+        )}
+        dc["target_layer_ids"] = cfg["aux_hidden_state_layer_ids"]
+        cfg = {**cfg["transformer_layer_config"], "vocab_size": cfg["draft_vocab_size"], "dflash_config": dc}
+    if "dflash_config" not in cfg:
+        raise ValueError(f"Not a DFlash2 checkpoint: {model_dir}")
+    if cfg["dflash_config"]["block_size"] != 8:
+        raise ValueError("310P DFlash2 requires an 8-token block (7 draft tokens)")
+    return cfg
+
+
 class DFlash2ModelOpt310P:
     """5-layer DFlash2 block-diffusion model + CandidateSelector with Ascend C++ fusion."""
 
@@ -330,8 +351,7 @@ class DFlash2ModelOpt310P:
             use_ascendc = os.getenv("QWEN38_DFLASH2_ASCENDC", "1").strip().lower() not in ("0", "false", "no", "off")
         self.asc_lib = get_dflash2_ascendc_lib() if use_ascendc else None
 
-        with open(self.model_dir / "config.json", "r") as f:
-            self.config = json.load(f)
+        self.config = _load_dflash2_config(self.model_dir)
         dc = self.config["dflash_config"]
 
         self.hidden_size = int(self.config["hidden_size"])
@@ -761,7 +781,11 @@ class DFlash2ModelOpt310P:
             q = _npu_rms_norm(q.contiguous().view(b * q_len, self.num_q_heads, self.head_dim), lyr.q_norm_w, self.rms_norm_eps).view(b, q_len, self.num_q_heads, self.head_dim)
             k_q = _npu_rms_norm(k_q.contiguous().view(b * q_len, self.num_kv_heads, self.head_dim), lyr.k_norm_w, self.rms_norm_eps).view(b, q_len, self.num_kv_heads, self.head_dim)
             v_q = v_q.contiguous().view(b, q_len, self.num_kv_heads, self.head_dim)
-            q, k_q = torch_npu.npu_apply_rotary_pos_emb(q, k_q, q_cos, q_sin, rotary_mode="half")
+            if self.head_dim in (64, 128):
+                q, k_q = torch_npu.npu_apply_rotary_pos_emb(q, k_q, q_cos, q_sin, rotary_mode="half")
+            else:
+                q = _apply_rope_neox(q, q_cos, q_sin)
+                k_q = _apply_rope_neox(k_q, q_cos, q_sin)
             q_g = q.view(b, q_len, self.num_kv_heads, self.gqa_group, self.head_dim).permute(0, 2, 3, 1, 4).reshape(b, self.num_kv_heads, self.gqa_group * q_len, self.head_dim) * self.scaling
             k_ctx = k_ctx_all[:, i]
             v_ctx = v_ctx_all[:, i]
@@ -885,26 +909,29 @@ class DFlash2Speculator310P:
         self._runner_ref: Any = None
         self._slot_req_id: list[str | None] = [None] * self.max_slots
 
-        self._graphs_contig: dict[int, dict[str, Any]] = {}
+        self._graphs_contig: dict[tuple[int, int], dict[str, Any]] = {}
         self._graphs_indexed: dict[int, dict[str, Any]] = {}
         self._graph_sizes = [b for b in (1, 2, 4, 8) if b <= self.max_slots]
 
         # Read config early for metadata sizing before load_model
-        with open(Path(self.model_dir) / "config.json", "r") as f:
-            cfg = json.load(f)
+        cfg = _load_dflash2_config(Path(self.model_dir))
         dc = cfg["dflash_config"]
         self.block_size = int(dc["block_size"])
         self.num_spec_tokens = self.block_size - 1
+        if vllm_config.speculative_config.num_speculative_tokens != self.num_spec_tokens:
+            raise ValueError("DFlash2 checkpoint block size does not match num_speculative_tokens")
         self.W = int(cfg.get("sliding_window", 2048))
         self.K = int(dc["selector_top_k"])
         self.target_layer_ids = [int(x) for x in dc["target_layer_ids"]]
         self.aux_hidden_state_layers = tuple(x + 1 for x in self.target_layer_ids)
 
-        # Per-req-slot SparseDraftProbs NPU buffers (indexed by req_idx in 0..max_slots-1)
-        self._slot_cand_ids = torch.zeros((self.max_slots, self.num_spec_tokens, self.K), dtype=torch.int32, device=device)
-        self._slot_draft_probs = torch.zeros((self.max_slots, self.num_spec_tokens, self.K), dtype=torch.float32, device=device)
-        self._slot_draft_tokens = torch.full((self.max_slots, self.num_spec_tokens), -1, dtype=torch.int32, device=device)
-        self._slot_is_prob = torch.zeros((self.max_slots,), dtype=torch.int32, device=device)
+        # Include the invalid bonus row so verification can consume contiguous
+        # slots by view. Each token/mask row is a full 32-byte DMA block.
+        shape = (self.max_slots, self.block_size)
+        self._slot_cand_ids = torch.zeros((*shape, self.K), dtype=torch.int32, device=device)
+        self._slot_draft_probs = torch.zeros((*shape, self.K), dtype=torch.float32, device=device)
+        self._slot_draft_tokens = torch.full(shape, -1, dtype=torch.int32, device=device)
+        self._slot_is_prob = torch.zeros(shape, dtype=torch.int32, device=device)
 
         self._ctx_start_cpu = np.zeros(self.max_slots, dtype=np.int32)
         self._meta_cpu = torch.zeros((2, self.max_slots), dtype=torch.int64, pin_memory=True)
@@ -996,8 +1023,12 @@ class DFlash2Speculator310P:
         Q = self.block_size
         graph_pool = torch.npu.graph_pool_handle()
 
-        for B in sorted(self._graph_sizes, reverse=True):
-            # 1. Zero-copy contiguous graph (slots == [0..B-1]) — ZERO 42-84MB KV copy!
+        layouts = [(b, 0) for b in sorted(self._graph_sizes, reverse=True)]
+        # MRv2 allocates from the end of its free list on an idle worker.
+        if self.max_slots > 1:
+            layouts.append((1, self.max_slots - 1))
+        for B, first_slot in layouts:
+            # Capture a view of the ring instead of gathering the full KV window.
             q_ids_c = torch.full((B, Q), self.model.mask_token_id, dtype=torch.int64, device=self.device)
             q_pos_c = torch.arange(Q, dtype=torch.int32, device=self.device).unsqueeze(0).expand(B, Q).contiguous()
             ap_c = torch.full((B, 1), Q, dtype=torch.int32, device=self.device)
@@ -1005,9 +1036,9 @@ class DFlash2Speculator310P:
             at_c = torch.zeros((B,), dtype=torch.int64, device=self.device)
 
             def _run_contig():
-                k_ctx = self.k_ring[:B]
-                v_ctx = self.v_ring[:B]
-                rpos = self.ring_pos[:B]
+                k_ctx = self.k_ring[first_slot:first_slot + B]
+                v_ctx = self.v_ring[first_slot:first_slot + B]
+                rpos = self.ring_pos[first_slot:first_slot + B]
                 valid = (rpos >= cs_c) & (rpos < ap_c) & (rpos >= (ap_c - self.W))
                 mask_ctx = torch.where(valid, 0.0, -1e4).to(torch.float16).view(B, 1, 1, self.W)
                 sh = self.model.forward_blocks(q_ids_c, q_pos_c, k_ctx, v_ctx, mask_ctx)
@@ -1021,7 +1052,7 @@ class DFlash2Speculator310P:
                 with torch.npu.graph(g, pool=graph_pool):
                     c_out, s_out = _run_contig()
                 torch.npu.synchronize()
-                self._graphs_contig[B] = {
+                self._graphs_contig[B, first_slot] = {
                     "graph": g, "q_ids": q_ids_c, "q_pos": q_pos_c,
                     "anchor_pos": ap_c, "ctx_start": cs_c, "anchor_tok": at_c,
                     "cand_ids": c_out, "scores": s_out,
@@ -1030,6 +1061,8 @@ class DFlash2Speculator310P:
                 logger.warning("[DFlash2-Opt-310P] Contiguous graph capture failed for B=%d: %s", B, exc)
                 torch.npu.synchronize()
 
+            if first_slot:
+                continue
             # 2. General index_select graph (for arbitrary non-contiguous slots)
             slots_i = torch.arange(B, dtype=torch.int64, device=self.device)
             q_ids_i = torch.full((B, Q), self.model.mask_token_id, dtype=torch.int64, device=self.device)
@@ -1093,15 +1126,20 @@ class DFlash2Speculator310P:
         # Fast path: uniform full-spec decode batch (99% of decode steps)
         counts = np.diff(cu_np)
         if num_rows == num_reqs * width and np.all(counts == width):
-            idx_gpu = input_batch.idx_mapping[:num_reqs].to(torch.int64)
-            c_ids = torch.zeros((num_reqs, width, K), dtype=torch.int32, device=self.device)
-            c_probs = torch.zeros((num_reqs, width, K), dtype=torch.float32, device=self.device)
-            d_toks = torch.full((num_reqs, width), -1, dtype=torch.int32, device=self.device)
-            valid = torch.zeros((num_reqs, width), dtype=torch.int32, device=self.device)
-            c_ids[:, :S, :] = self._slot_cand_ids.index_select(0, idx_gpu)
-            c_probs[:, :S, :] = self._slot_draft_probs.index_select(0, idx_gpu)
-            d_toks[:, :S] = self._slot_draft_tokens.index_select(0, idx_gpu)
-            valid[:, :S] = self._slot_is_prob.index_select(0, idx_gpu).unsqueeze(1).expand(num_reqs, S)
+            first = int(idx_map_np[0])
+            if all(int(idx_map_np[i]) == first + i for i in range(1, num_reqs)):
+                # Read on the sampling stream before propose overwrites these slots.
+                slots = slice(first, first + num_reqs)
+                c_ids = self._slot_cand_ids[slots]
+                c_probs = self._slot_draft_probs[slots]
+                d_toks = self._slot_draft_tokens[slots]
+                valid = self._slot_is_prob[slots]
+            else:
+                idx_gpu = input_batch.idx_mapping[:num_reqs].to(torch.int64)
+                c_ids = self._slot_cand_ids.index_select(0, idx_gpu)
+                c_probs = self._slot_draft_probs.index_select(0, idx_gpu)
+                d_toks = self._slot_draft_tokens.index_select(0, idx_gpu)
+                valid = self._slot_is_prob.index_select(0, idx_gpu)
             return SparseDraftProbs(
                 cand_ids=c_ids.view(num_rows, K),
                 cand_probs=c_probs.view(num_rows, K),
@@ -1122,8 +1160,20 @@ class DFlash2Speculator310P:
                 c_ids[s0 : s0 + n_draft] = self._slot_cand_ids[r_idx, :n_draft]
                 c_probs[s0 : s0 + n_draft] = self._slot_draft_probs[r_idx, :n_draft]
                 d_toks[s0 : s0 + n_draft] = self._slot_draft_tokens[r_idx, :n_draft]
-                valid[s0 : s0 + n_draft] = self._slot_is_prob[r_idx]
+                valid[s0 : s0 + n_draft] = self._slot_is_prob[r_idx, :n_draft]
         return SparseDraftProbs(c_ids, c_probs, d_toks, valid)
+
+    def _store_sparse_draft_probs(
+        self, indices: Any, cand_ids: Any, draft_probs: Any, draft_tokens: Any, is_prob: Any,
+    ) -> None:
+        from torch.nn.functional import pad
+
+        # Never write a 7-int slice on 310P: a rounded DMA can clobber its neighbor.
+        valid = is_prob[:, None].expand(-1, self.num_spec_tokens)
+        self._slot_cand_ids.index_copy_(0, indices, pad(cand_ids, (0, 0, 0, 1)))
+        self._slot_draft_probs.index_copy_(0, indices, pad(draft_probs, (0, 0, 0, 1)))
+        self._slot_draft_tokens.index_copy_(0, indices, pad(draft_tokens, (0, 1), value=-1))
+        self._slot_is_prob.index_copy_(0, indices, pad(valid, (0, 1)))
 
     def _walk_selector_path_npu(
         self,
@@ -1131,6 +1181,7 @@ class DFlash2Speculator310P:
         scores: Any,       # [B, S, K, K] float32
         idx_mapping_np: np.ndarray,
         sampler: Any | None,
+        chunked: np.ndarray,
     ) -> tuple[Any, Any, Any]:
         import torch
 
@@ -1154,7 +1205,7 @@ class DFlash2Speculator310P:
             inv_t = np.where(temps >= _SAMPLING_EPS, 1.0 / np.maximum(temps, _SAMPLING_EPS), 0.0).astype(np.float32)
             u_walk = np.zeros((B, S), dtype=np.float32)
             for b in range(B):
-                if float(temps[b]) >= _SAMPLING_EPS and b < len(rngs):
+                if not chunked[b] and float(temps[b]) >= _SAMPLING_EPS and b < len(rngs):
                     u_walk[b, :] = rngs[b].random(S, dtype=np.float64).astype(np.float32)
             flt_meta = np.concatenate((inv_t, top_ps, u_walk.reshape(-1)))
             tk_gpu = ring.copy_i32(slot, top_ks)
@@ -1273,16 +1324,6 @@ class DFlash2Speculator310P:
             if c1 > c0_eff:
                 ctx_slices.append((r_idx, c0_eff, c1))
 
-        # Upload slots & ctx_start in ONE pinned async H2D copy
-        for i in range(num_reqs):
-            r_idx = int(idx_mapping_np[i])
-            self._meta_cpu[0, i] = r_idx
-            self._meta_cpu[1, i] = int(self._ctx_start_cpu[r_idx])
-        copy_n = ((num_reqs + 3) // 4) * 4
-        self._meta_gpu[:, :copy_n].copy_(self._meta_cpu[:, :copy_n], non_blocking=True)
-        slots_t = self._meta_gpu[0, :num_reqs]
-        ctx_start_t = self._meta_gpu[1, :num_reqs].to(torch.int32).unsqueeze(1)
-
         # 2. Project context KV in one fused GEMM & write into ring buffer
         if ctx_slices:
             if len(ctx_slices) == 1 and ctx_slices[0][1] == 0 and ctx_slices[0][2] == num_tokens:
@@ -1311,6 +1352,28 @@ class DFlash2Speculator310P:
                     self.ring_pos[s_slot].index_copy_(0, cols_s, ctx_pos[cursor : cursor + cnt].contiguous())
                     cursor += cnt
 
+        # Keep the last window of context above, but never draft on a step
+        # that cannot emit a token. The next scheduled chunk is still prompt.
+        chunked = seq_lens_np < prefill_len_np
+        if chunked.all():
+            commit = _ASYNC_DFLASH2_COMMIT.get()
+            if commit is not None:
+                _ASYNC_DFLASH2_COMMIT.set(None)
+                commit()
+            dt_buf = getattr(self.req_states, "draft_tokens", None)
+            return torch.zeros((num_reqs, self.num_spec_tokens), device=self.device,
+                               dtype=dt_buf.dtype if dt_buf is not None else torch.int64)
+
+        # Upload slots & ctx_start in ONE pinned async H2D copy
+        for i in range(num_reqs):
+            r_idx = int(idx_mapping_np[i])
+            self._meta_cpu[0, i] = r_idx
+            self._meta_cpu[1, i] = int(self._ctx_start_cpu[r_idx])
+        copy_n = ((num_reqs + 3) // 4) * 4
+        self._meta_gpu[:, :copy_n].copy_(self._meta_cpu[:, :copy_n], non_blocking=True)
+        slots_t = self._meta_gpu[0, :num_reqs]
+        ctx_start_t = self._meta_gpu[1, :num_reqs].to(torch.int32).unsqueeze(1)
+
         # 3. Compute anchor positions & next token IDs 100% on NPU (ZERO host sync!)
         q_start_gpu = input_batch.query_start_loc[: num_reqs + 1].to(torch.int64)
         nr_i64 = num_rejected[:num_reqs].to(torch.int64)
@@ -1328,12 +1391,9 @@ class DFlash2Speculator310P:
         q_ids[:, 0] = next_tok_i64
 
         # 4. Launch 5-layer DFlash2 + lm_head + CandidateSelector (ZERO-COPY ACLGraph, ZERO sync!)
-        is_contig = all(int(idx_mapping_np[i]) == i for i in range(num_reqs))
-        cand_ids = None
-        scores = None
-
-        if is_contig and num_reqs in self._graphs_contig:
-            entry = self._graphs_contig[num_reqs]
+        first_slot = int(idx_mapping_np[0])
+        entry = self._graphs_contig.get((num_reqs, first_slot))
+        if entry is not None and all(int(idx_mapping_np[i]) == first_slot + i for i in range(1, num_reqs)):
             entry["q_ids"].copy_(q_ids)
             entry["q_pos"].copy_(q_pos)
             entry["anchor_pos"].copy_(anchor_pos.unsqueeze(1))
@@ -1380,14 +1440,11 @@ class DFlash2Speculator310P:
         # 5. Single-launch Ascend C++ 7-step bigram path walk (zero D2H sync!)
         eff_sampler = sampler if sampler is not None else self._sampler_ref
         draft_tokens, draft_probs, is_prob = self._walk_selector_path_npu(
-            cand_ids, scores, idx_mapping_np, eff_sampler
+            cand_ids, scores, idx_mapping_np, eff_sampler, chunked
         )
 
-        # 6. Persist per-slot SparseDraftProbs on NPU (index_copy_ avoids 32B narrow-slice DMA spill!)
-        self._slot_cand_ids.index_copy_(0, idx_i64, cand_ids)
-        self._slot_draft_probs.index_copy_(0, idx_i64, draft_probs)
-        self._slot_draft_tokens.index_copy_(0, idx_i64, draft_tokens)
-        self._slot_is_prob.index_copy_(0, idx_i64, is_prob)
+        if self.enable_prob_draft:
+            self._store_sparse_draft_probs(idx_i64, cand_ids, draft_probs, draft_tokens, is_prob)
 
         # 7. PR #23211: Flush deferred CPU postprocess_sampled NOW while NPU executes DFlash2!
         commit = _ASYNC_DFLASH2_COMMIT.get()
@@ -1419,7 +1476,7 @@ def _resolve_dflash2_model_dir(vllm_config: Any | None = None) -> str | None:
                 try:
                     with open(cfg_path, "r") as f:
                         cfg = json.load(f)
-                    if "dflash_config" in cfg:
+                    if "dflash_config" in cfg or cfg.get("speculators_model_type") == "dflash2":
                         return cand
                 except Exception:
                     pass

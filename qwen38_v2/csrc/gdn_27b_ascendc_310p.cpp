@@ -16,7 +16,7 @@
 //                                               SiLU + single-burst conv_state write-back +
 //                                               Q/K FP32 L2Norm + V copy + parallel burst GDN gating
 //     2. launch_gdn_post_conv_prep_fp16       : standalone post-conv L2Norm(Q,K) + V copy + GDN gating
-//     3. launch_gdn_recurrent_decode_fp16     : 8-core UB-resident multi-step Recurrent Gated Delta Rule
+//     3. launch_gdn_recurrent_decode_strided_fp16 : 8-core UB-resident multi-step Recurrent Gated Delta Rule
 //                                               (1x Brcb + srcBlkStride=0 MulAddDst, double-buffered MTE3,
 //                                               burst metadata/g/beta, exact ssm_state_indices rollback +
 //                                               validTokens zero-tail!)
@@ -1189,6 +1189,7 @@ extern "C" __global__ __aicore__ void gdn_recurrent_decode_fp16_kernel(
     uint32_t numKHeads,
     uint32_t numVHeads,
     uint32_t numStateSlots,
+    uint32_t stateRowWidth,
     uint32_t hasAccepted,
     uint32_t useValidMask,
     float scale) {
@@ -1220,7 +1221,7 @@ extern "C" __global__ __aicore__ void gdn_recurrent_decode_fp16_kernel(
     stateGm.SetGlobalBuffer((__gm__ half*)statePtr,
                             static_cast<uint64_t>(numStateSlots) * numVHeads * RGDR_D * RGDR_D);
     cuSeqGm.SetGlobalBuffer((__gm__ int32_t*)cuSeqlensPtr, numReqs + 1U);
-    ssmIdxGm.SetGlobalBuffer((__gm__ int32_t*)ssmStateIdxPtr, numTokens);
+    ssmIdxGm.SetGlobalBuffer((__gm__ int32_t*)ssmStateIdxPtr, stateRowWidth ? numReqs * stateRowWidth : numTokens);
     if (hasAccepted != 0U) {
         numAccGm.SetGlobalBuffer((__gm__ int32_t*)numAcceptedPtr, numReqs);
     }
@@ -1342,17 +1343,22 @@ extern "C" __global__ __aicore__ void gdn_recurrent_decode_fp16_kernel(
             burstG = false;
             burstB = false;
             if (seqLen > 0 && seqStart >= 0 && seqEnd <= static_cast<int32_t>(numTokens) &&
-                seqLen <= static_cast<int32_t>(GDN_MAX_SPEC_Q)) {
-                int32_t initTokIdx = seqStart;
+                seqLen <= static_cast<int32_t>(GDN_MAX_SPEC_Q) &&
+                (stateRowWidth == 0U || static_cast<uint32_t>(seqLen) <= stateRowWidth)) {
+                // Query tokens are packed, but speculative state rows have a fixed
+                // width. The previous acceptance can exceed this round's length.
+                const int32_t rowStart = stateRowWidth ? static_cast<int32_t>(reqIdx * stateRowWidth) : seqStart;
+                const int32_t rowLen = stateRowWidth ? static_cast<int32_t>(stateRowWidth) : seqLen;
+                int32_t initTokIdx = rowStart;
                 if (hasAccepted != 0U) {
                     int32_t acc = numAccGm.GetValue(reqIdx);
                     if (acc < 1) acc = 1;
-                    if (acc > seqLen) acc = seqLen;
-                    initTokIdx = seqStart + acc - 1;
+                    if (acc > rowLen) acc = rowLen;
+                    initTokIdx = rowStart + acc - 1;
                 }
                 initSlot = ssmIdxGm.GetValue(initTokIdx);
                 for (uint32_t s = 0; s < static_cast<uint32_t>(seqLen); ++s) {
-                    outSlotArr[s] = ssmIdxGm.GetValue(seqStart + static_cast<int32_t>(s));
+                    outSlotArr[s] = ssmIdxGm.GetValue(rowStart + static_cast<int32_t>(s));
                 }
                 uint64_t gbBase = static_cast<uint64_t>(seqStart) * numVHeads;
                 uint32_t gbSpan = static_cast<uint32_t>(seqLen) * numVHeads;
@@ -1507,8 +1513,10 @@ extern "C" __global__ __aicore__ void gdn_recurrent_decode_fp16_kernel(
                     needWrite = false;
                 }
             }
-            if (needWrite) {
-                uint32_t bufId = s & 1U;
+            const bool carry = s + 1U < uLen &&
+                (useValidMask == 0U || seqStart + static_cast<int32_t>(s + 1U) < validTokens);
+            const uint32_t bufId = s & 1U;
+            if (needWrite || carry) {
                 if (bufInFlight[bufId]) {
                     if (bufId == 0U) {
                         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
@@ -1518,6 +1526,8 @@ extern "C" __global__ __aicore__ void gdn_recurrent_decode_fp16_kernel(
                     bufInFlight[bufId] = false;
                 }
                 AscendC::Cast(stateOutF16[bufId], stateF32, AscendC::RoundMode::CAST_NONE, RGDR_TILE_ELEMS);
+            }
+            if (needWrite) {
                 uint64_t outStateOff = ((static_cast<uint64_t>(outSlot) * numVHeads + hv) * RGDR_D + v0) * RGDR_D;
                 if (bufId == 0U) {
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
@@ -1546,6 +1556,12 @@ extern "C" __global__ __aicore__ void gdn_recurrent_decode_fp16_kernel(
             AscendC::PipeBarrier<PIPE_V>();
 
             AscendC::Cast(attnOutAll[s * RGDR_VTILE], attnF32, AscendC::RoundMode::CAST_NONE, RGDR_VTILE);
+            // Match a fresh decode step: y uses the unrounded state, but the next
+            // token consumes the FP16 checkpoint. Reuse its UB copy, not GM.
+            if (carry) {
+                AscendC::Cast(stateF32, stateOutF16[bufId], AscendC::RoundMode::CAST_NONE, RGDR_TILE_ELEMS);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
         }
 
         // Write all uLen attnOut slices in ONE strided MTE3 burst (overlaps next task's MTE2!)
@@ -1595,7 +1611,7 @@ extern "C" __global__ __aicore__ void gdn_recurrent_decode_fp16_kernel(
     }
 }
 
-extern "C" int launch_gdn_recurrent_decode_fp16(
+extern "C" int launch_gdn_recurrent_decode_strided_fp16(
     void* stream,
     void* q,
     void* k,
@@ -1613,6 +1629,7 @@ extern "C" int launch_gdn_recurrent_decode_fp16(
     uint32_t num_k_heads,
     uint32_t num_v_heads,
     uint32_t num_state_slots,
+    uint32_t state_row_width,
     uint32_t has_accepted,
     uint32_t use_valid_mask,
     float scale) {
@@ -1639,6 +1656,7 @@ extern "C" int launch_gdn_recurrent_decode_fp16(
         num_k_heads,
         num_v_heads,
         num_state_slots,
+        state_row_width,
         has_accepted,
         use_valid_mask,
         scale);

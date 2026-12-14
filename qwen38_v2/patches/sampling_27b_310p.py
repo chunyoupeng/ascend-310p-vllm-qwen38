@@ -459,11 +459,12 @@ def _draw_uniforms_cpu_batch(
     width: int,
     *,
     need_sample: bool,
+    chunked: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     u_acc = np.zeros((num_reqs, width), dtype=np.float32)
     u_samp = np.zeros((num_reqs, width), dtype=np.float32) if need_sample else None
     for b in range(num_reqs):
-        if float(temps[b]) < _SAMPLING_EPS:
+        if chunked[b] or float(temps[b]) < _SAMPLING_EPS:
             continue
         rng = rngs[b]
         acc_vals = rng.random(width, dtype=np.float64)
@@ -709,7 +710,10 @@ def _patch_rejection_sampler_310p_fix(mod: types.ModuleType) -> None:
             temps_b = temperature_np[idx_np]
             rngs = [_get_req_cpu_rng(self.sampler, int(idx_np[b])) for b in range(num_reqs)]
             width = self.num_speculative_steps + 1
-            u_acc, u_samp = _draw_uniforms_cpu_batch(rngs, temps_b, num_reqs, width, need_sample=True)
+            chunked = input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]
+            u_acc, u_samp = _draw_uniforms_cpu_batch(
+                rngs, temps_b, num_reqs, width, need_sample=True, chunked=chunked
+            )
             assert u_samp is not None
 
             sp_cids = draft_logits.cand_ids.detach().to("cpu").numpy()
@@ -991,6 +995,11 @@ def _patch_sharded_sample_27b_310p(mod: types.ModuleType) -> None:
 
         has_spec = input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
         num_spec_steps = int(self.rejection_sampler.num_speculative_steps) if has_spec else 0
+        chunked_np = (input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]).astype(np.int32)
+        if not has_spec and chunked_np.all():
+            # No visible token in this step. Skip the vocabulary projection and TP gather.
+            skipped = torch.full((num_reqs, 1), -1, dtype=torch.int32, device=hidden_states.device)
+            return _build_sampler_return_npu_non_spec(self, skipped, input_batch, idx_mapping_np, num_reqs)
         tp_size = int(get_tensor_model_parallel_world_size())
         tp_rank = int(get_tensor_model_parallel_rank())
 
@@ -1037,7 +1046,6 @@ def _patch_sharded_sample_27b_310p(mod: types.ModuleType) -> None:
         if not any_random and ascendc_lib is not None and device.type == "npu" and tp_size <= 8 and (not has_spec or can_use_packed_dev):
             ring = _get_staging_ring(device)
             slot = ring.acquire_slot()
-            chunked_np = (input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]).astype(np.int32)
             int_meta_np = np.concatenate((
                 cu_num_logits_np.astype(np.int32, copy=False),
                 np.ones(num_reqs, dtype=np.int32),
@@ -1122,12 +1130,11 @@ def _patch_sharded_sample_27b_310p(mod: types.ModuleType) -> None:
             if tp_size * k_eff <= 2048:
                 ring = _get_staging_ring(device)
                 slot = ring.acquire_slot()
-                chunked_np = (input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]).astype(np.int32)
                 all_norm_ks_np = np.where((top_ks > 0) & (top_ks < vocab_size), top_ks, vocab_size).astype(np.int32)
                 int_meta_np = np.concatenate((cu_num_logits_np.astype(np.int32, copy=False), all_norm_ks_np, chunked_np))
                 inv_temp_r1 = np.where(temps >= _SAMPLING_EPS, 1.0 / np.maximum(temps, _SAMPLING_EPS), 0.0).astype(np.float32)
                 log_min_p_r1 = np.where(min_ps > 0.0, np.log(np.maximum(min_ps, 1e-30)), -1e30).astype(np.float32)
-                u_acc, u_samp = _draw_uniforms_cpu_batch(rngs, temps, num_reqs, width, need_sample=True)
+                u_acc, u_samp = _draw_uniforms_cpu_batch(rngs, temps, num_reqs, width, need_sample=True, chunked=chunked_np)
                 assert u_samp is not None
                 flt_meta_np = np.concatenate((
                     inv_temp_r1, top_ps.astype(np.float32, copy=False), log_min_p_r1,
@@ -1208,12 +1215,15 @@ def _patch_sharded_sample_27b_310p(mod: types.ModuleType) -> None:
             seeds_set = getattr(sampler, "_seeds_set", None)
             any_seeded = seeds_set is not None and bool(np.any(seeds_set[idx_mapping_np]))
             exp_noise = torch.empty(scaled.shape, dtype=torch.float32, device=device)
-            if not any_seeded:
+            if not any_seeded and not chunked_np.any():
                 exp_noise.exponential_(generator=_get_rank_npu_generator(device, tp_rank))
             else:
                 for b in range(num_reqs):
                     s0, s1 = int(cu_num_logits_np[b]), int(cu_num_logits_np[b + 1])
                     if s1 <= s0:
+                        continue
+                    if chunked_np[b]:
+                        exp_noise[s0:s1].fill_(1.0)
                         continue
                     r_slot = int(idx_mapping_np[b])
                     g = _get_req_rank_npu_generator(sampler, r_slot, device, tp_rank) if bool(seeds_set[r_slot]) else _get_rank_npu_generator(device, tp_rank)
@@ -1307,9 +1317,8 @@ def _patch_sharded_sample_27b_310p(mod: types.ModuleType) -> None:
                 gathered = gathered.contiguous()
 
             is_greedy_np = (temps < _SAMPLING_EPS).astype(np.int32)
-            chunked_np = (input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]).astype(np.int32)
             int_meta_np = np.concatenate((cu_num_logits_np.astype(np.int32, copy=False), is_greedy_np, chunked_np))
-            u_acc, u_samp = _draw_uniforms_cpu_batch(rngs, temps, num_reqs, width, need_sample=True)
+            u_acc, u_samp = _draw_uniforms_cpu_batch(rngs, temps, num_reqs, width, need_sample=True, chunked=chunked_np)
             assert u_samp is not None
             flt_meta_np = np.concatenate((u_acc.reshape(-1), u_samp.reshape(-1)))
             int_meta_gpu = ring_r2.copy_i32(slot_r2, int_meta_np)
@@ -1365,12 +1374,11 @@ def _patch_sharded_sample_27b_310p(mod: types.ModuleType) -> None:
                 if not gathered_stats.is_contiguous():
                     gathered_stats = gathered_stats.contiguous()
 
-                chunked_np = (input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]).astype(np.int32)
                 all_norm_ks_np = np.where((top_ks > 0) & (top_ks < vocab_size), top_ks, vocab_size).astype(np.int32)
                 int_meta_np = np.concatenate((cu_num_logits_np.astype(np.int32, copy=False), all_norm_ks_np, chunked_np))
                 inv_temp_r2a = np.where(temps >= _SAMPLING_EPS, 1.0 / np.maximum(temps, _SAMPLING_EPS), 0.0).astype(np.float32)
                 log_min_p_r2a = np.where(min_ps > 0.0, np.log(np.maximum(min_ps, 1e-30)), -1e30).astype(np.float32)
-                u_acc, u_samp = _draw_uniforms_cpu_batch(rngs, temps, num_reqs, width, need_sample=True)
+                u_acc, u_samp = _draw_uniforms_cpu_batch(rngs, temps, num_reqs, width, need_sample=True, chunked=chunked_np)
                 assert u_samp is not None
                 flt_meta_np = np.concatenate((
                     inv_temp_r2a, top_ps.astype(np.float32, copy=False), log_min_p_r2a,
