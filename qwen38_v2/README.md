@@ -2,6 +2,10 @@
 
 面向 4× Atlas 300I Pro（Ascend 310P3，21.5 GB/卡，Kunpeng-920 ARM64，无硬件 BF16/FP8/Triton/PCIe P2P）的 `Qwen3.8-27B`（64 层稠密混合架构：48 层 GDN + 16 层 Full-Attention + 5 层 DFlash2 块扩散投机）新一代全栈推理优化套件，基于 `quay.io/ascend/vllm-ascend:v0.34.0rc1-310p`（CANN 9.3.0 `bisheng` `dav-m200`）。
 
+## Sprint v6：交接与续跑
+
+先看 `qwen38_v2/HANDOFF_V6.md`，实测数据和限制见 `qwen38_v2/SPRINT_V6.md`。首轮跨机实验完成，第二轮在冷启动期间中止，未上线。不要用下方默认部署命令覆盖现有实验或回退容器。
+
 ## Sprint v5：长前缀草稿历史和 Q8 投影（实验，默认关闭）
 
 3 号机重跑 v4 同一文档和四个种子，组合版 100K 八条串行解码 33.21 → 41.38 tok/s，其中七条热请求 31.83 → 40.55 tok/s。四条仍低于 40，不是逐请求下限；短题六条 40.60 → 41.26 tok/s。未切换正式路由。

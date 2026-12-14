@@ -152,6 +152,11 @@ if [[ "${QWEN38_V5_MM}" == 1 ]]; then
   fi
 fi
 
+if [[ -n "${QWEN38_V6_DOWN_LIB:-}" && ( "${QWEN38_V5_MM}" != 1 || "${QWEN38_V6_DOWN_LIB}" != /* || ! -f "${QWEN38_V6_DOWN_LIB}" ) ]]; then
+  echo "QWEN38_V6_DOWN_LIB requires V5 MM and an absolute path to libv6_mm.so" >&2
+  exit 1
+fi
+
 if [[ -n "${QWEN38_DFLASH2_ASCENDC_LIB:-}" && ( "${QWEN38_DFLASH2_ASCENDC_LIB}" != /* || ! -f "${QWEN38_DFLASH2_ASCENDC_LIB}" ) ]]; then
   echo "Missing DFlash2 sampling library: ${QWEN38_DFLASH2_ASCENDC_LIB}" >&2
   exit 1
@@ -239,6 +244,8 @@ else
 fi
 
 EXTRA_ENV=()
+[ -n "${QWEN38_V6_DOWN_LIB:-}" ] && EXTRA_ENV+=(-e "QWEN38_V6_DOWN_LIB=${QWEN38_V6_DOWN_LIB}")
+[ -n "${SHM_HCCL_Q8_EARLY_TEAM:-}" ] && EXTRA_ENV+=(-e "SHM_HCCL_Q8_EARLY_TEAM=${SHM_HCCL_Q8_EARLY_TEAM}")
 [ -n "${QWEN38_DFLASH2_ASCENDC_LIB:-}" ] && EXTRA_ENV+=(-e "QWEN38_DFLASH2_ASCENDC_LIB=${QWEN38_DFLASH2_ASCENDC_LIB}")
 [ -n "${SHM_HCCL_PART_REDUCE}" ] && EXTRA_ENV+=(-e "SHM_HCCL_PART_REDUCE=${SHM_HCCL_PART_REDUCE}")
 [ -n "${SHM_HCCL_OMP_MIN_ELEMS}" ] && EXTRA_ENV+=(-e "SHM_HCCL_OMP_MIN_ELEMS=${SHM_HCCL_OMP_MIN_ELEMS}")
