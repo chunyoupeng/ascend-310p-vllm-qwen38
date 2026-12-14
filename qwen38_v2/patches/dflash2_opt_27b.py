@@ -81,6 +81,7 @@ _ASYNC_DFLASH2_COMMIT: ContextVar[Callable[[], None] | None] = ContextVar(
     default=None,
 )
 _SAMPLING_EPS = 1e-5
+_DRAFT_PREFIX = None
 
 
 # ---------------------------------------------------------------------------
@@ -953,6 +954,7 @@ class DFlash2Speculator310P:
         self._last_num_rejected_cpu: Any = None
         self._sampler_ref: Any = None
         self._runner_ref: Any = None
+        self._draft_snapshot = None
         self._slot_req_id: list[str | None] = [None] * self.max_slots
 
         self._graphs_contig: dict[tuple[int, int], dict[str, Any]] = {}
@@ -1017,6 +1019,7 @@ class DFlash2Speculator310P:
         L = self.model.num_layers
         H_kv = self.model.num_kv_heads
         D = self.model.head_dim
+        self._draft_snapshot = None
         self.k_ring = torch.zeros((self.max_slots, L, H_kv, self.W, D), dtype=torch.float16, device=self.device)
         self.v_ring = torch.zeros((self.max_slots, L, H_kv, self.W, D), dtype=torch.float16, device=self.device)
         self.ring_pos = torch.full((self.max_slots, self.W), -1, dtype=torch.int32, device=self.device)
@@ -1047,14 +1050,15 @@ class DFlash2Speculator310P:
         return None
 
     def add_request(self, req_index: int) -> None:
-        del req_index
-        return None
+        if _DRAFT_PREFIX is not None:
+            self._slot_req_id[req_index] = None  # force clear even for a reused request ID
 
     def update_max_model_len(self, max_model_len: int) -> None:
         del max_model_len
         return None
 
     def reset_state(self) -> None:
+        self._draft_snapshot = None
         if self.ring_pos is not None:
             self.ring_pos.fill_(-1)
         self._ctx_start_cpu.fill(0)
@@ -1461,6 +1465,7 @@ class DFlash2Speculator310P:
         seq_lens_np = input_batch.seq_lens_np[:num_reqs]
         prefill_len_np = input_batch.prefill_len_np[:num_reqs]
         req_ids = getattr(input_batch, "req_ids", None)
+        ticket = getattr(input_batch, "_draft_ticket", None) if _DRAFT_PREFIX is not None else None
         for i in range(num_reqs):
             r_idx = int(idx_mapping_np[i])
             c0 = int(q_start_np[i])
@@ -1475,6 +1480,8 @@ class DFlash2Speculator310P:
                 self._ctx_start_cpu[r_idx] = init_pos
                 self._slot_is_prob[r_idx] = 0
                 self._slot_req_id[r_idx] = rid
+                if ticket is not None:
+                    _DRAFT_PREFIX.transfer(self, input_batch, ticket, save=False)
 
             prompt_len = int(prefill_len_np[i])
             if end_pos < prompt_len - self.W:
@@ -1512,6 +1519,8 @@ class DFlash2Speculator310P:
                     self.v_ring[s_slot].index_copy_(2, cols_s, all_v[:, :, cursor : cursor + cnt, :].contiguous())
                     self.ring_pos[s_slot].index_copy_(0, cols_s, ctx_pos[cursor : cursor + cnt].contiguous())
                     cursor += cnt
+            if ticket is not None:
+                _DRAFT_PREFIX.transfer(self, input_batch, ticket, save=True)
 
         # Keep the last window of context above, but never draft on a step
         # that cannot emit a token. The next scheduled chunk is still prompt.
@@ -1703,6 +1712,13 @@ def _patch_model_runner_dflash2_310p(mod: types.ModuleType) -> None:
                 self.speculator = DFlash2Speculator310P(
                     self.vllm_config, self.device, self.req_states, model_dir=dflash_dir
                 )
+            if _DRAFT_PREFIX is not None:
+                # Ascend's parent factory creates the speculator first, then
+                # NPUModelRunner310V2 replaces its request table. Only the
+                # final CPU-owned table receives admissions and token IDs.
+                if self.speculator.max_slots != self.req_states.max_num_reqs:
+                    raise RuntimeError("DFlash prefix history: request table size changed")
+                self.speculator.req_states = self.req_states
             self.speculator._sampler_ref = getattr(self, "sampler", None)
             self.use_aux_hidden_state_outputs = False
             logger.info("[dflash2_opt_27b] Wired DFlash2Speculator310P (%s) into NPUModelRunner310V2.", dflash_dir)
@@ -1803,13 +1819,18 @@ def _patch_model_runner_dflash2_310p(mod: types.ModuleType) -> None:
 
 def install_dflash2_opt_27b_patches(eager: bool = False) -> dict[str, str]:
     """Install Qwen3.8-27B optimized DFlash2 patches lazily (safe for sitecustomize.py)."""
-    global _INSTALLED
+    global _INSTALLED, _DRAFT_PREFIX
     if _INSTALLED and not eager:
         return {"dflash2_opt_27b": "already_installed"}
 
     if os.getenv("QWEN38_DFLASH2_OPT", "1").strip().lower() in ("0", "false", "no", "off"):
         _INSTALLED = True
         return {"dflash2_opt_27b": "disabled"}
+
+    if os.getenv("QWEN38_DFLASH2_PREFIX_HISTORY") == "1":
+        peer = f"{__package__}.draft_prefix_27b" if __package__ else "draft_prefix_27b"
+        _DRAFT_PREFIX = importlib.import_module(peer)
+        _DRAFT_PREFIX.install(_on_module_imported)
 
     _on_module_imported("vllm_ascend.worker.v2.spec_decode", _patch_init_speculator_dflash2_310p)
     _on_module_imported("vllm_ascend._310p.worker.v2.model_runner", _patch_model_runner_dflash2_310p)

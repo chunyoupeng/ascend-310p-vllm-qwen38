@@ -23,7 +23,8 @@ IMAGE="${IMAGE:-quay.io/ascend/vllm-ascend:v0.34.0rc1-310p}"
 
 EXPERIMENT_ENV=""
 for flag in QWEN38_PREFIX_COW_DIRECT QWEN38_DFLASH2_CTX_VIEWS QWEN38_MROPE_BULK_STAGE \
-            QWEN38_ISOLATE_LONG_PREFILL QWEN38_DFLASH2_CTX_GRAPH QWEN38_DFLASH2_FLAT_RING QWEN38_DFLASH2_ID_CAST QWEN38_SPLIT_KV; do
+            QWEN38_ISOLATE_LONG_PREFILL QWEN38_DFLASH2_CTX_GRAPH QWEN38_DFLASH2_FLAT_RING QWEN38_DFLASH2_ID_CAST \
+            QWEN38_SPLIT_KV QWEN38_V5_MM QWEN38_DFLASH2_PREFIX_HISTORY QWEN38_DFLASH2_PREFIX_CHAIN; do
   case "${!flag:-0}" in
     0|1) EXPERIMENT_ENV+=" ${flag}=${!flag:-0}" ;;
     *) echo "${flag} must be 0 or 1" >&2; exit 1 ;;
@@ -62,7 +63,7 @@ CACHE_CMD=""
 if [ "${CLEAR_CACHE}" = "1" ]; then
   CACHE_CMD="rm -rf /home/models/.vllm_cache/torch_compile_cache && "
 fi
-ssh "${HOST}" "docker run --rm -v /home/models:/home/models ${IMAGE} bash -c '${CACHE_CMD}QWEN38_SPLIT_KV=${QWEN38_SPLIT_KV:-0} bash ${REMOTE_WORK}/csrc/build_all_27b_310p.sh'"
+ssh "${HOST}" "docker run --rm -v /home/models:/home/models ${IMAGE} bash -c '${CACHE_CMD}QWEN38_SPLIT_KV=${QWEN38_SPLIT_KV:-0} QWEN38_V5_MM=${QWEN38_V5_MM:-0} bash ${REMOTE_WORK}/csrc/build_all_27b_310p.sh'"
 
 if [ "${NO_START}" = "1" ]; then
   echo "=== [3/4] --no-start set; build complete on ${HOST} ==="

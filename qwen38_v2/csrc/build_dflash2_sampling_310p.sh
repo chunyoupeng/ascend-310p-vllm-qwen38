@@ -9,6 +9,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${SCRIPT_DIR}/dflash2_sampling_ascendc_310p.cpp"
 OUT="${SCRIPT_DIR}/libdflash2_sampling_ascendc_310p.so"
+BLOCK_VERIFY="${QWEN38_V6_BLOCK_VERIFY:-0}"
+case "${BLOCK_VERIFY}" in
+    0) ;;
+    1) OUT="${SCRIPT_DIR}/libv6_block_verify.so" ;;
+    *) echo "QWEN38_V6_BLOCK_VERIFY must be 0 or 1" >&2; exit 1 ;;
+esac
 
 CANN_HOME="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}"
 if [[ ! -d "${CANN_HOME}" ]]; then
@@ -30,6 +36,7 @@ echo "[build_dflash2_sampling_310p] Using bisheng=${BISHENG} CANN=${CANN_HOME}"
 echo "[build_dflash2_sampling_310p] Compiling ${SRC} -> ${OUT} ..."
 
 "${BISHENG}" -xcce -std=c++17 --cce-aicore-arch=dav-m200 -O2 -fPIC -shared \
+    -DQWEN38_V6_BLOCK_VERIFY="${BLOCK_VERIFY}" \
     -I"${TIKCFW}" \
     -I"${TIKCFW}/impl" \
     -I"${TIKCFW}/interface" \

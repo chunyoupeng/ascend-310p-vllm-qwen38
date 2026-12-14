@@ -190,9 +190,11 @@ typedef struct {
     int fp16_reduce;
     int pinned_d2h;
     int pair_overlap;
+    int q8_early_team;
     int large_overlap;   // 1 = 2-half sync-DMA + OpenMP overlap into local pinned H2D!
     int max_omp_threads;
     int stats_mode;
+    uint64_t q8_early_calls;
     uint64_t ar_calls;
     uint64_t ar_bytes;
     uint64_t ar_d2h_ns;
@@ -206,6 +208,11 @@ typedef struct {
     uint64_t ag_bytes;
     uint64_t ag_tot_ns;
 } ShmComm;
+
+// Read after stream synchronization to verify actual dispatch, not just config.
+uint64_t shm_q8_early_count(const ShmComm *comm) {
+    return __atomic_load_n(&comm->q8_early_calls, __ATOMIC_RELAXED);
+}
 
 static inline uint64_t mono_ns() {
     struct timespec ts;
@@ -292,6 +299,18 @@ static void warn_capture_unsupported(const char *fn, size_t bytes) {
     fflush(stderr);
 }
 
+// Opt-in only on the replicated TP4 NEON path; no extra shared state.
+static bool q8_early_enabled(const ShmComm *comm) {
+#if defined(__aarch64__)
+    const char *early = getenv("SHM_HCCL_Q8_EARLY_TEAM");
+    return early && !strcmp(early, "1") && comm->world_size == 4 &&
+        !comm->part_reduce && !comm->fp16_reduce && comm->max_omp_threads > 1 &&
+        (comm->omp_min_elems <= 40960 || comm->omp_max_elems <= 40960);
+#else
+    return false;
+#endif
+}
+
 ShmComm* shm_comm_init(const char *name, int world_size, int rank, int create_fresh) {
     if (world_size <= 0 || world_size > MAX_RANKS || rank < 0 || rank >= world_size) {
         return NULL;
@@ -347,6 +366,11 @@ ShmComm* shm_comm_init(const char *name, int world_size, int rank, int create_fr
     if (max_t < 1) max_t = 1;
     if (max_t > 11) max_t = 11;  // leave 1 core out of 12 for DMA worker!
     comm->max_omp_threads = max_t;
+
+    comm->q8_early_team = q8_early_enabled(comm);
+    if (rank == 0 && comm->q8_early_team) {
+        fprintf(stderr, "[shm_hccl_v7] Q8 early team enabled (wait includes OMP launch until primary ready)\n");
+    }
 
     aclrtGetCurrentContext(&comm->acl_ctx);
     if (aclrtMallocHost(&comm->host_bounce, comm->bounce_size) == 0 && comm->host_bounce != NULL) {
@@ -557,6 +581,13 @@ static inline void reduce_finish_fp16_from_f32(
 }
 #endif
 
+// Stack-local for the duration of one synchronous OMP region.
+struct TeamArrival {
+    RankSync *sync;
+    uint64_t step;
+    uint64_t *primary_ready_ns;
+};
+
 static inline void reduce_ptrs_to_dst(
     uint8_t * __restrict__ dst_ptr,
     const uint8_t * const * __restrict__ srcs,
@@ -569,7 +600,8 @@ static inline void reduce_ptrs_to_dst(
     int fp16_reduce,
     int max_threads,
     size_t omp_min_elems = 65536UL,
-    size_t omp_max_elems = 262144UL
+    size_t omp_max_elems = 262144UL,
+    const TeamArrival *arrival = nullptr
 ) {
     if (start_elem >= end_elem) return;
     size_t count = end_elem - start_elem;
@@ -598,6 +630,14 @@ static inline void reduce_ptrs_to_dst(
             }
             #pragma omp parallel num_threads(nt) if(nt > 1)
             {
+                // Overlap team startup with peer D2H. Every worker (including
+                // the primary in a shrunk team) acquires ALL remote slots before
+                // even prefetching. The implicit join still precedes H2D.
+                if (arrival) {
+                    wait_arrive(arrival->sync, world_size, rank, arrival->step);
+                    if (arrival->primary_ready_ns && omp_get_thread_num() == 0)
+                        *arrival->primary_ready_ns = mono_ns();
+                }
                 // num_threads is a request: nested regions, OMP_DYNAMIC or
                 // OMP_THREAD_LIMIT can shrink the team. Cover the entire tail.
                 const size_t team = (size_t)omp_get_num_threads();
@@ -910,8 +950,16 @@ static inline void do_ring_all_reduce(
     }
 #endif
 
-    wait_arrive(reg->rank_sync, ws, rank, step);
-    if (track) t2 = mono_ns();
+    // D2H was published *before* the fork: no peer needs a worker to run
+    // in order to make progress. Keep one arrive_seq and one step per AR.
+    const bool early = comm->q8_early_team && chunk_elems == 40960 && dtype == 0 && op == 0;
+    TeamArrival arrival{reg->rank_sync, step, track ? &t2 : nullptr};
+    if (early) {
+        __atomic_add_fetch(&comm->q8_early_calls, 1, __ATOMIC_RELAXED);
+    } else {
+        wait_arrive(reg->rank_sync, ws, rank, step);
+        if (track) t2 = mono_ns();
+    }
 
     if (comm->part_reduce && ws > 1 && chunk_bytes >= comm->part_reduce_min_bytes) {
         size_t el_sz = dtype_size(dtype);
@@ -939,7 +987,8 @@ static inline void do_ring_all_reduce(
         return;
     }
 
-    reduce_ptrs_to_dst((uint8_t*)comm->host_bounce, srcs, ws, rank, 0, chunk_elems, dtype, op, comm->fp16_reduce, comm->max_omp_threads, comm->omp_min_elems, comm->omp_max_elems);
+    reduce_ptrs_to_dst((uint8_t*)comm->host_bounce, srcs, ws, rank, 0, chunk_elems, dtype, op, comm->fp16_reduce, comm->max_omp_threads, comm->omp_min_elems, comm->omp_max_elems,
+                       early ? &arrival : nullptr);
     if (track) t3 = mono_ns();
     aclrtMemcpy(out_dev_ptr, chunk_bytes, comm->host_bounce, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
     if (track) {

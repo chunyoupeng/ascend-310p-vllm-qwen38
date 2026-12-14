@@ -1205,6 +1205,13 @@ def _patch_w8a8_dynamic_linear(mod: types.ModuleType | None = None) -> None:
     QuantizedActivation = _QUANT_ACT_CLS
     key = _QWEN38_INT8_PERTOKEN_KEY
     orig_apply = cls.apply
+    use_v5_mm = os.getenv('QWEN38_V5_MM') == '1'
+    if use_v5_mm:
+        if __package__:
+            from . import v5_mm
+        else:
+            import v5_mm
+        v5_mm.install(_on_module_imported)
 
     @functools.wraps(orig_apply)
     def _patched_apply(
@@ -1232,14 +1239,22 @@ def _patch_w8a8_dynamic_linear(mod: types.ModuleType | None = None) -> None:
                 need_unsqz = True
                 quantized_x = quantized_x.squeeze(dim=1)
                 pertoken_scale = pertoken_scale.squeeze(dim=1)
-            output = torch_npu.npu_quant_matmul(
-                quantized_x,
-                layer.weight.data,
-                layer.weight_scale,
-                pertoken_scale=pertoken_scale,
-                bias=bias,
-                output_dtype=out_dtype,
-            )
+            if (use_v5_mm and bias is None and out_dtype == torch.float16
+                    and quantized_x.ndim == 2 and layer.weight.ndim == 2
+                    and layer.weight.shape[1] != 3584):
+                # Runtime shapes/layout checked inside opaque op, never on SymInt rows.
+                output = torch.ops.vllm.qwen38_v5_mm(
+                    quantized_x, layer.weight.data, layer.weight_scale, pertoken_scale,
+                )
+            else:
+                output = torch_npu.npu_quant_matmul(
+                    quantized_x,
+                    layer.weight.data,
+                    layer.weight_scale,
+                    pertoken_scale=pertoken_scale,
+                    bias=bias,
+                    output_dtype=out_dtype,
+                )
             if need_unsqz:
                 output = output.unsqueeze(dim=1)
             if len(x.orig_shape) > 2:

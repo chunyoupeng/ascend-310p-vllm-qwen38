@@ -1248,12 +1248,41 @@ extern "C" __global__ __aicore__ void dflash2_sampling_topk_reject_310p_kernel(
         uint32_t loopEnd = (hasSpec != 0U) ? end : (start + 1U);
         if (loopEnd > numRows) loopEnd = numRows;
         int32_t fallbackFirstTok = 0;
+#if QWEN38_V6_BLOCK_VERIFY
+        // Decide before any acceptance decisions. Partial or stale probability
+        // slots must take the original path for the entire block.
+        bool blockVerify = tpSize == 4U && numReqs == 1U && numRows == 8U &&
+            start == 0U && end == 8U && width == 8U && isChunked == 0 &&
+            !isGreedy && useTopPProbe == 0U && reqTopK == 20U && kEff == 20U &&
+            sparseEnabled && sparseK == 16U;
+        for (uint32_t i = 0U; blockVerify && i < 7U; ++i) {
+            int32_t d = sampledInputsGm.GetValue(i + 1U);
+            if (d < 0 || !sparseValidGm.GetValue(i) || sparseDraftToksGm.GetValue(i) != d) {
+                blockVerify = false;
+                break;
+            }
+            blockVerify = false;
+            for (uint32_t c = i * sparseK; c < (i + 1U) * sparseK; ++c) {
+                if (sparseCandIdsGm.GetValue(c) == d && sparseCandProbsGm.GetValue(c) > 0.0f) {
+                    blockVerify = true;
+                    break;
+                }
+            }
+        }
+        float survival = 1.0f;
+        uint32_t stop = 0U;
+        int32_t correction = -1;
+#endif
 
         for (uint32_t row = start; row < loopEnd; ++row) {
             const bool isBonus = (hasSpec == 0U) || (row + 1U >= end);
             uint32_t pos = row - start;
             if (pos >= width) pos = width - 1U;
             const uint32_t uIdx = b * width + pos;
+#if QWEN38_V6_BLOCK_VERIFY
+            if (blockVerify && isBonus && survival < 1.0f &&
+                floatMetaGm.GetValue(uAccBase + uIdx) >= survival) break;
+#endif
 
             uint32_t rPtr[MAX_TP_SIZE];
             float rVal[MAX_TP_SIZE];
@@ -1508,6 +1537,15 @@ extern "C" __global__ __aicore__ void dflash2_sampling_topk_reject_310p_kernel(
 
                 bool doAccept = useSparseRow ? ((qDraft > 0.0f) && (uAcc * qDraft < pDraft))
                                              : (uAcc < pDraft);
+#if QWEN38_V6_BLOCK_VERIFY
+                // Block verification (Sun et al.): w' = min(1, w*p(d)/q(d)).
+                // With w' == 1 a longer prefix is certain; skip this residual.
+                if (blockVerify && survival * pDraft >= qDraft) {
+                    survival = 1.0f;
+                    continue;
+                }
+                if (blockVerify) doAccept = false;
+#endif
                 if (doAccept) {
                     sampledOutGm.SetValue(b * width + accepted, draftTok);
                     if (writePacked) packedDevGm.SetValue(b * width + accepted, draftTok);
@@ -1525,11 +1563,28 @@ extern "C" __global__ __aicore__ void dflash2_sampling_topk_reject_310p_kernel(
                         for (uint32_t c = 0U; c < sparseK; ++c) {
                             if (sIds[c] == tid) qAtT += sProbs[c];
                         }
+#if QWEN38_V6_BLOCK_VERIFY
+                        float rv = survival * probsBuf.GetValue(i) - qAtT;
+#else
                         float rv = probsBuf.GetValue(i) - qAtT;
+#endif
                         if (rv < 0.0f) rv = 0.0f;
                         resBuf.SetValue(i, rv);
                         resTotal += rv;
                     }
+#if QWEN38_V6_BLOCK_VERIFY
+                    // Retain the deepest successful stop. Given no longer stop,
+                    // this one has probability R/(1-w+R), R = sum [w*p-q]+.
+                    if (blockVerify) {
+                        if (survival == 1.0f || uAcc * ((1.0f - survival) + resTotal) < resTotal) {
+                            stop = pos;
+                            correction = SampleDiscreteWeightedUB(idsBuf, resBuf, count, resTotal, uSamp);
+                        }
+                        survival = (survival * pDraft) / qDraft;
+                        if (survival == 0.0f) break;
+                        continue;
+                    }
+#endif
                     if (resTotal > 1e-12f) {
                         chosen = SampleDiscreteWeightedUB(idsBuf, resBuf, count, resTotal, uSamp);
                     } else {
@@ -1547,12 +1602,29 @@ extern "C" __global__ __aicore__ void dflash2_sampling_topk_reject_310p_kernel(
 
             // Bonus or non-spec sample.
             int32_t chosen = SampleDiscreteFromUB(idsBuf, probsBuf, count, -1, uSamp);
+#if QWEN38_V6_BLOCK_VERIFY
+            if (blockVerify) {
+                stop = pos;
+                correction = chosen;
+                break;
+            }
+#endif
             sampledOutGm.SetValue(b * width + accepted, chosen);
             if (writePacked) packedDevGm.SetValue(b * width + accepted, chosen);
             accepted += 1U;
             break;
         }
 
+#if QWEN38_V6_BLOCK_VERIFY
+        if (blockVerify) {
+            for (uint32_t i = 0U; i <= stop; ++i) {
+                int32_t tok = i < stop ? sampledInputsGm.GetValue(i + 1U) : correction;
+                sampledOutGm.SetValue(i, tok);
+                if (writePacked) packedDevGm.SetValue(i, tok);
+            }
+            accepted = stop + 1U;
+        }
+#endif
         if (accepted == 0U) {
             sampledOutGm.SetValue(b * width, fallbackFirstTok);
             if (writePacked) packedDevGm.SetValue(b * width, fallbackFirstTok);

@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import random
+import re
 import time
 import urllib.request
 
@@ -38,6 +39,12 @@ def counters(base: str) -> dict[str, float]:
         stats[key] = sum(values)
     if stats['num_requests_running'] or stats['num_requests_waiting']:
         raise ValueError('backend is not idle')
+    for line in lines:
+        if line.startswith('vllm:spec_decode_num_accepted_tokens_per_pos_total{'):
+            pos = re.search(r'position="(\d+)"', line)
+            if pos:
+                key = f'pos_{pos[1]}'
+                stats[key] = stats.get(key, 0) + float(line.rsplit('}', 1)[1].split()[0])
     return stats
 
 
@@ -56,7 +63,7 @@ def document(base: str, seed: int) -> str:
     raise ValueError(f'failed to calibrate 100K: {count}')
 
 
-def run(base: str, case: str, payload: dict, tokens: int, seed: int, temp: float, profile: bool) -> None:
+def run(base: str, case: str, payload: dict, tokens: int, seed: int, temp: float, profile: bool) -> dict:
     chat = 'messages' in payload
     endpoint = '/v1/chat/completions' if chat else '/v1/completions'
     body = dict(model=MODEL, stream=True, stream_options={'include_usage': True},
@@ -108,13 +115,19 @@ def run(base: str, case: str, payload: dict, tokens: int, seed: int, temp: float
     text = ''.join(chunks)
     if '\ufffd' in text:
         raise ValueError('invalid output character')
-    print(json.dumps(dict(case=case, profile=profile, seed=seed, temperature=temp,
-                          prompt=usage['prompt_tokens'], cached=(usage.get('prompt_tokens_details') or {}).get('cached_tokens'),
-                          output=tokens, steps=steps, accepted=accepted, tok_step=round(1 + accepted / steps, 4),
-                          decode_s=round(last - first, 7), ms_step=round((last - first) * 1000 / steps, 3),
-                          ttft=round(first - start, 4),
-                          tps=round((tokens - 1) / (last - first), 3),
-                          sha256=hashlib.sha256(text.encode()).hexdigest())), flush=True)
+    result = dict(case=case, profile=profile, seed=seed, temperature=temp,
+                  prompt=usage['prompt_tokens'], cached=(usage.get('prompt_tokens_details') or {}).get('cached_tokens'),
+                  output=tokens, steps=steps, accepted=accepted, tok_step=round(1 + accepted / steps, 4),
+                  decode_s=round(last - first, 7), ms_step=round((last - first) * 1000 / steps, 3),
+                  ttft=round(first - start, 4), tps=round((tokens - 1) / (last - first), 3),
+                  sha256=hashlib.sha256(text.encode()).hexdigest())
+    if 'pos_0' in after:
+        positions = [int(after[f'pos_{i}'] - before[f'pos_{i}']) for i in range(7)]
+        if sum(positions) != accepted or not all(a >= b for a, b in zip([steps] + positions, positions + [0])):
+            raise ValueError(f'inconsistent 1+7 counters: {steps}, {accepted}, {positions}')
+        result['accepted_per_pos'] = positions
+    print(json.dumps(result), flush=True)
+    return result
 
 
 def main() -> None:

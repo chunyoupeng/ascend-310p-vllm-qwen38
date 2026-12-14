@@ -17,6 +17,11 @@ if [[ "${QWEN38_SPLIT_KV:-0}" == 1 ]]; then
     "${SCRIPT_DIR}/v4_attention_split.cpp" "${SCRIPT_DIR}/libv4_split.so"
 fi
 
+if [[ "${QWEN38_V5_MM:-0}" == 1 ]]; then
+  bash "${SCRIPT_DIR}/build_dense_attn_27b_310p.sh" \
+    "${SCRIPT_DIR}/v5_mm.cpp" "${SCRIPT_DIR}/libv5_mm.so"
+fi
+
 echo "=== [3/4] Building libdflash2_sampling_ascendc_310p.so ==="
 bash "${SCRIPT_DIR}/build_dflash2_sampling_310p.sh"
 
