@@ -45,8 +45,10 @@ Environment flags:
   - ``QWEN38_FUSE_NORM_QUANT=1``
   - ``QWEN38_FUSE_SWIGLU_QUANT=1``
   - ``QWEN38_FUSE_QKV_MROPE=1``
+  - ``QWEN38_V11_ROPE_LIB`` (optional absolute path to the v11 prefill Q/K DSO)
   - ``QWEN38_MROPE_BULK_STAGE=1`` (opt-in: bulk CPU MRoPE staging for text prompts)
   - ``QWEN38_FUSE_ATTN_OUT_GATE_QUANT=1``
+  - ``QWEN38_V11_ATTN_GATE_LIB`` (optional absolute path to v11 prefill gate DSO)
   - ``QWEN38_QUANT_NZ=auto`` (default ``auto``: FRACTAL_NZ INT8 for decode ``T<=64``,
     ND INT8 for prefill ``T>64``; set ``0`` or ``1`` to force ND or NZ)
 """
@@ -123,6 +125,8 @@ _TORCH: Any = None
 _TORCH_NPU: Any = None
 _QUANT_ACT_CLS: Any = None
 _DENSE_ATTN_LIB: ctypes.CDLL | None = None
+_V11_ROPE_LIB: ctypes.CDLL | None = None
+_V11_GATE: Any = None
 _DENSE_ATTN_ACTIVE: bool = False
 _FUSE_NORM_QUANT: bool = True
 _FUSE_SWIGLU_QUANT: bool = True
@@ -292,10 +296,39 @@ def get_dense_attn_lib() -> ctypes.CDLL | None:
     return None
 
 
+def _load_v11_rope_lib(baseline):
+    path = os.environ.get('QWEN38_V11_ROPE_LIB', '')
+    if not path or baseline is None or not _FUSE_QKV_MROPE:
+        return None
+    if not os.path.isabs(path):
+        raise ValueError('QWEN38_V11_ROPE_LIB requires an absolute path')
+    lib = ctypes.CDLL(path)
+    if not hasattr(lib, 'launch_full_attn_qkv_rmsnorm_mrope_v5'):
+        raise RuntimeError('QWEN38_V11_ROPE_LIB does not contain the v11 RoPE wrapper')
+    op = lib.launch_full_attn_qkv_rmsnorm_mrope_fp16
+    op.argtypes = baseline.launch_full_attn_qkv_rmsnorm_mrope_fp16.argtypes
+    op.restype = ctypes.c_int
+    logger.warning('[V11-ROPE] armed 4096/3584 rows lib=%s', path)
+    return lib
+
+
+def _load_v11_gate(baseline):
+    path = os.environ.get('QWEN38_V11_ATTN_GATE_LIB', '')
+    if not path or baseline is None or not _FUSE_ATTN_OUT_GATE_QUANT:
+        return None
+    if not os.path.isabs(path):
+        raise ValueError('QWEN38_V11_ATTN_GATE_LIB requires an absolute path')
+    op = ctypes.CDLL(path).launch_full_attn_v11_gate
+    op.argtypes = baseline.launch_full_attn_out_gate_quant_fp16.argtypes
+    op.restype = ctypes.c_int
+    logger.warning('[V11-GATE] armed large prefill rows lib=%s', path)
+    return op
+
+
 def _prime_runtime_state(*, refresh_flags: bool = False) -> None:
     """Eagerly preload torch/torch_npu/QuantizedActivation/.so/env flags and
     register custom ops BEFORE ``torch.compile`` / ``aot_compile_fullgraph``."""
-    global _PRIMED, _TORCH, _TORCH_NPU, _QUANT_ACT_CLS, _DENSE_ATTN_LIB
+    global _PRIMED, _TORCH, _TORCH_NPU, _QUANT_ACT_CLS, _DENSE_ATTN_LIB, _V11_ROPE_LIB, _V11_GATE
     global _DENSE_ATTN_ACTIVE, _FUSE_NORM_QUANT, _FUSE_SWIGLU_QUANT
     global _FUSE_QKV_MROPE, _FUSE_ATTN_OUT_GATE_QUANT, _QUANT_NZ_MODE
 
@@ -316,6 +349,8 @@ def _prime_runtime_state(*, refresh_flags: bool = False) -> None:
         _QUANT_ACT_CLS = QuantizedActivation
         get_qwen38_int8_pertoken_key()
         _DENSE_ATTN_LIB = get_dense_attn_lib()
+        _V11_ROPE_LIB = _load_v11_rope_lib(_DENSE_ATTN_LIB)
+        _V11_GATE = _load_v11_gate(_DENSE_ATTN_LIB)
         _DENSE_ATTN_ACTIVE = _TORCH_NPU is not None and _DENSE_ATTN_LIB is not None
         _register_custom_ops()
         _PRIMED = True
@@ -852,6 +887,10 @@ def _register_custom_ops() -> None:
             else torch.empty((0,), dtype=qkv_c.dtype, device=qkv_c.device)
         )
         if rows > 0:
+            if (_V11_ROPE_LIB is not None and rows in (4096, 3584)
+                    and not torch.npu.is_current_stream_capturing()):
+                lib = _V11_ROPE_LIB
+            # Fresh stream access flushes TASK_QUEUE_ENABLE=1 just before ctypes.
             lib.launch_full_attn_qkv_rmsnorm_mrope_fp16(
                 _current_stream_ptr(),
                 qkv_c.data_ptr(),
@@ -932,7 +971,11 @@ def _register_custom_ops() -> None:
         q_out = _alloc_quant_out(rows, dim, a_c.device, use_nz)
         sc_pad = torch.empty(sc_shape, dtype=torch.float32, device=a_c.device)
         if rows > 0:
-            lib.launch_full_attn_out_gate_quant_fp16(
+            op = lib.launch_full_attn_out_gate_quant_fp16
+            if (_V11_GATE is not None and dim == 1536 and rows in (1792, 2048, 3584, 4096)
+                    and ss == 1 and not torch.npu.is_current_stream_capturing()):
+                op = _V11_GATE
+            rc = op(
                 _current_stream_ptr(),
                 a_c.data_ptr(),
                 g_c.data_ptr(),
@@ -944,6 +987,8 @@ def _register_custom_ops() -> None:
                 1 if use_nz else 0,
                 ss,
             )
+            if rc:
+                raise RuntimeError(f'full attention gate launch failed: {rc}')
         return q_out, _extract_scale_view(sc_pad, rows)
 
     def _fake_full_attn_out_gate_quant(

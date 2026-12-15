@@ -23,7 +23,7 @@ extern "C" int aclrtSetCurrentContext(void *p) {
 }
 extern "C" int aclrtLaunchHostFunc(void *, aclrtHostFunc fn, void *arg) {
     fn(arg);
-    free(arg);
+    if (fn != pipe_job) free(arg);
     return 0;
 }
 extern "C" int aclrtMallocHost(void **, size_t) { abort(); }
@@ -46,7 +46,7 @@ constexpr size_t N = kPipeBytes / 2;
 using Vec = std::vector<float16_t>;
 Vec x[4], expected;
 
-enum Case { Off, On, MissingD2H, FailedH2D, NoPin, Mismatch, MixedMode, MixedThreshold, Retry, MixedSlots, MixedGather };
+enum Case { Off, On, MissingD2H, FailedH2D, NoPin, Mismatch, MixedMode, MixedThreshold, Retry, MixedSlots, MixedGather, MixedLocal };
 
 void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool direct, unsigned slots, bool striped) {
     Vec pin(N + 1), result(N + 1), bounce(5120 * 8);
@@ -79,6 +79,7 @@ void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool dir
     if (scenario == MixedThreshold && rank == 2) me.pipe_vote ^= 1U << 8;
     if (scenario == MixedSlots && rank == 3) me.pipe_vote ^= 1U << 20;
     if (scenario == MixedGather && rank == 1) me.pipe_vote ^= 1U << 22;
+    if (scenario == MixedLocal && rank == 0) me.pipe_vote ^= 1U << 23;
     __atomic_store_n(&me.init_seq, 1, __ATOMIC_RELEASE);
     wait_init(reg->rank_sync, 4, 1);
     pipe_commit(&c);
@@ -87,6 +88,8 @@ void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool dir
     const unsigned min_rows = slots || tiles == 32 || tiles == 10 ? 1024 : 4096;
     const unsigned active = enabled && !direct ? slots : 0;
     if (shm_v8_lane_gather(&c) != (active == 1 && striped)) abort();
+    const bool local = active == 1 && striped && getenv("SHM_HCCL_V11_LOCAL");
+    if (shm_v11_local(&c) != local) abort();
     if (shm_v8_slots(&c) != active || c.pipe_min_rows != (enabled ? min_rows : 0) ||
         c.pipe_tiles != wanted || c.large_overlap != (scenario != MissingD2H) ||
         c.pipe_h2d.running != enabled) abort();
@@ -99,18 +102,27 @@ void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool dir
         const bool hit = enabled && count >= min_rows * 5120UL && count % 5120 == 0 && !capture;
         // Neither publication nor SUM may touch even the first byte beyond
         // the recycled region, including a shorter, non-block-aligned tail.
-        const size_t limit = active * ((count * 2 + tiles * 512 - 1) / (tiles * 512)) * 512;
+        unsigned slices = tiles;
+        if (local && tiles == 16 && count == 1792 * 5120UL) slices = 20;
+        if (local && tiles == 16 && count == 2048 * 5120UL) slices = 24;
+        const size_t limit = active * ((count * 2 + slices * 512 - 1) / (slices * 512)) * 512;
         auto *buf = reg->in_buf[rank];
         if (hit && active) {
             buf[limit] = 0xa5;
             buf[kPipeBytes + limit / 4] = 0x5a;
         }
         const auto *src = inplace ? result.data() : x[rank].data();
-        if (shm_all_reduce(&c, result.data(), src, count, 0, 0, nullptr, capture)) abort();
+        const size_t rows = count / 5120;
+        if (local && hit && (rows == 2048 || rows == 1792)) {
+            if (shm_v11_kick(&c, result.data(), src, rows)) abort();
+        } else {
+            if ((rows == 4096 || !enabled) && !shm_v11_kick(&c, result.data(), src, rows)) abort();
+            if (shm_all_reduce(&c, result.data(), src, count, 0, 0, nullptr, capture)) abort();
+        }
         steps += !capture && c.large_overlap && count * 2 >= (4UL << 20) ? 2 : 1;
         if (hit && active && (buf[limit] != 0xa5 || buf[kPipeBytes + limit / 4] != 0x5a)) abort();
         calls += hit;
-        uint64_t last = (steps << 5) + tiles - 1;
+        uint64_t last = (steps << 5) + slices - 1;
         bool bad = c.step != steps || me.arrive_seq != steps || shm_v8_pipe_count(&c) != calls ||
                    (hit && (me.pipe_input != last || me.pipe_sum != last)) ||
                    result[count] != 1234 || result[N] != 1234 || pin[N] != 1234;
@@ -122,6 +134,7 @@ void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool dir
             abort();
         }
     };
+    if (scenario == Retry && local) check(2048 * 5120, false, false, false);
     check(N, false, false, false);
     if (enabled) {
         check(N, true, false, true); // changed input and in-place overwrite
@@ -167,7 +180,8 @@ void test(unsigned tiles, Case scenario, bool direct = false, unsigned slots = 0
 } // namespace
 
 int main() {
-    alarm(120);
+    alarm(180);
+    unsetenv("SHM_HCCL_V11_LOCAL");
     unsigned seed = 6251;
     for (auto &v : x) v.resize(N);
     expected.resize(N);
@@ -198,6 +212,11 @@ int main() {
     test(16, On, false, 0, true); // disabled without one-slot mode
     test(16, On, false, 2, true);
     test(16, On, true, 1, true);
-    if (failures != 16) abort();
-    puts("PASS TP4 1024..4096 pinned + direct, scratch slots 0/1/2, lane gather: 4/8/10/16/32 tiles, FP32 SUM, in-place, retry, votes, mixed fallbacks");
+    setenv("SHM_HCCL_V11_LOCAL", "1", 1);
+    test(16, MixedLocal, false, 1, true);
+    test(16, On, false, 1, false);  // local requires striped gather
+    for (unsigned tiles : {4, 16, 32}) test(tiles, On, false, 1, true);
+    test(16, Retry, false, 1, true);
+    if (failures != 24) abort();
+    puts("PASS TP4 1024..4096 pinned + direct, scratch slots 0/1/2, lane gather, local + kick: 4/8/10/16/20/24/32 tiles, FP32 SUM, in-place, retry, votes, mixed fallbacks");
 }

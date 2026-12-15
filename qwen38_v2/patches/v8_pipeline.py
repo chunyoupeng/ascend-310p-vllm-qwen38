@@ -22,6 +22,10 @@ def eligible(rows, parts, meta):
 
 
 def mlp(torch, mm, x, residual, weights):
+    if (os.getenv('QWEN38_V11_DENSE') == '1' and x.shape[0] in (1792, 2048)
+            and not torch.npu.is_current_stream_capturing()):
+        import v11_dense
+        return v11_dense.mlp(torch, mm, x, residual, weights)
     norm, eps, gate, gate_scale, down, down_scale = weights
     ops = torch.ops.vllm
     r, q, s = ops.qwen38_add_rmsnorm_quant_fp16(x, residual, norm, eps, True, 2)
@@ -126,10 +130,11 @@ def _validate(layer, dense, torch):
             raise RuntimeError(f'not a v5 FP16 norm: {name}')
 
 
-def _full_local(attn, q_act, positions, dense, mm):
+def _full_local(attn, q_act, positions, dense, mm, *, qkv=None):
     # Same v5 QKV, rotary+gate and attention backend (including both Q8 graph
     # descriptors). Call the local MM directly; o_proj.forward includes an AR.
-    qkv, _ = attn.qkv_proj(q_act)
+    if qkv is None:
+        qkv, _ = attn.qkv_proj(q_act)
     q, k, v, gate = attn._project_qkv_gate(qkv, positions)
     x = dense.full_attn_out_gate_quant(attn.attn(q, k, v), gate)
     out = attn.o_proj
@@ -212,15 +217,21 @@ def _attach(model, parts, registry, full=False):
     def forward(self, hidden_states, residual, positions, **kwargs):
         # Preserve v5 prequantized inputs. Only GDN consumes FP16 for BA.
         linear = self.layer_type == 'linear_attention'
-        norm = self.input_layernorm
-        x, q, r = dense.dense_add_rmsnorm_quant(
-            hidden_states, residual, norm.weight, float(norm.variance_epsilon),
-            add_one=True, emit_fp16=linear)
+        qkv = None
+        if not linear and isinstance(hidden_states, tuple):
+            # Last full layer (63) keeps the ordinary v8 output path.
+            _, r, qkv = hidden_states
+            q = None
+        else:
+            norm = self.input_layernorm
+            x, q, r = dense.dense_add_rmsnorm_quant(
+                hidden_states, residual, norm.weight, float(norm.variance_epsilon),
+                add_one=True, emit_fp16=linear)
         if linear:
             y = self.linear_attn(hidden_states=x, qkvz_input=q)
             prefix = self.linear_attn.prefix
         else:
-            y = _full_local(self.self_attn, q, positions, dense, torch.ops.vllm.qwen38_v5_mm)
+            y = _full_local(self.self_attn, q, positions, dense, torch.ops.vllm.qwen38_v5_mm, qkv=qkv)
             prefix = ''
         post = self.post_attention_layernorm
         gate, down = self.mlp.gate_up_proj, self.mlp.down_proj

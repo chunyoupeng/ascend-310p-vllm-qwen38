@@ -10,6 +10,16 @@ from qwen38_v2.patches import gdn_ascendc_27b as gdn, v9_halfstate as hs
 
 
 class TestOverlay(unittest.TestCase):
+    def test_solve_library_preflight(self):
+        with (patch.dict(os.environ, QWEN38_V11_SOLVE_LIB='relative.so', QWEN38_V9_HALF='1'),
+              self.assertRaisesRegex(ValueError, 'absolute path')):
+            hs._load('/tmp/missing.so')
+
+    def test_ho_library_preflight(self):
+        with (patch.dict(os.environ, QWEN38_V11_HO_LIB='relative.so', QWEN38_V9_HALF='1'),
+              self.assertRaisesRegex(ValueError, 'absolute path')):
+            hs._load('/tmp/missing.so')
+
     def test_old_gdn_rejected_before_loading_conv(self):
         with (patch.object(hs, '_DEFER_MID', True),
               patch.object(gdn, 'chunk_gated_delta_rule_27b_fast', lambda: None),

@@ -12,6 +12,8 @@ seeds bitwise on every rank, including untouched suffix and dispatch count,
 then time eager ARs in ABBA order. Includes end barrier. Not model TTFT.
 With --slots 1 or 2, A and B both use PIPE=1. Only B reuses shared scratch.
 With --slots 1 --lane-gather, both use one slot; B alone stripes the gather.
+With --local, both stripe the gather; B skips copying the local shard and
+uses non-temporal gather. With V8_TILES=16, B uses 20/24 tiles at 1792/2048.
 Use --trace only to diagnose rank 0 body time after stream drain, not for timing.
 """
 import argparse
@@ -43,12 +45,15 @@ def main():
     p.add_argument('--pin-920', action='store_true')
     p.add_argument('--slots', type=int, choices=(1, 2))
     p.add_argument('--lane-gather', action='store_true')
+    p.add_argument('--local', action='store_true')
     p.add_argument('--trace', action='store_true')
     args = p.parse_args()
     mode = os.getenv('SHM_HCCL_V8_PIPE')
     lo = int(os.getenv('SHM_HCCL_V8_MIN_ROWS', '4096'))
     if mode not in ('1', '2') or not 1024 <= lo <= 4096 or not any(lo <= t <= 4096 for t in args.rows):
         p.error('set SHM_HCCL_V8_PIPE=1 or 2 and choose at least one eligible row count')
+    if args.local and not args.lane_gather:
+        p.error('--local requires --lane-gather')
     if args.lane_gather and args.slots != 1:
         p.error('--lane-gather requires --slots 1')
     if args.slots and mode != '1':
@@ -83,6 +88,9 @@ def main():
     if args.lane_gather:
         lib.shm_v8_lane_gather.argtypes = [ptr]
         lib.shm_v8_lane_gather.restype = ct.c_uint
+    if args.local:
+        lib.shm_v11_local.argtypes = [ptr]
+        lib.shm_v11_local.restype = ct.c_uint
     host = torch.empty(ELEMS, device='cpu', dtype=torch.float16)
     expected = torch.empty_like(host)
     poison = torch.full_like(host, 1234.)
@@ -98,14 +106,18 @@ def main():
             os.environ['SHM_HCCL_V8_PIPE'] = mode if b or args.slots else '0'
             slots = args.slots if args.slots and (b or args.lane_gather) else 0
             os.environ['SHM_HCCL_V8_SLOTS'] = str(slots)
-            os.environ['SHM_HCCL_V8_LANE_GATHER'] = str(b if args.lane_gather else 0)
+            striped = int(args.lane_gather and (b or args.local))
+            os.environ['SHM_HCCL_V8_LANE_GATHER'] = str(striped)
+            os.environ['SHM_HCCL_V11_LOCAL'] = str(b if args.local else 0)
             comm = lib.shm_comm_init(f'rows_{prefix}_{b}'.encode(), 4, rank, 1)
             if not comm:
                 raise RuntimeError('shm_comm_init failed')
             stack.callback(lib.shm_comm_destroy, comm)
             if args.slots and lib.shm_v8_slots(comm) != slots:
                 raise RuntimeError(f'rank={rank} B={b} scratch slot mismatch')
-            if args.lane_gather and lib.shm_v8_lane_gather(comm) != b:
+            if args.local and lib.shm_v11_local(comm) != b:
+                raise RuntimeError(f'rank={rank} B={b} local mode mismatch')
+            if args.lane_gather and lib.shm_v8_lane_gather(comm) != striped:
                 raise RuntimeError(f'rank={rank} B={b} gather mode mismatch')
             comms.append(comm)
         for seed in (6251, 6252):
@@ -132,6 +144,8 @@ def main():
             ab = f'A=pipe1 B=pipe1 slots={args.slots}' if args.slots else f'A=off B=pipe{mode}'
             if args.lane_gather:
                 ab = 'slots=1 A=original B=lane-gather'
+            if args.local:
+                ab = 'slots=1 lane-gather A=original B=local'
             print(f'TP4 dispatch, SUM and guard OK; {ab} min_rows={lo} {args}', flush=True)
         for rows in args.rows:
             times = [[], []]

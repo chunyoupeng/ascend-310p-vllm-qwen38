@@ -59,6 +59,20 @@ class TestConv(unittest.TestCase):
             with self.subTest(pos=pos, attr=attr), patch.object(args[pos], attr, bad):
                 self.assertFalse(cv.eligible(self.torch, self.npu, *args))
 
+    def test_packed_requires_one_whole_qkvz_half(self):
+        x, *rest = self.tensors()
+        x.shape = (2048, 4096)
+        x.fmt = 29
+        x.numel = lambda: 2048 * 4096
+        x.storage_offset = lambda: 0
+        x.untyped_storage = lambda: NS(nbytes=lambda: x.numel()*2)
+        self.assertFalse(cv.eligible(self.torch, self.npu, x, *rest))
+        self.assertTrue(cv.eligible(self.torch, self.npu, x, *rest, packed=True))
+        for attr, value in [('fmt', 2), ('shape', (2048, 2560)), ('shape', (4096, 4096)),
+                            ('storage_offset', lambda: 16), ('untyped_storage', lambda: NS(nbytes=lambda: 0))]:
+            with patch.object(x, attr, value):
+                self.assertFalse(cv.eligible(self.torch, self.npu, x, *rest, packed=True))
+
     def test_abi(self):
         args = self.tensors()[:-1]
         fn = Mock(return_value=0)

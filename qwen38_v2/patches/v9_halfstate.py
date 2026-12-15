@@ -23,6 +23,20 @@ def _load(path):
         from inspect import signature
         if '_return_state_view' not in signature(gdn_ascendc_27b.chunk_gated_delta_rule_27b_fast).parameters:
             raise RuntimeError('QWEN38_V10_MID_VIEW requires the v10 GDN overlay')
+    solve64 = os.getenv('QWEN38_V11_SOLVE64_LIB')
+    solve = os.getenv('QWEN38_V11_SOLVE_LIB')
+    ho = os.getenv('QWEN38_V11_HO_LIB')
+    if solve64 or solve or ho:
+        # A missing DSO or incompatible v10 overlay must fail before conv0
+        # updates live state. As for v10, never switch paths in a running graph.
+        if os.getenv('QWEN38_V9_HALF') != '1':
+            raise ValueError('v11 GDN libraries require QWEN38_V9_HALF=1')
+        if solve64:
+            gdn_ascendc_27b._v11_solve64(solve64)
+        if solve:
+            gdn_ascendc_27b._v11_solve(solve)
+        if ho:
+            gdn_ascendc_27b._v11_ho(ho)
     return v8_conv, v8_conv.load(path), gdn_ascendc_27b
 
 
@@ -74,7 +88,9 @@ class _Core:
         self.cu = meta.non_spec_query_start_loc
         self.conv, self.ssm = layer.kv_cache[:2]
         self.w = layer.conv1d.weight[:, 0, :].t().contiguous()
-        if (not cv.eligible(torch, torch_npu, x, self.w, self.conv, self.idx, self.initial, self.cu)
+        self.packed = self.late and x.shape[1] == 4096 and os.getenv('QWEN38_V11_QKVZ_NZ') == '1'
+        if (not cv.eligible(torch, torch_npu, x, self.w, self.conv, self.idx, self.initial, self.cu,
+                            **({'packed': True} if self.packed else {}))
                 or self.ssm.shape != (self.conv.shape[0], 12, 128, 128)
                 or not self.ssm.is_contiguous() or self.ssm.device != x.device
                 or self.ssm.dtype not in (torch.float16, torch.float32)):
@@ -91,7 +107,15 @@ class _Core:
         return init
 
     def _run(self, span, warm, init, cu=None, *, middle=False):
-        if _PACK:
+        if self.packed:
+            if __package__:
+                from . import v11_gdn_nz
+            else:
+                import v11_gdn_nz
+            # Independent halves each have zero offset. Never issue an ND
+            # slice of format-29 storage or pass the full QKVZ to v10.
+            q, k, v = v11_gdn_nz.conv(self.torch, self.x, self.w, self.conv, self.idx, warm)
+        elif _PACK:
             if __package__:
                 from . import v10_conv
             else:
@@ -138,7 +162,8 @@ class _Core:
             if (any(t is None or t.shape != old.shape or t.device != old.device or t.dtype != old.dtype
                     for t, old in ((mixed_hi, self.x), (b_hi, self.b), (a_hi, self.a)))
                     or not self.cv.eligible(self.torch, torch_npu, mixed_hi, self.w, self.conv,
-                                            self.idx, self.initial, self.cu)):
+                                            self.idx, self.initial, self.cu,
+                                            **({'packed': True} if self.packed else {}))):
                 raise ValueError('invalid second-half QKV or BA inputs')
             self.x, self.b, self.a = mixed_hi, b_hi, a_hi
             span = slice(None)

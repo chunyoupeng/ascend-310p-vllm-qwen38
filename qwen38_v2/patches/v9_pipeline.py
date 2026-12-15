@@ -20,11 +20,33 @@ else:
 logger = logging.getLogger(__name__)
 
 
-def _fallback(original, inputs, route):
+def _c_ba(layer, x):
+    # Replay exactly the C producer's host guard (not this GDN's prefix).
+    # MRv2 metadata is constant across a forward, also on the decline path.
+    key = getattr(layer, '_edge_c_ba_prefix', None)
+    if key is None or x.shape[0] not in (4096, 3584):
+        return False
+    import torch
+    from vllm.forward_context import get_forward_context
+    if torch.npu.is_current_stream_capturing():
+        return False
+    meta = get_forward_context().attn_metadata
+    return isinstance(meta, dict) and edges.pipe.eligible(x.shape[0], 2, meta.get(key))
+
+
+def _fallback(original, inputs, route, dense=None):
     # The saved v8 bound method never reads positions on a GDN layer. Reuse
     # it verbatim, including the original GDN core op, v5 MM and graph path.
     if len(inputs) == 5:
         h, residual = tuple(inputs[:4]), inputs[4]
+        layer = getattr(original, '__self__', None)
+        if _c_ba(layer, inputs[2]):
+            # The old GDN consumes all 5120 normalized columns. Reconstruct
+            # them from the untouched DFlash tap pair on preflight decline.
+            norm = layer.input_layernorm
+            x, _, _ = dense.dense_add_rmsnorm_quant(h[0], residual, norm.weight,
+                float(norm.variance_epsilon), add_one=True, emit_fp16=True)
+            h = h[0], h[1], x, h[3]
     else:
         h = inputs[0]
         residual = inputs[1] if len(inputs) == 2 else None
@@ -46,14 +68,17 @@ def _inputs(layer, inputs, dense):
             inputs[0], inputs[1] if len(inputs) == 2 else None, norm.weight,
             float(norm.variance_epsilon), add_one=True, emit_fp16=True)
         qkvz, _ = gdn.in_proj_qkvz(quant)
-    # One full, original FP16 projection before either half, never per-slice.
-    ba, _ = gdn.in_proj_ba(x)
+    if layer._edge_receiver and _c_ba(layer, x):
+        import v11_dense
+        ba = v11_dense.ba_workspace(x)[:, :24].contiguous()
+    else:
+        ba, _ = gdn.in_proj_ba(x)
     b, a = gdn.split_ba(ba)
     mixed, z = qkvz.split((2560, 1536), dim=-1)
     return r, mixed, z.reshape(x.shape[0], 12, 128), b, a
 
 
-def _run(torch, dense, lib, comm, side, layer, r, z, parts):
+def _run(torch, dense, lib, comm, side, layer, r, z, parts, *, full=None):
     ops = torch.ops.vllm
     mm = ops.qwen38_v5_mm
     gdn = layer.linear_attn
@@ -71,10 +96,26 @@ def _run(torch, dense, lib, comm, side, layer, r, z, parts):
         # v8 records ready0 after project(lo), then queues project(hi)
         # *before* waiting on ready0 on the SHM stream. Conv/WY/HO for hi
         # are now in this overlap window. Both halves use one compute stream.
+        if span.start == 0 and getattr(parts, 'project0', None) is not None:
+            return parts.project0
         core = parts.first() if span.start == 0 else parts.second()
+        if os.getenv('QWEN38_V11_DENSE_NZ_AR') == '1':
+            import v11_dense
+            return v11_dense.gdn_out(torch, core, z[span], gdn.norm.weight,
+                                     gdn.out_proj.weight, gdn.out_proj.weight_scale,
+                                     float(gdn.norm.eps), act)
         return ops.qwen38_gdn_rmsnorm_gated_quant_matmul_310p(
             core, z[span], gdn.norm.weight, gdn.out_proj.weight,
             gdn.out_proj.weight_scale, float(gdn.norm.eps), act, 2)
+
+    if full is not None:
+        if route != 'B':
+            raise ValueError('only grouped B→Full can carry QKV')
+        if __package__:
+            from . import v11_b_full
+        else:
+            import v11_b_full
+        return v11_b_full.run(torch, edges, dense, lib, comm, side, mm, r, weights, project, full)
 
     def next_input(out, residual, span):
         if route == 'B':
@@ -83,7 +124,7 @@ def _run(torch, dense, lib, comm, side, layer, r, z, parts):
         return mm(q, iw, iscale, xs)
 
     out, post_r, qkvz = edges.schedule(torch, edges.pipe, lib, comm, side, mm, route,
-                                      r, weights, project, next_input)
+                                      r, weights, project, next_input, residual_dense=edges.residual_target(dense))
     if route == 'B':
         return out, post_r, r.new_empty((0,)), r.new_empty((0,)), r.new_empty((0,))
     return out, post_r, next_r, fp16, qkvz
@@ -119,11 +160,11 @@ def _attach(model, registry):
         layer, original = targets[prefix]
         rows = inputs[0].shape[0]
         if rows not in (4096, 3584) or torch.npu.is_current_stream_capturing():
-            return _fallback(original, inputs, route)
+            return _fallback(original, inputs, route, dense)
         metadata = get_forward_context().attn_metadata
         meta = metadata.get(prefix) if isinstance(metadata, dict) else None
         if not edges.pipe.eligible(rows, 2, meta) or getattr(meta, 'num_spec_decodes', 0):
-            return _fallback(original, inputs, route)
+            return _fallback(original, inputs, route, dense)
         r, mixed, z, b, a = _inputs(layer, inputs, dense)
         if (r.dtype != torch.float16 or not r.is_contiguous()
                 or torch_npu.get_npu_format(r) not in (0, 2)):
@@ -133,7 +174,7 @@ def _attach(model, registry):
             if 'miss' not in seen:
                 seen.add('miss')
                 logger.warning('[V9-PIPE] halfstate rejected %s rows=%d', prefix, rows)
-            return _fallback(original, inputs, route)
+            return _fallback(original, inputs, route, dense)
         # No fallback once the first half starts modifying live state.
         result = _run(torch, dense, lib, comm, side, layer, r, z, parts)
         if (rows, route) not in seen:

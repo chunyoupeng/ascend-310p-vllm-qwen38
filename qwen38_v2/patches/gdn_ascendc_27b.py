@@ -751,6 +751,39 @@ def _build_chunk_map_and_metadata(
     return chunk_map, seq_info, seq_ranges, padded_cu, chunk_indices, num_seqs
 
 
+@cache
+def _v11_solve(path):
+    if not os.path.isabs(path):
+        raise ValueError('QWEN38_V11_SOLVE_LIB must be an absolute path')
+    fn = ctypes.CDLL(path).launch_gdn_v11_solve
+    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint32]
+    fn.restype = ctypes.c_int
+    logger.warning('[V11-SOLVE] loaded %s', path)
+    return fn
+
+
+@cache
+def _v11_solve64(path):
+    if not os.path.isabs(path):
+        raise ValueError('QWEN38_V11_SOLVE64_LIB must be an absolute path')
+    fn = ctypes.CDLL(path).launch_gdn_v11_solve64
+    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint32]
+    fn.restype = ctypes.c_int
+    logger.warning('[V11-SOLVE64] loaded %s', path)
+    return fn
+
+
+@cache
+def _v11_ho(path):
+    if not os.path.isabs(path):
+        raise ValueError('QWEN38_V11_HO_LIB must be an absolute path')
+    fn = ctypes.CDLL(path).launch_gdn_v11_ho
+    fn.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_uint32] * 8 + [ctypes.c_float]
+    fn.restype = ctypes.c_int
+    logger.warning('[V11-HO] loaded %s', path)
+    return fn
+
+
 def _gdn_wy_prepare_flat(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -867,7 +900,16 @@ def _gdn_wy_prepare_flat(
         kk_raw = kk_raw.contiguous()
 
     a_mat = torch.empty((num_blocks, GDN_CHUNK_SIZE, GDN_CHUNK_SIZE), dtype=torch.float16, device=device)
-    rc2 = lib.launch_gdn_solve_tril_diag16_fp16(
+    solve = lib.launch_gdn_solve_tril_diag16_fp16
+    path64 = os.getenv('QWEN38_V11_SOLVE64_LIB')
+    path = path64 or os.getenv('QWEN38_V11_SOLVE_LIB')
+    merged = False
+    if (path and batch_size == num_states == 1 and cu_seqlens is None
+            and num_v_heads == 12 and (seq_len, num_blocks) in ((2048, 384), (1792, 336))
+            and os.getenv('QWEN38_V9_HALF') == '1'):
+        merged = bool(path64)
+        solve = _v11_solve64(path) if merged else _v11_solve(path)
+    rc2 = solve(
         _current_npu_stream_ptr(),
         kk_raw.data_ptr(),
         g_kernel_flat.data_ptr(),
@@ -878,13 +920,15 @@ def _gdn_wy_prepare_flat(
         raise RuntimeError(f"launch_gdn_solve_tril_diag16_fp16 failed with rc={rc2}")
 
     fast_merge = False
-    if os.getenv('QWEN38_V8_MERGE_LIB'):
+    if not merged and os.getenv('QWEN38_V8_MERGE_LIB'):
         if __package__:
             from . import v8_merge
         else:
             import v8_merge
         fast_merge = v8_merge.enabled(batch_size, seq_len, num_states, num_v_heads, num_blocks)
-    if fast_merge:
+    if merged:
+        a_inv = a_mat
+    elif fast_merge:
         a_inv = v8_merge.merge(a_mat)
     else:
         # Exact block-doubling Cube merge: 16x16 -> 32x32 -> 64x64
@@ -1055,7 +1099,14 @@ def chunk_gated_delta_rule_27b_fast(
             )
             final_state_ptr = final_state_kv.data_ptr()
 
-        rc = lib.launch_gdn_chunk_fwd_ho_fp16(
+        ho = lib.launch_gdn_chunk_fwd_ho_fp16
+        path = os.getenv('QWEN38_V11_HO_LIB')
+        if (path and batch_size == num_states == 1 and cu_seqlens is None
+                and num_k_heads == 4 and num_v_heads == 12 and output_final_state
+                and init_state_is_fp32 and (total_tokens, num_chunks) in ((2048, 32), (1792, 28))
+                and os.getenv('QWEN38_V9_HALF') == '1'):
+            ho = _v11_ho(path)
+        rc = ho(
             _current_npu_stream_ptr(),
             q_flat.data_ptr(),
             k_flat.data_ptr(),

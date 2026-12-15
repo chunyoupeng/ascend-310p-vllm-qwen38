@@ -415,6 +415,7 @@ __aicore__ inline void GdnBroadcastRowVecToNz(
 
 }  // namespace
 
+#ifndef QWEN38_GDN_HELPERS_ONLY
 // ===========================================================================
 // 1. Fused GDN Decode CausalConv1d(d_conv=4, Q<=8) + SiLU + ConvState Update +
 //    Q/K FP32 L2Norm + V Copy + Parallel Burst-DMA GDN Gating (g, beta)
@@ -3340,3 +3341,5 @@ extern "C" int launch_gdn_chunk_fwd_ho_fp16(
         scale);
     return 0;
 }
+
+#endif  // QWEN38_GDN_HELPERS_ONLY

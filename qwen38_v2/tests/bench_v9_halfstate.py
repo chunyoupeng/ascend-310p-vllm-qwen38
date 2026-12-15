@@ -40,6 +40,27 @@ def run(args, torch, hs, mod, fc):
     if gdn.get_gdn_27b_lib() is None:
         raise RuntimeError('set QWEN38_CSRC_DIR or QWEN38_GDN_ASCENDC_LIB')
 
+    # Only for this isolated eager benchmark. Rebind the DSO selectors
+    # outside the timed interval, preserving identical split and allocation
+    # paths. There is no such runtime switch in the model.
+    if args.split_baseline:
+        lib = gdn.get_gdn_27b_lib()
+        solve = (lambda path: lib.launch_gdn_solve_tril_diag16_fp16, gdn._v11_solve)
+        ho = (lambda path: lib.launch_gdn_chunk_fwd_ho_fp16, gdn._v11_ho)
+        # Check that the requested libraries actually have both entrypoints.
+        for kind, load in (('SOLVE', solve[1]), ('HO', ho[1])):
+            load(os.environ[f'QWEN38_V11_{kind}_LIB'])
+
+    path64 = os.getenv('QWEN38_V11_SOLVE64_LIB')
+    def select(i):
+        if args.compare64:
+            if i:
+                os.environ['QWEN38_V11_SOLVE64_LIB'] = path64
+            else:
+                os.environ.pop('QWEN38_V11_SOLVE64_LIB', None)
+        elif args.split_baseline:
+            gdn._v11_solve, gdn._v11_ho = solve[i], ho[i]
+
     def rand(*shape):
         return torch.randn(*shape, dtype=torch.float16, device=device)
 
@@ -67,6 +88,11 @@ def run(args, torch, hs, mod, fc):
             lo, hi = [(q.clone()[:, :2560], *pair.clone().chunk(2, dim=-1))
                       for q, pair in zip(qkvz.chunk(2), ba.chunk(2))]
 
+        if args.nz_inputs and n > 32 and pitch == 4096:
+            import torch_npu
+            lo, hi = [(torch_npu.npu_format_cast(q.clone(), 29), bspan, aspan)
+                      for q, bspan, aspan in zip(qkvz.chunk(2), b.chunk(2), a.chunk(2))]
+
         def call(i):
             layer = layers[i]
             if n == 32:  # Unmodified small-tail path reads the caches left by the previous step.
@@ -88,10 +114,14 @@ def run(args, torch, hs, mod, fc):
             parts = hs.prepare(layer, meta, x, b, a, mod=mod)
             if parts is None:
                 raise RuntimeError('prepare rejected synthetic B1 inputs')
-            return (parts.first(), parts.second()) if i else (parts.whole(),)
+            return (parts.first(), parts.second()) if i or args.split_baseline or args.compare64 else (parts.whole(),)
 
         def check():
-            ref, got = call(0)[0], call(1)
+            select(0)
+            baseline = call(0)
+            ref = torch.cat(baseline, 0) if len(baseline) == 2 else baseline[0]
+            select(1)
+            got = call(1)
             label = f'rows={n} warm={warm} pitch={pitch} dtype={layers[0].kv_cache[1].dtype}'
             exact(torch, label + ' output', ref, torch.cat(got, 0) if len(got) == 2 else got[0])
             for j, state in enumerate(('conv', 'ssm')):
@@ -112,7 +142,10 @@ def run(args, torch, hs, mod, fc):
 
     if os.getenv('QWEN38_V8_MERGE_LIB'):
         import v8_merge
-        missing = {768, 384, 672, 336} - v8_merge._HITS
+        expected = {384, 336} if args.split_baseline or args.compare64 else {768, 672} if path64 else {768, 384, 672, 336}
+        if path64 and not args.compare64 and {384, 336} & v8_merge._HITS:
+            raise RuntimeError('unexpected v8 merge on fused64 path')
+        missing = expected - v8_merge._HITS
         if missing:
             raise RuntimeError(f'missing merge hits {missing}: use v9 DSO and QWEN38_V9_HALF=1')
 
@@ -122,6 +155,7 @@ def run(args, torch, hs, mod, fc):
         samples = [[], []]
         for _ in range(args.rounds):
             for i in (0, 1, 1, 0):
+                select(i)
                 torch.npu.synchronize()
                 start = time.perf_counter()
                 for _ in range(args.iters):
@@ -130,7 +164,8 @@ def run(args, torch, hs, mod, fc):
                 samples[i].append((time.perf_counter() - start) * 1000 / args.iters)
         check()
         a, b = map(statistics.median, samples)
-        print(f'rows={n} whole_ms={a:.4f} split_ms={b:.4f} delta_ms={b-a:+.4f} '
+        label = 'v11_b' if args.compare64 else 'v10_y' if args.split_baseline else 'whole'
+        print(f'rows={n} {label}_ms={a:.4f} split_ms={b:.4f} delta_ms={b-a:+.4f} '
               f'samples_ms={samples}', flush=True)
 
 
@@ -140,7 +175,22 @@ def main():
     p.add_argument('--rounds', type=int, default=2)
     p.add_argument('--iters', type=int, default=6)
     p.add_argument('--late-inputs', action='store_true', help='test prepare_split, not prepare')
+    p.add_argument('--split-baseline', action='store_true', help='v10 Y split vs v11 split solve+HO')
+    p.add_argument('--nz-inputs', action='store_true', help='use packed QKVZ for 4096-pitch late inputs')
+    p.add_argument('--compare64', action='store_true', help='same split inputs: v11 diagonal + v8 merge vs fused64')
     args = p.parse_args()
+    if args.compare64 and (args.split_baseline or args.late_inputs or os.getenv('QWEN38_V9_HALF') != '1'
+                           or not all(os.getenv(k) for k in ('QWEN38_V11_SOLVE_LIB', 'QWEN38_V8_MERGE_LIB',
+                                                             'QWEN38_V11_SOLVE64_LIB'))):
+        p.error('--compare64 needs both solve libraries, merge and V9_HALF, no other mode flags')
+    if args.split_baseline and os.getenv('QWEN38_V11_SOLVE64_LIB'):
+        p.error('unset QWEN38_V11_SOLVE64_LIB for split-baseline')
+    if args.nz_inputs and (not args.late_inputs or os.getenv('QWEN38_V11_QKVZ_NZ') != '1'):
+        p.error('--nz-inputs needs --late-inputs and QWEN38_V11_QKVZ_NZ=1')
+    if args.split_baseline and (args.late_inputs or not all(os.getenv(key) == '1' for key in (
+            'QWEN38_V9_HALF', 'QWEN38_V10_MID_VIEW')) or not all(os.getenv(key) for key in (
+            'QWEN38_V10_CONV_LIB', 'QWEN38_V8_MERGE_LIB', 'QWEN38_V11_SOLVE_LIB', 'QWEN38_V11_HO_LIB'))):
+        p.error('--split-baseline needs Y and both v11 libraries, no --late-inputs')
     if (min(args.rounds, args.iters) < 1 or os.getenv('QWEN38_310P_PATCHES', '0') != '0'
             or not os.path.isabs(os.getenv('QWEN38_V8_CONV_LIB', ''))):
         p.error('set QWEN38_310P_PATCHES=0, absolute QWEN38_V8_CONV_LIB, positive rounds/iters')

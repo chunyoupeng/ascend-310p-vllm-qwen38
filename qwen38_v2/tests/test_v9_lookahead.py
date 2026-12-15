@@ -64,7 +64,13 @@ class LookaheadTests(unittest.TestCase):
                     with self.subTest(rows=rows, reject=reject, split_z=split_z):
                         self.check_staging(rows, reject, split_z)
 
-    def check_staging(self, rows, reject, split_z):
+    def test_views_preserve_full_ba_and_late_start(self):
+        for rows in (4096, 3584):
+            for reject in (None, 0, 1, 2):
+                with self.subTest(rows=rows, reject=reject):
+                    self.check_staging(rows, reject, True, whole_ba=True)
+
+    def check_staging(self, rows, reject, split_z, whole_ba=False):
         sim = GroupSim()
         z_calls, projections = [], []
 
@@ -136,7 +142,7 @@ class LookaheadTests(unittest.TestCase):
               patch.object(ahead.v9.edges, 'norm_into', norm)):
             result, staged = ahead._group(sim, dense, dense, sim, 1, Stream(),
                                            NS(prepare=prepare, prepare_split=prepare),
-                                           layers, methods, inputs, dict.fromkeys(range(3), meta), split_z)
+                                           layers, methods, inputs, dict.fromkeys(range(3), meta), split_z, whole_ba)
         sim.main.drain()
         completed = 3 if reject is None else reject
         self.assertEqual(len(result), 6)
@@ -151,10 +157,12 @@ class LookaheadTests(unittest.TestCase):
             self.assertEqual(z.data is projections[j].data, split_z)
         self.assertEqual(legacy, list(range(completed, 3)))
         self.assertEqual(len(sim.log), 4 * completed)
-        self.assertEqual(log, [(0, 0, 0), (0, 1, 0), (1, 0, 3), (1, 1, 4),
-                               (2, 0, 7), (2, 1, 8)][:2 * completed])
+        late = int(whole_ba)
+        self.assertEqual(log, [(0, 0, 0), (0, 1, 0), (1, 0, 3 + late), (1, 1, 4),
+                               (2, 0, 7 + late), (2, 1, 8)][:2 * completed])
         if reject is None:
-            self.assertEqual(ba_spans, [(0, rows // 2), (rows // 2, rows)] * 2)
+            spans = [(0, rows)] if whole_ba else [(0, rows // 2), (rows // 2, rows)]
+            self.assertEqual(ba_spans, spans * 2)
         core, r = range(rows), [1] * rows
         for i in range(completed):
             post = [4 * a + b for a, b in zip(core, r)]
@@ -162,6 +170,47 @@ class LookaheadTests(unittest.TestCase):
             self.assertEqual(result[2 * i + 1].read(), post)
             r = [13 * a for a in post]
             core = [5 * a for a in r]
+
+    def test_packed_qkvz_is_never_sliced(self):
+        # object() has no slicing API; packed low and high are opaque tensors.
+        low, high = object(), object()
+        with patch.object(ahead, '_QKVZ_NZ', True):
+            halves = ahead._SplitZ((low, high), 4096)
+            self.assertIs(halves[0:2048], low)
+            self.assertIs(halves[2048:4096], high)
+            full = Rows([1] * 4096)
+            gdn = NS(in_proj_ba=Mock(return_value=(full, None)), split_ba=lambda ba: (ba, ba))
+            parts = NS(first=Mock(return_value=0), second=Mock(return_value=1))
+            prepare = Mock(return_value=parts)
+            holder = ahead._WholeBA(gdn, None, prepare)
+            holder.stage(slice(0, 2048), full, low)
+            gdn.in_proj_ba.assert_not_called()
+            holder.stage(slice(2048, 4096), full, high)
+            gdn.in_proj_ba.assert_called_once_with(full)
+            self.assertIs(prepare.call_args.args[2], low)
+            self.assertEqual((holder.first(), holder.second()), (0, 1))
+            self.assertIs(parts.second.call_args.args[0], high)
+            with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, 'QKVZ_NZ'):
+                ahead.install()
+
+    def test_fused_ba_native_projection_not_repeated(self):
+        full = Rows([1] * 4096)
+        gdn = NS(in_proj_ba=Mock(side_effect=AssertionError('BA already computed')),
+                 split_ba=lambda ba: (ba, ba))
+        parts = NS(first=Mock(return_value=0), second=Mock(return_value=1))
+        prepare = Mock(return_value=parts)
+        pending = ahead._WholeBA(gdn, None, prepare)
+        carrier = Mock()
+        carrier.__getitem__ = Mock(return_value=NS(contiguous=lambda: full))
+        with patch.object(ahead, '_FUSED_BA', True), patch.object(ahead, '_QKVZ_NZ', True):
+            pending.stage(slice(0, 2048), carrier, object())
+            carrier.__getitem__.assert_not_called()
+            pending.stage(slice(2048, 4096), carrier, object())
+            carrier.__getitem__.assert_called_once_with((slice(None), slice(None, 24)))
+            self.assertEqual((pending.first(), pending.second()), (0, 1))
+            self.assertEqual(prepare.call_args.args[3].shape[0], 2048)
+            self.assertEqual(parts.second.call_args.args[1].start, 2048)
+        gdn.in_proj_ba.assert_not_called()
 
     def test_split_z_layout(self):
         # Verify the exact column offset and row stride in both physical halves.

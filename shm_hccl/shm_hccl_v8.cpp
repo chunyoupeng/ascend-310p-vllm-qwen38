@@ -8,6 +8,8 @@
 // For PIPE=1 only: SHM_HCCL_V8_SLOTS=1 or 2 reuses shared scratch. Default 0.
 // SHM_HCCL_V8_LANE_GATHER=1 stripes gather across ranks for PIPE=1, SLOTS=1.
 // Compare with bench_v8_rows.py --slots 1 --lane-gather (same library).
+// SHM_HCCL_V11_LOCAL=1 with both options uses own shard in the DMA buffer.
+// SHM_HCCL_STATS=1 logs exclusive critical-path phases on rank 0, not DMA times.
 // A uses the pipeline, B/C are unchanged. Try SHM_HCCL_V8_TILES=4,8,16,32 or
 // direct-only 10 (1 MiB SUM shards match the first-touch stripes of out_buf).
 #define SHM_BUILD_V8
@@ -70,6 +72,8 @@ static void pipe_prepare(ShmComm *c) {
     if (!direct && reuse && !strcmp(reuse, "2")) slots = 2;
     const char *gather = getenv("SHM_HCCL_V8_LANE_GATHER");
     const unsigned striped = slots == 1 && gather && !strcmp(gather, "1");
+    const char *local = getenv("SHM_HCCL_V11_LOCAL");
+    const unsigned bypass = striped && local && !strcmp(local, "1");
     DmaWorker *w = &c->pipe_h2d;
     w->acl_ctx = c->acl_ctx;
     if (pthread_mutex_init(&w->mu, nullptr)) return;
@@ -85,7 +89,7 @@ static void pipe_prepare(ShmComm *c) {
     w->running = 1;
     // Encode the lower bound too: differing bounds could otherwise deadlock tails.
     if (pipe_ready(w)) vote = tiles | (direct ? kDirect : 0) | ((4096 - min_rows) << 8)
-                              | (slots << 20) | (striped << 22);
+                              | (slots << 20) | (striped << 22) | (bypass << 23);
 }
 
 // The vote is immutable after initialization. A disagreement disables the pipe.
@@ -95,6 +99,10 @@ extern "C" unsigned shm_v8_slots(const ShmComm *c) {
 
 extern "C" unsigned shm_v8_lane_gather(const ShmComm *c) {
     return c->pipe_tiles ? (c->region->rank_sync[c->rank].pipe_vote >> 22) & 1 : 0;
+}
+
+extern "C" unsigned shm_v11_local(const ShmComm *c) {
+    return c->pipe_tiles ? (c->region->rank_sync[c->rank].pipe_vote >> 23) & 1 : 0;
 }
 
 static void pipe_commit(ShmComm *c) {
@@ -116,10 +124,18 @@ static void pipe_commit(ShmComm *c) {
 
 // A failed synchronous worker copy can be retried before releasing its slot.
 // Never restart an entire in-place AR: earlier tiles may already be overwritten.
-static void pipe_wait(DmaWorker *w) {
+static void pipe_wait(DmaWorker *w, bool callback) {
     dma_worker_wait(w);
-    if (w->result && aclrtMemcpy(w->dst, w->bytes, w->src, w->bytes, w->kind)) {
-        fprintf(stderr, "[shm_v8] DMA failed on both worker and caller, kind=%d\n", w->kind);
+    if (!w->result) return;
+    if (callback) {
+        // A host callback must not call ACL itself, including on retry.
+        dma_worker_start(w, w->dst, w->src, w->bytes, w->kind);
+        dma_worker_wait(w);
+    } else {
+        w->result = aclrtMemcpy(w->dst, w->bytes, w->src, w->bytes, w->kind);
+    }
+    if (w->result) {
+        fprintf(stderr, "[shm_v8] DMA failed twice, kind=%d\n", w->kind);
         abort();
     }
 }
@@ -135,7 +151,28 @@ static inline void pipe_publish(RankSync *rs, int rank, uint64_t RankSync::*fiel
     }
 }
 
-static void pipe_reduce(ShmComm *c, void *out, const void *in, size_t total) {
+// Kunpeng 920: contiguous writes to pinned output, read next by H2D, not
+// the local CPU. Each nonempty gather lane spans whole 128-byte lines.
+// Leave shared input publication on ordinary memcpy: peers consume it soon.
+static inline void gather_to_pin(uint8_t *dst, const uint8_t *src, size_t n) {
+    for (size_t i = 0; i < n; i += 128) {
+        if (i + 512 < n) __builtin_prefetch(src + i + 512, 0, 3);
+        __asm__ volatile(
+            "ldp q0, q1, [%[p]]\n"
+            "ldp q2, q3, [%[p], #32]\n"
+            "ldp q4, q5, [%[p], #64]\n"
+            "ldp q6, q7, [%[p], #96]\n"
+            "stnp q0, q1, [%[d]]\n"
+            "stnp q2, q3, [%[d], #32]\n"
+            "stnp q4, q5, [%[d], #64]\n"
+            "stnp q6, q7, [%[d], #96]\n"
+            :: [p] "r"(src+i), [d] "r"(dst+i)
+            : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "memory");
+    }
+    __asm__ volatile("dmb ishst" ::: "memory");
+}
+
+static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool callback) {
     const int rank = c->rank;
     const char *threads = getenv("SHM_HCCL_V8_THREADS");
     int nt = c->max_omp_threads;
@@ -143,11 +180,26 @@ static void pipe_reduce(ShmComm *c, void *out, const void *in, size_t total) {
     else if (threads && !strcmp(threads, "8")) nt = 8;
     else if (threads && !strcmp(threads, "10")) nt = 10;
     const bool direct = (c->pipe_tiles & kDirect) != 0;
-    const unsigned tiles = c->pipe_tiles & ~kDirect;
+    unsigned tiles = c->pipe_tiles & ~kDirect;
     const unsigned slots = shm_v8_slots(c);
     const bool striped = shm_v8_lane_gather(c);
+    const bool bypass = shm_v11_local(c);
+    // With the Y 16-tile vote, use ~0.85 MiB DMA slices on the two
+    // common halves only. All peers have the same bypass vote and size.
+    if (bypass && tiles == 16) {
+        if (total == 1792UL * 10240) tiles = 20;
+        if (total == 2048UL * 10240) tiles = 24;
+    }
     const bool trace = c->stats_mode >= 2 || (c->stats_mode == 1 && !rank);
     const uint64_t begin = trace ? mono_ns() : 0;
+    uint64_t prev = begin, elapsed[8] = {};
+    auto lap = [&](unsigned phase) {
+        if (trace) {
+            const uint64_t now = mono_ns();
+            elapsed[phase] += now - prev;
+            prev = now;
+        }
+    };
     // Each rank's shard starts on a 128 B line (64 FP16 elements), even
     // on the last tile: total is a multiple of 5120 * 2, hence of 4 * 128.
     // At >=1024 rows and <=32 tiles, rounding up adds <16 KiB overall;
@@ -171,29 +223,53 @@ static void pipe_reduce(ShmComm *c, void *out, const void *in, size_t total) {
         const size_t off = t * pitch, bytes = tile_bytes(t), part = bytes / 4;
         uint8_t *input = input_slot(t);
         uint8_t *output = direct ? reg->out_buf + off : input + 2 * pitch;
-        pipe_wait(d2h);
+        pipe_wait(d2h, callback);
         if (t + 1 < tiles) dma_worker_start(d2h, input_slot(t + 1),
             src + off + pitch, tile_bytes(t + 1), ACL_MEMCPY_DEVICE_TO_HOST);
 
+        lap(0);  // exposed D2H wait + launch; overlaps the prior CPU tile
         // Pinned mode only. Even one shared slot is safe: pipe_sum(t-1)
         // finishes all reads of input t-1 before copy-in t; pipe_input(t)
         // finishes all gathers of sum t-1 before SUM t. DMA still uses its
         // original ping-pong buffers, never the recycled shared bytes.
         const size_t scratch = slots ? (t & (slots - 1)) * pitch : off;
-        if (!direct) {
+        if (bypass) {
+            // Each rank sums only its own shard. Its own contribution can
+            // remain in the completed D2H slot through the end of this SUM:
+            // the next D2H writes the opposite slot. Other ranks read only
+            // the other three quarters. No peer sees a private pointer.
+            #pragma omp parallel num_threads(nt)
+            {
+                const size_t tid = omp_get_thread_num(), team = omp_get_num_threads();
+                const size_t stride = ((part + team * 128 - 1) / (team * 128)) * 128;
+                const size_t i = tid * stride;
+                if (i < part) {
+                    const size_t n = part - i < stride ? part - i : stride;
+                    for (unsigned j = 1; j < 4; ++j) {
+                        const size_t at = (rank ^ j) * part + i;
+                        memcpy(reg->in_buf[rank] + scratch + at, input + at, n);
+                    }
+                }
+            }
+        } else if (!direct) {
             #pragma omp parallel for schedule(static) num_threads(nt)
             for (size_t i = 0; i < bytes; i += kBlock)
                 memcpy(reg->in_buf[rank] + scratch + i, input + i, bytes - i < kBlock ? bytes - i : kBlock);
         }
+        lap(1);
         pipe_publish(reg->rank_sync, rank, &RankSync::pipe_input, seq);
+        lap(2);
         const uint8_t *inputs[4];
         for (int r = 0; r < 4; ++r) inputs[r] = reg->in_buf[r] + scratch + rank * part;
+        if (bypass) inputs[rank] = input + rank * part;
         const size_t sum_off = kPipeBytes + scratch / 4;
         uint8_t *shard = direct ? output + rank * part : reg->in_buf[rank] + sum_off;
         // Keep the same team for both copies and SUM even on a short tail.
         // With v7 thresholds a 10->4->10 cycle respawns 6 libgomp workers per tile.
         reduce_ptrs_to_dst(shard, inputs, 4, rank, 0, part / 2, 0, 0, 0, nt, 1, 1);
+        lap(3);
         pipe_publish(reg->rank_sync, rank, &RankSync::pipe_sum, seq);
+        lap(4);
         if (striped) {
             // Match the 64-element aligned SUM split. Each thread reads the
             // same slice from all four ranks, rotating which source goes first.
@@ -207,7 +283,8 @@ static void pipe_reduce(ShmComm *c, void *out, const void *in, size_t total) {
                     const size_t n = part - i < stride ? part - i : stride;
                     for (unsigned j = 0; j < 4; ++j) {
                         const unsigned r = rank ^ ((tid + j) & 3);
-                        memcpy(output + r * part + i, reg->in_buf[r] + sum_off + i, n);
+                        if (bypass) gather_to_pin(output + r * part + i, reg->in_buf[r] + sum_off + i, n);
+                        else memcpy(output + r * part + i, reg->in_buf[r] + sum_off + i, n);
                     }
                 }
             }
@@ -220,20 +297,61 @@ static void pipe_reduce(ShmComm *c, void *out, const void *in, size_t total) {
                        part - i < kBlock ? part - i : kBlock);
             }
         }
-        if (t) pipe_wait(h2d);
+        lap(5);
+        if (t) pipe_wait(h2d, callback);
         dma_worker_start(h2d, dst + off, output, bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+        lap(6);
     }
-    pipe_wait(h2d);
+    pipe_wait(h2d, callback);
+    lap(6);
     __atomic_store_n(&reg->rank_sync[rank].arrive_seq, step, __ATOMIC_RELEASE);
     wait_arrive(reg->rank_sync, 4, rank, step);
+    lap(7);
     const auto call = __atomic_add_fetch(&c->pipe_calls, 1, __ATOMIC_RELAXED);
-    if (trace) fprintf(stderr, "[shm_v8_us] rank=%d call=%llu rows=%zu slots=%u body=%.2f\n",
-                       rank, (unsigned long long)call, total / 10240, slots, (mono_ns() - begin) / 1e3);
+    if (trace) fprintf(stderr, "[shm_v8_us] rank=%d call=%llu rows=%zu slots=%u body=%.2f "
+                       "d2h_exposed=%.2f publish_copy=%.2f input_wait=%.2f sum=%.2f sum_wait=%.2f "
+                       "gather=%.2f h2d_exposed=%.2f barrier=%.2f local=%d\n",
+                       rank, (unsigned long long)call, total / 10240, slots, (prev - begin) / 1e3,
+                       elapsed[0]/1e3, elapsed[1]/1e3, elapsed[2]/1e3, elapsed[3]/1e3,
+                       elapsed[4]/1e3, elapsed[5]/1e3, elapsed[6]/1e3, elapsed[7]/1e3, bypass);
     if (call == 1 && !rank)
-        fprintf(stderr, "[shm_v8] pipeline dispatched, rows=%zu tiles=%u direct=%d requested_threads=%d slots=%u lane_gather=%d\n",
-                total / 10240, tiles, direct, nt, slots, striped);
+        fprintf(stderr, "[shm_v8] pipeline dispatched, rows=%zu tiles=%u direct=%d requested_threads=%d slots=%u lane_gather=%d local=%d\n",
+                total / 10240, tiles, direct, nt, slots, striped, bypass);
+}
+
+static void pipe_reduce(ShmComm *c, void *out, const void *in, size_t total) {
+    pipe_impl(c, out, in, total, false);
 }
 
 extern "C" uint64_t shm_v8_pipe_count(const ShmComm *c) {
     return __atomic_load_n(&c->pipe_calls, __ATOMIC_RELAXED);
+}
+
+// V11 opt-in eager pipeline only. This callback runs the exact v8 SUM,
+// including both persistent DMA workers and the final rank rendezvous.
+// Python must fence input readiness, output consumers and buffer lifetimes.
+// No callback may overlap another collective on the same communicator.
+struct PipeJob {
+    ShmComm *comm;
+    void *dst;
+    const void *src;
+    size_t bytes;
+};
+
+static void pipe_job(void *arg) {
+    auto *job = static_cast<PipeJob *>(arg);
+    pipe_impl(job->comm, job->dst, job->src, job->bytes, true);
+    free(job);
+}
+
+extern "C" int shm_v11_kick(ShmComm *c, void *dst, const void *src, size_t rows) {
+    if (!c || !dst || !src || !shm_v8_lane_gather(c) || c->world_size != 4 || c->fp16_reduce ||
+        (rows != 2048 && rows != 1792) || rows < c->pipe_min_rows) return -1;
+    void *stream = flush_npu_stream();  // drain torch_npu's submission queue, not device
+    auto *job = static_cast<PipeJob *>(malloc(sizeof(PipeJob)));
+    if (!job) return -1;
+    *job = {c, dst, src, rows * 10240};
+    const int rc = aclrtLaunchHostFunc(stream, pipe_job, job);
+    if (rc) free(job);
+    return rc;
 }

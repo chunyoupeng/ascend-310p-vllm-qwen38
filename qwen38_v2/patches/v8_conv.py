@@ -28,8 +28,8 @@ def load(path):
     return fn
 
 
-def eligible(torch, npu, x, w, state, idx, initial, cu):
-    if (x.ndim != 2 or not 32 <= x.shape[0] <= 4096 or x.shape[1] != C
+def eligible(torch, npu, x, w, state, idx, initial, cu, *, packed=False):
+    if (x.ndim != 2 or not 32 <= x.shape[0] <= 4096 or x.shape[1] != (4096 if packed else C)
             or x.stride() not in ((C, 1), (4096, 1)) or w.shape != (4, C)
             or not w.is_contiguous() or state.ndim != 3 or not state.is_contiguous()
             or state.shape[0] < 1 or state.shape[1] < 3 or state.shape[2] != C
@@ -39,8 +39,14 @@ def eligible(torch, npu, x, w, state, idx, initial, cu):
             or initial is None or initial.shape != (1,) or initial.dtype != torch.bool
             or cu is None or cu.shape != (2,) or cu.dtype not in (torch.int32, torch.int64)):
         return False
+    if packed:
+        if (x.shape[0] not in (1792, 2048) or x.stride(0) != 4096 or x.storage_offset()
+                or x.untyped_storage().nbytes() != x.numel()*2 or npu.get_npu_format(x) != 29):
+            return False
+    elif npu.get_npu_format(x) not in (0, 2):
+        return False
     return all(a.device == x.device and npu.get_npu_format(a) in (0, 2)
-               for a in (x, w, state, idx, initial, cu))
+               for a in (w, state, idx, initial, cu))
 
 
 def launch(fn, x, w, state, idx, initial):

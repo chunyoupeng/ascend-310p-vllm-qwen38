@@ -7,6 +7,7 @@ only) or 0 (unchanged v8). Rebuild both Q8 graphs in an isolated cache.
 """
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import types
@@ -17,15 +18,87 @@ else:
     import v8_pipeline as pipe
 
 logger = logging.getLogger(__name__)
+_EARLY = os.getenv('QWEN38_V11_EARLY_AR') == '1'
+
+
+def bind_early(lib, comm):
+    """Require the new ABI and a unanimous Y-style pipe vote before first use."""
+    ptr = ctypes.c_void_p
+    lib.shm_v8_lane_gather.argtypes = [ptr]
+    lib.shm_v8_lane_gather.restype = ctypes.c_uint
+    lib.shm_v11_kick.argtypes = [ptr, ptr, ptr, ctypes.c_size_t]
+    lib.shm_v11_kick.restype = ctypes.c_int
+    if not lib.shm_v8_lane_gather(comm) or os.getenv('SHM_HCCL_V8_MIN_ROWS') != '1024':
+        raise RuntimeError('V11 needs Y lane gather, slots=1, min_rows=1024')
+
+
+def _early_schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
+                    next_input, lo, hi, whole, return_qkvz_halves):
+    """Launch 4 ordered host SUMs before queueing their independent work.
+
+    Each input event follows all earlier uses of the main allocator's memory.
+    Do not return, free a source or enqueue another collective until the last
+    host callback finishes. Outputs are consumed only after their own fences.
+    """
+    main = torch.npu.current_stream()
+    if main == side or torch.npu.is_current_stream_capturing():
+        raise RuntimeError('early AR requires separate streams and eager mode')
+    reduced, out = torch.empty_like(residual), torch.empty_like(residual)
+
+    def submit(dst, src):
+        if (dst.dtype != torch.float16 or src.dtype != torch.float16 or src.shape != dst.shape
+                or src.shape != (hi.start, 5120) or not dst.is_contiguous() or not src.is_contiguous()):
+            raise ValueError('early AR needs a contiguous half of an FP16 hidden state')
+        ready, done = torch.npu.Event(), torch.npu.Event()
+        ready.record(main)
+        with torch.npu.stream(side):
+            side.wait_event(ready)
+            if lib.shm_v11_kick(comm, dst.data_ptr(), src.data_ptr(), hi.start):
+                raise RuntimeError('early AR submission failed')
+            done.record(side)
+        return done
+
+    try:
+        y0 = project(lo)
+        ar0 = submit(reduced[lo], y0)
+        y1 = project(hi)
+        ar1 = submit(reduced[hi], y1)
+        main.wait_event(ar0)
+        d0, r0 = pipe.mlp(torch, mm, reduced[lo], residual[lo], weights)
+        ar2 = submit(out[lo], d0)
+        main.wait_event(ar1)
+        d1, r1 = pipe.mlp(torch, mm, reduced[hi], residual[hi], weights)
+        submit(out[hi], d1)
+        r = torch.cat((r0, r1), dim=0)
+        if mode == 'D':
+            main.wait_event(ar2)
+            q0 = next_input(out, r, lo)
+    finally:
+        # Also fences ar3 before next_input(hi), and retains y0/y1/d0/d1
+        # through the last potential side-stream access on an exception.
+        side.synchronize()
+    if mode == 'B':
+        return out, r, next_input(out, r, whole)
+    halves = q0, next_input(out, r, hi)
+    return out, r, halves if return_qkvz_halves else torch.cat(halves, dim=0)
 
 
 def schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project, next_input,
-             *, return_qkvz_halves=False):
+             *, return_qkvz_halves=False, early=_EARLY, residual_dense=None):
     """Eager P2 variant. The callbacks operate on complete contiguous row spans."""
     rows = residual.shape[0]
     if mode not in ('A', 'E', 'B', 'C', 'D') or rows not in (4096, 3584):
         raise ValueError('unsupported schedule or rows')
     whole, lo, hi = slice(0, rows), slice(0, rows // 2), slice(rows // 2, rows)
+    nz_ar = os.getenv('QWEN38_V11_DENSE_NZ_AR') == '1'
+    if nz_ar and (early or os.getenv('QWEN38_V11_DENSE') != '1'):
+        raise ValueError('NZ AR requires V11_DENSE without EARLY_AR')
+    packed_down = nz_ar and mode == 'D' and os.getenv('QWEN38_V11_DENSE_NZ_DOWN') == '1'
+    if packed_down and os.getenv('QWEN38_V11_BA') == '1':
+        raise ValueError('packed down and fused BA require different next_input layouts')
+    if early and mode in ('B', 'D'):
+        return _early_schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
+                               next_input, lo, hi, whole, return_qkvz_halves)
     if mode == 'A':
         out, r = pipe.run(torch, lib, comm, side, mm, project(whole), residual, weights, 2)
         return out, r, next_input(out, r, whole)
@@ -33,6 +106,26 @@ def schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
     main = torch.npu.current_stream()
     reduced = torch.empty_like(residual)
     out = torch.empty_like(residual)
+    packed_x = False
+    if residual_dense is not None:
+        # Allocate on main, like the original cat. No writes into live input
+        # storage: the residual is also visible to intermediate DFlash taps.
+        r = torch.empty_like(residual)
+
+    def mlp(span):
+        if os.getenv('QWEN38_V11_DENSE') == '1':
+            import v11_dense
+            return v11_dense.mlp(
+                torch, mm, reduced[span], residual[span], weights,
+                r[span] if residual_dense is not None else None,
+                packed_x=packed_x, packed_down=packed_down)
+        if residual_dense is None:
+            return pipe.mlp(torch, mm, reduced[span], residual[span], weights)
+        norm, eps, gate, gs, down, ds = weights
+        q, xs = norm_into(torch, residual_dense, reduced, residual, norm.contiguous(), span, r, None, eps)
+        gu = mm(q, gate, gs, xs)
+        q, xs = torch.ops.vllm.qwen38_swiglu_quant_fp16(gu, 2)
+        return mm(q, down, ds, xs), None
 
     def record():
         event = torch.npu.Event()
@@ -52,41 +145,56 @@ def schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
         ready0 = record()
         y1 = project(hi)
         ready1 = record()
+        if nz_ar:
+            import v11_dense
+            packed_x = v11_dense.verify_pair(y0, y1)
         ar(reduced[lo], y0, ready0)
     else:
         y = project(whole)
         pipe.reduce_into(lib, comm, reduced[lo], y[lo])
         y1, ready1 = y[hi], None
 
-    down0, r0 = pipe.mlp(torch, mm, reduced[lo], residual[lo], weights)
+    down0, r0 = mlp(lo)
     done0 = record()
     ar(reduced[hi], y1, ready1)
-    down1, r1 = pipe.mlp(torch, mm, reduced[hi], residual[hi], weights)
+    down1, r1 = mlp(hi)
     done1 = record()
-    r = torch.cat((r0, r1), dim=0)
-    ar(out[lo], down0, done0)
+    if residual_dense is None:
+        r = torch.cat((r0, r1), dim=0)
+    # No layout metadata crosses SHM. Each half owns all 320 logical slabs.
+    # next_input must unpack down into out for DFlash taps (even off tap layers).
+    wire = torch.empty_like(out) if packed_down else out
+    carried = (wire, out) if packed_down else out
+    ar(wire[lo], down0, done0)
     if mode in ('C', 'D'):
-        qkvz0 = next_input(out, r, lo)
-    ar(out[hi], down1, done1)
+        qkvz0 = next_input(carried, r, lo)
+    ar(wire[hi], down1, done1)
     if mode in ('C', 'D'):
-        halves = qkvz0, next_input(out, r, hi)
+        halves = qkvz0, next_input(carried, r, hi)
         qkvz = halves if mode == 'D' and return_qkvz_halves else torch.cat(halves, dim=0)
     else:
         qkvz = next_input(out, r, whole)
     return out, r, qkvz
 
 
+def residual_target(dense):
+    return dense if os.getenv('QWEN38_V11_RESIDUAL_INTO') == '1' else None
+
+
 def norm_into(torch, dense, out, r, weight, span, next_r, fp16, eps=1.e-6):
     # Same v5 launch as dense_attn_ascendc_27b._op_add_rmsnorm_fp16_quant:
     # auto ND (rows>64), stride 1 scales, 16-aligned T. Write both FP16
     # tensors at their final offsets, avoiding two additional 40 MiB cats.
+    if os.getenv('QWEN38_V11_DENSE') == '1' and fp16 is not None:
+        import v11_dense
+        return v11_dense.edge_norm_into(torch, out, r, weight, span, next_r, fp16, eps)
     rows = span.stop - span.start
     q = torch.empty((rows, 5120), dtype=torch.int8, device=out.device)
     s = torch.empty(rows, dtype=torch.float32, device=out.device)
     rc = dense._DENSE_ATTN_LIB.launch_dense_add_rmsnorm_quant_fp16(
         torch.npu.current_stream().npu_stream, out[span].data_ptr(), r[span].data_ptr(),
-        weight.data_ptr(), next_r[span].data_ptr(), fp16[span].data_ptr(),
-        q.data_ptr(), s.data_ptr(), rows, 5120, eps, 1, 1, 1, 1, 0, 1)
+        weight.data_ptr(), next_r[span].data_ptr(), fp16[span].data_ptr() if fp16 is not None else 0,
+        q.data_ptr(), s.data_ptr(), rows, 5120, eps, 1, 1, int(fp16 is not None), 1, 0, 1)
     if rc:
         raise RuntimeError(f'next input norm failed: {rc}')
     return q, s
@@ -138,9 +246,19 @@ def _attach(model, registry, mode):
     split_out = os.getenv('QWEN38_V10_ATTN_OUT') == '1'
     layers = list(backbone.layers)
     prefix0 = layers[0].linear_attn.prefix
+    c_ba = os.getenv('QWEN38_V11_C_BA') == '1'
+    if c_ba and (not split_out or mode != 'D' or _EARLY
+                 or os.getenv('QWEN38_V9_PIPELINE') != '1'
+                 or os.getenv('QWEN38_V11_BA') != '1'
+                 or os.getenv('QWEN38_V11_DENSE') != '1'
+                 or os.getenv('QWEN38_V11_DENSE_NZ_DOWN') == '1'):
+        raise ValueError('C BA requires v11-B eager D edges, split out, fused BA and ND down')
     dense = registry._import_peer_module('dense_attn_ascendc_27b')
     lib = registry._import_peer_module('runtime_27b_310p')._SHM_LIB
     comm = get_tp_group().device_communicator.shm_comm
+    if _EARLY:
+        bind_early(lib, comm)
+        logger.warning('[V11-AR] early side-stream callbacks enabled for B/D schedules')
     side = torch.npu.Stream()
     seen = set()
     globals()['torch'] = torch
@@ -162,6 +280,10 @@ def _attach(model, registry, mode):
                 if not split_out:
                     return src
                 attn_gate, weight, scale = tensors[5:8]
+                if eligible and os.getenv('QWEN38_V11_DENSE_NZ_AR') == '1':
+                    import v11_dense
+                    x = dense.full_attn_out_gate_quant(src[span], attn_gate[span], quant_nz=True)
+                    return v11_dense.qbm(torch, x.data, weight, scale, x.scale)
                 x = dense.full_attn_out_gate_quant(src[span], attn_gate[span])
                 return mm(x.data, weight, scale, x.scale)
             return ops.qwen38_gdn_rmsnorm_gated_quant_matmul_310p(
@@ -182,7 +304,18 @@ def _attach(model, registry, mode):
             def next_input(out, residual, span):
                 if route == 'B':
                     return None
-                q, xs = norm_into(torch, dense, out, residual, nw, span, next_r, fp16, neps)
+                if c_ba and route == 'C':
+                    import v11_dense
+                    # Use the original internal FP16 workspace ABI. Only the first
+                    # M*32 halfs are live, consumed by _inputs on the next GDN.
+                    carrier = v11_dense.ba_workspace(fp16)
+                    q, xs = v11_dense.ba_norm_into(torch, out[span], residual[span], nw,
+                                                   next_r[span], carrier[span], neps, tensors[-4])
+                    if (rows, 'C_BA') not in seen:
+                        seen.add((rows, 'C_BA'))
+                        logger.warning('[V11-C-BA] fused rows=%d', rows)
+                else:
+                    q, xs = norm_into(torch, dense, out, residual, nw, span, next_r, fp16, neps)
                 return mm(q, iw, iscale, xs)
 
             weights = post, eps, gate, gs, down, ds
@@ -198,7 +331,8 @@ def _attach(model, registry, mode):
                 if (route, rows) not in seen:
                     logger.warning('[V10-OUT] split gate/o rows=%d', rows)
             out, post_r, qkvz = schedule(torch, pipe, lib, comm, side, mm, plan,
-                                         r, weights, project, next_input)
+                                         r, weights, project, next_input,
+                                         residual_dense=residual_target(dense))
             if (route, rows) not in seen:
                 seen.add((route, rows))
                 logger.warning('[V8-EDGES] hit route=%s rows=%d', route, rows)
@@ -225,7 +359,11 @@ def _attach(model, registry, mode):
 
     def forward(self, hidden_states, residual, positions, **kwargs):
         route = self._edge_route
-        if self._edge_receiver:
+        projected = route == 'C' and isinstance(hidden_states, tuple)
+        if projected:
+            # Grouped B→Full: the original h2 and residual remain available to taps.
+            _, r, qkv = hidden_states
+        elif self._edge_receiver:
             # The predecessor's true (out, post_r) remains available to every
             # Eagle/DFlash2 tap. Only the next layer consumes these extra values.
             _, r, x, q = hidden_states
@@ -241,7 +379,8 @@ def _attach(model, registry, mode):
         if route == 'C':
             if split_out:
                 attn = self.self_attn
-                qkv, _ = attn.qkv_proj(q)
+                if not projected:
+                    qkv, _ = attn.qkv_proj(q)
                 query, key, value, attn_gate = attn._project_qkv_gate(qkv, positions)
                 src = attn.attn(query, key, value)
                 tensors.extend([attn_gate, attn.o_proj.weight, attn.o_proj.weight_scale])
@@ -257,6 +396,8 @@ def _attach(model, registry, mode):
             act = 0 if gdn.norm.activation == 'sigmoid' else 1
         if route != 'B':
             nw, iw, iscale, neps = self._edge_next
+            if c_ba and route == 'C':
+                tensors.extend(self._edge_ba_weight)
             tensors.extend([nw, iw, iscale])
         out, post_r, next_r, fp16, qkvz = torch.ops.vllm.qwen38_v8_edges(
             src, r, tensors, route, prefix, float(post.variance_epsilon), geps, act, neps)
@@ -286,6 +427,12 @@ def _attach(model, registry, mode):
         if route != 'B':
             nxt = layers[i + 1]
             proj = nxt.linear_attn.in_proj_qkvz
+            if c_ba and route == 'C':
+                ba = nxt.linear_attn.in_proj_ba
+                if getattr(ba, 'bias', None) is not None:
+                    raise ValueError('fused C BA does not accept bias')
+                layer._edge_ba_weight = (ba.weight,)
+                nxt._edge_c_ba_prefix = prefix0
             # A tuple of references, not another registered child/parameter.
             layer._edge_next = (nxt.input_layernorm.weight, proj.weight, proj.weight_scale,
                                 float(nxt.input_layernorm.variance_epsilon))

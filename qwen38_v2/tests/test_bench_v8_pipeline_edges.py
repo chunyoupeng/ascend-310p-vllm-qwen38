@@ -25,8 +25,30 @@ class EdgeTests(unittest.TestCase):
                 with self.subTest(rows=rows, mode=mode):
                     self.check_schedule(rows, mode)
 
-    def check_schedule(self, rows, mode):
-        sim = EdgeSim()
+    def test_early_schedule(self):
+        for rows in (3584, 4096):
+            for mode in 'BD':
+                with self.subTest(rows=rows, mode=mode):
+                    self.check_schedule(rows, mode, True)
+
+    def check_schedule(self, rows, mode, early=False):
+        sim, side = EdgeSim(), Stream()
+        side.synchronize = side.drain
+        launches = []
+
+        def kick(comm, dst, src, n):
+            self.assertIs(sim.active, side)
+            self.assertEqual(n, rows // 2)
+            launches.append(len(projected))
+
+            def run():
+                sim.log.append((src.read()[0], sim.main.cursor < len(sim.main.commands)))
+                dst.write([4 * v for v in src.read()])
+
+            side.commands.append(run)
+            return 0
+
+        sim.shm_v11_kick = kick
         residual = Tensor([1] * rows)
         rr, x = Tensor([None] * rows), Tensor([None] * rows)
         projected, inputs = [], []
@@ -50,8 +72,11 @@ class EdgeTests(unittest.TestCase):
             return qkvz
 
         with patch.object(pipe, 'mlp', sim.mlp):
-            z, r, qkvz = edges.schedule(sim, pipe, sim, 1, Stream(), None, mode,
-                                       residual, None, project, next_input)
+            z, r, qkvz = edges.schedule(sim, pipe, sim, 1, side, None, mode,
+                                       residual, None, project, next_input, early=early)
+        if early:
+            self.assertEqual(launches, [1, 2, 2, 2])
+            self.assertEqual(side.cursor, len(side.commands))
         self.assertIs(sim.active, sim.main)
         sim.main.drain()
         self.assertEqual(r.read(), [4 * v + 1 for v in range(rows)])
@@ -66,6 +91,27 @@ class EdgeTests(unittest.TestCase):
         self.assertEqual([v for v, _ in sim.log], [0, rows // 2, 3, 6 * rows + 3])
         self.assertEqual(sim.log[0][1], mode in 'BD')
         self.assertEqual(sim.log[-1][1], mode != 'A')
+
+    def test_early_schedule_exception_fences_side(self):
+        sim, side, done = EdgeSim(), Stream(), []
+        side.synchronize = side.drain
+        sim.shm_v11_kick = lambda *args: side.commands.append(lambda: done.append(1))
+
+        def project(span):
+            if span.start:
+                raise RuntimeError('second projection failed')
+            return Tensor([1] * span.stop)
+
+        with self.assertRaisesRegex(RuntimeError, 'second projection'):
+            edges.schedule(sim, pipe, sim, 1, side, None, 'D', Tensor([1] * 4096),
+                           None, project, None, early=True)
+        self.assertEqual(done, [1])
+        self.assertIs(sim.active, sim.main)
+        sim.capturing = True
+        with self.assertRaisesRegex(RuntimeError, 'eager'):
+            edges.schedule(sim, pipe, sim, 1, side, None, 'B', Tensor([1] * 4096),
+                           None, project, None, early=True)
+        self.assertEqual(done, [1])
 
     def test_norm_into(self):
         calls = []
