@@ -33,7 +33,13 @@ typedef struct __attribute__((aligned(128))) {
     volatile uint64_t arrive_seq;
     volatile uint64_t mid_seq;
     volatile uint64_t done_seq;
+#ifdef SHM_BUILD_V8
+    uint64_t pipe_input, pipe_sum;
+    uint32_t pipe_vote;
+    uint8_t pad[128 - 32 - 20];
+#else
     uint8_t pad[128 - 32];
+#endif
 } RankSync;
 
 typedef struct {
@@ -164,6 +170,9 @@ typedef struct {
     int shutdown;
     volatile int job_ready;
     volatile int job_done;
+#ifdef SHM_BUILD_V8
+    int initialized, result;
+#endif
 } DmaWorker;
 
 typedef struct {
@@ -207,7 +216,19 @@ typedef struct {
     uint64_t ag_calls;
     uint64_t ag_bytes;
     uint64_t ag_tot_ns;
+#ifdef SHM_BUILD_V8
+    DmaWorker pipe_h2d;
+    unsigned pipe_tiles, pipe_min_rows;
+    uint64_t pipe_calls;
+#endif
 } ShmComm;
+
+#ifdef SHM_BUILD_V8
+static void pipe_prepare(ShmComm *comm);
+static void pipe_commit(ShmComm *comm);
+static void pipe_stop(DmaWorker *w);
+static void pipe_reduce(ShmComm *comm, void *out, const void *in, size_t total);
+#endif
 
 // Read after stream synchronization to verify actual dispatch, not just config.
 uint64_t shm_q8_early_count(const ShmComm *comm) {
@@ -240,9 +261,14 @@ static inline void ensure_acl_ctx(ShmComm *comm) {
 
 static void* dma_worker_main(void *arg) {
     DmaWorker *w = (DmaWorker*)arg;
+#ifdef SHM_BUILD_V8
+    int ok = w->acl_ctx && aclrtSetCurrentContext(w->acl_ctx) == 0;
+    __atomic_store_n(&w->initialized, ok ? 1 : -1, __ATOMIC_RELEASE);
+#else
     if (w->acl_ctx != NULL) {
         aclrtSetCurrentContext(w->acl_ctx);
     }
+#endif
     while (true) {
         // Hybrid short spin + condwait for sub-microsecond wakeup during back-to-back prefill ARs
         uint64_t spins = 0;
@@ -260,6 +286,9 @@ static void* dma_worker_main(void *arg) {
         }
         if (__atomic_load_n(&w->shutdown, __ATOMIC_ACQUIRE)) break;
         __atomic_store_n(&w->job_ready, 0, __ATOMIC_RELAXED);
+#ifdef SHM_BUILD_V8
+        w->result =
+#endif
         aclrtMemcpy(w->dst, w->bytes, w->src, w->bytes, w->kind);
         __atomic_store_n(&w->job_done, 1, __ATOMIC_RELEASE);
     }
@@ -424,9 +453,15 @@ ShmComm* shm_comm_init(const char *name, int world_size, int rank, int create_fr
     comm->region->rank_sync[rank].arrive_seq = 0;
     comm->region->rank_sync[rank].mid_seq = 0;
     comm->region->rank_sync[rank].done_seq = 0;
+#ifdef SHM_BUILD_V8
+    pipe_prepare(comm);
+#endif
     uint64_t next_init = __atomic_load_n(&comm->region->rank_sync[rank].init_seq, __ATOMIC_SEQ_CST) + 1;
     __atomic_store_n(&comm->region->rank_sync[rank].init_seq, next_init, __ATOMIC_SEQ_CST);
     wait_init(comm->region->rank_sync, world_size, next_init);
+#ifdef SHM_BUILD_V8
+    pipe_commit(comm);
+#endif
 
     if (rank == 0 && create_fresh) {
         unlink(path);
@@ -445,6 +480,9 @@ ShmComm* shm_comm_init(const char *name, int world_size, int rank, int create_fr
 
 void shm_comm_destroy(ShmComm *comm) {
     if (!comm) return;
+#ifdef SHM_BUILD_V8
+    pipe_stop(&comm->pipe_h2d);
+#endif
     if (comm->dma_worker.running) {
         DmaWorker *w = &comm->dma_worker;
         __atomic_store_n(&w->shutdown, 1, __ATOMIC_RELEASE);
@@ -1288,6 +1326,17 @@ int shm_all_reduce(ShmComm *comm, void *out_dev_ptr, const void *in_dev_ptr, siz
         }
     }
 
+#ifdef SHM_BUILD_V8
+    if (comm->pipe_tiles && !is_capturing && dtype == 0 && op == 0 &&
+        numel >= comm->pipe_min_rows * 5120UL && numel <= 4096UL * 5120UL && numel % 5120UL == 0) {
+        if (aclrtSynchronizeStream(stream)) {
+            fprintf(stderr, "[shm_v8] stream synchronization failed\n");
+            abort();  // vLLM does not check the return code of this C API.
+        }
+        pipe_reduce(comm, out_dev_ptr, in_dev_ptr, total_bytes);
+        return 0;
+    }
+#endif
     aclrtSynchronizeStream(stream);
 
     // Fast 2-half synchronous-DMA + OpenMP overlap into local-NUMA pinned H2D (1 MB < bytes <= 40 MB)

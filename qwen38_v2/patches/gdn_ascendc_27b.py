@@ -877,20 +877,30 @@ def _gdn_wy_prepare_flat(
     if rc2 != 0:
         raise RuntimeError(f"launch_gdn_solve_tril_diag16_fp16 failed with rc={rc2}")
 
-    # Exact block-doubling Cube merge: 16x16 -> 32x32 -> 64x64
-    m_d0 = torch.cat((a_mat[:, 0:16, 0:16], a_mat[:, 32:48, 32:48]), dim=0)
-    m_d1 = torch.cat((a_mat[:, 16:32, 16:32], a_mat[:, 48:64, 48:64]), dim=0)
-    a_off16 = torch.cat((a_mat[:, 16:32, 0:16], a_mat[:, 48:64, 32:48]), dim=0)
-    m_off16 = torch.bmm(torch.bmm(m_d1, a_off16), m_d0)
-    a_mat[:, 16:32, 0:16].copy_(m_off16[:num_blocks])
-    a_mat[:, 48:64, 32:48].copy_(m_off16[num_blocks:])
+    fast_merge = False
+    if os.getenv('QWEN38_V8_MERGE_LIB'):
+        if __package__:
+            from . import v8_merge
+        else:
+            import v8_merge
+        fast_merge = v8_merge.enabled(batch_size, seq_len, num_states, num_v_heads, num_blocks)
+    if fast_merge:
+        a_inv = v8_merge.merge(a_mat)
+    else:
+        # Exact block-doubling Cube merge: 16x16 -> 32x32 -> 64x64
+        m_d0 = torch.cat((a_mat[:, 0:16, 0:16], a_mat[:, 32:48, 32:48]), dim=0)
+        m_d1 = torch.cat((a_mat[:, 16:32, 16:32], a_mat[:, 48:64, 48:64]), dim=0)
+        a_off16 = torch.cat((a_mat[:, 16:32, 0:16], a_mat[:, 48:64, 32:48]), dim=0)
+        m_off16 = torch.bmm(torch.bmm(m_d1, a_off16), m_d0)
+        a_mat[:, 16:32, 0:16].copy_(m_off16[:num_blocks])
+        a_mat[:, 48:64, 32:48].copy_(m_off16[num_blocks:])
 
-    m_top = a_mat[:, 0:32, 0:32].contiguous()
-    m_bot_d = a_mat[:, 32:64, 32:64].contiguous()
-    a_bot32 = a_mat[:, 32:64, 0:32].contiguous()
-    m_bot_off = torch.bmm(torch.bmm(m_bot_d, a_bot32), m_top)
-    a_mat[:, 32:64, 0:32].copy_(m_bot_off)
-    a_inv = a_mat
+        m_top = a_mat[:, 0:32, 0:32].contiguous()
+        m_bot_d = a_mat[:, 32:64, 32:64].contiguous()
+        a_bot32 = a_mat[:, 32:64, 0:32].contiguous()
+        m_bot_off = torch.bmm(torch.bmm(m_bot_d, a_bot32), m_top)
+        a_mat[:, 32:64, 0:32].copy_(m_bot_off)
+        a_inv = a_mat
 
     u_flat = torch.bmm(a_inv, v_beta).reshape(num_v_heads, t_pad_total, head_dim)
     w_flat = torch.bmm(a_inv, k_beta_exp_g).reshape(num_v_heads, t_pad_total, head_dim)
@@ -929,6 +939,7 @@ def chunk_gated_delta_rule_27b_fast(
     use_qk_l2norm_in_kernel: bool = False,
     *,
     _fallback_fn: Any = None,
+    _return_state_view: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Drop-in Ascend C++ accelerated replacement for ``chunk_gated_delta_rule_310``."""
     _ensure_torch()
@@ -1073,7 +1084,11 @@ def chunk_gated_delta_rule_27b_fast(
         if not output_final_state:
             return out, None
         assert final_state_kv is not None
-        final_state = final_state_kv.transpose(-1, -2).contiguous()
+        # Only an internal FP32 midpoint is consumed directly by the inverse
+        # transpose above. Public outputs and persisted checkpoints stay dense.
+        final_state = final_state_kv.transpose(-1, -2)
+        if not _return_state_view:
+            final_state = final_state.contiguous()
         if initial_state is not None and initial_state.dtype != torch.float32:
             final_state = final_state.to(initial_state.dtype)
         return out, final_state
