@@ -30,7 +30,7 @@ def core():
 class TestPackedConv(unittest.TestCase):
     def test_no_dso_for_disabled_whole_or_non_target(self):
         for path, n in [('', 2048), ('', 1792), ('/v10.so', 4096), ('/v10.so', 3584),
-                        ('/v10.so', 8), ('/v10.so', 32), ('/v10.so', 2047)]:
+                        ('/v10.so', 8), ('/v10.so', 32), ('/v10.so', 127), ('/v10.so', 2049)]:
             c, x = core(), NS(shape=(n, 2560))
             with patch.dict(os.environ, QWEN38_V10_CONV_LIB=path), patch.object(packed, '_load') as load:
                 self.assertEqual(packed.qkv(c, x, False), ('q', 'k', 'v'))

@@ -20,29 +20,30 @@ __aicore__ inline void Fetch(LocalTensor<int8_t> slot, GlobalTensor<int8_t> w,
     SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
 }
 
+template <uint32_t LIVE_M>
 __aicore__ inline void Epilogue(LocalTensor<half> y, LocalTensor<float> nd,
                                LocalTensor<int32_t> dot, LocalTensor<float> ws,
                                const float* xs, uint32_t cols, bool reuse) {
-    // Fuse the conversion with the [cols/16,16,16] -> [8,cols] unpack:
+    // Fuse the conversion with the [cols/16,16,16] -> [LIVE_M,cols] unpack:
     // each repeat reads 16 int32 values and skips the padded rows entirely.
     UnaryRepeatParams unpack(1, 1, cols / 8, 2);
     for (uint32_t f = 0; f < cols / 16; ++f)
-        Cast(nd[f * 16], dot[f * MP * 16], RoundMode::CAST_NONE, 16, M, unpack);
+        Cast(nd[f * 16], dot[f * MP * 16], RoundMode::CAST_NONE, 16, LIVE_M, unpack);
     PipeBarrier<PIPE_V>();
     // Preserve v5 order 0, including both FP32 roundings before FP16.
     BinaryRepeatParams broadcast(1, 1, 1, cols / 8, cols / 8, 0);
     for (uint32_t j = 0; j < cols; j += 64)
-        Mul(nd[j], nd[j], ws[j], 64, M, broadcast);
+        Mul(nd[j], nd[j], ws[j], 64, LIVE_M, broadcast);
     PipeBarrier<PIPE_V>();
-    for (uint32_t r = 0; r < M; ++r)
+    for (uint32_t r = 0; r < LIVE_M; ++r)
         Muls(nd[r * cols], nd[r * cols], xs[r], cols);
     PipeBarrier<PIPE_V>();
     if (reuse) WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-    Cast(y, nd, RoundMode::CAST_NONE, M * cols);
+    Cast(y, nd, RoundMode::CAST_NONE, LIVE_M * cols);
 }
-} // namespace
 
-extern "C" __global__ __aicore__ void q8_nz_stream_mm(
+template <uint32_t LIVE_M>
+__aicore__ inline void q_nz_stream_mm_impl(
     __gm__ uint8_t* xPtr, __gm__ uint8_t* wPtr, __gm__ uint8_t* wsPtr,
     __gm__ uint8_t* xsPtr, __gm__ uint8_t* outPtr, uint32_t k, uint32_t n) {
     const uint32_t span = n / CORES, first = GetBlockIdx() * span;
@@ -52,8 +53,8 @@ extern "C" __global__ __aicore__ void q8_nz_stream_mm(
     x.SetGlobalBuffer((__gm__ int8_t*)xPtr, MP * k);
     w.SetGlobalBuffer((__gm__ int8_t*)wPtr, n * k);
     ws.SetGlobalBuffer((__gm__ float*)wsPtr, n);
-    xs.SetGlobalBuffer((__gm__ float*)xsPtr, M * 8);
-    out.SetGlobalBuffer((__gm__ half*)outPtr, M * n);
+    xs.SetGlobalBuffer((__gm__ float*)xsPtr, LIVE_M * 8);
+    out.SetGlobalBuffer((__gm__ half*)outPtr, LIVE_M * n);
 
     TPipe pipe;
     TBuf<TPosition::A1> x1Buf;
@@ -72,9 +73,9 @@ extern "C" __global__ __aicore__ void q8_nz_stream_mm(
     pipe.InitBuffer(cBuf, MP * NT * 4);
     pipe.InitBuffer(dotBuf, MP * NT * 4);
     pipe.InitBuffer(wsBuf, span * 4);
-    pipe.InitBuffer(xsBuf, M * 8 * 4);
-    pipe.InitBuffer(ndBuf, M * NT * 4);
-    pipe.InitBuffer(outBuf, M * NT * 2);
+    pipe.InitBuffer(xsBuf, LIVE_M * 8 * 4);
+    pipe.InitBuffer(ndBuf, LIVE_M * NT * 4);
+    pipe.InitBuffer(outBuf, LIVE_M * NT * 2);
     auto x1 = x1Buf.Get<int8_t>(), w1 = w1Buf.Get<int8_t>();
     auto a = aBuf.Get<int8_t>(), b = bBuf.Get<int8_t>();
     auto c = cBuf.Get<int32_t>(), dot = dotBuf.Get<int32_t>();
@@ -82,15 +83,15 @@ extern "C" __global__ __aicore__ void q8_nz_stream_mm(
     auto nd = ndBuf.Get<float>();
     auto y = outBuf.Get<half>();
 
-    DataCopy(rowScales, xs, M * 8);
+    DataCopy(rowScales, xs, LIVE_M * 8);
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     DataCopy(colScales, ws[first], span);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     DataCopy(x1, x, MP * k);
     Fetch(w1, w, first, 0, NT, KT, n);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    float tokenScale[M];
-    for (uint32_t i = 0; i < M; ++i) tokenScale[i] = rowScales.GetValue(i * 8);
+    float tokenScale[LIVE_M];
+    for (uint32_t i = 0; i < LIVE_M; ++i) tokenScale[i] = rowScales.GetValue(i * 8);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     DataCopyEnhancedParams opt;
     opt.blockMode = BlockMode::BLOCK_MODE_MATRIX;
@@ -103,8 +104,6 @@ extern "C" __global__ __aicore__ void q8_nz_stream_mm(
             const uint32_t offset = (chunk & 1) * SLOT;
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
             if (chunk + 1 < chunks) {
-                // The next K slice (or next N tile's first slice) may start
-                // as soon as MTE1 has drained that L1 slot two slices back.
                 const uint32_t nextT = p + KT < k ? t : t + NT;
                 const uint32_t nextP = p + KT < k ? p + KT : 0;
                 if (chunk) WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
@@ -135,12 +134,25 @@ extern "C" __global__ __aicore__ void q8_nz_stream_mm(
         DataCopy(dot, c, DataCopyParams(1, cols / 16, 0, 0), opt);
         if (t + NT < span) SetFlag<HardEvent::V_M>(EVENT_ID0);
         PipeBarrier<PIPE_V>();
-        Epilogue(y, nd, dot, colScales[t], tokenScale, cols, t != 0);
+        Epilogue<LIVE_M>(y, nd, dot, colScales[t], tokenScale, cols, t != 0);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        DataCopy(out[first + t], y, DataCopyParams(M, cols / 16, 0, (n - cols) / 16));
+        DataCopy(out[first + t], y, DataCopyParams(LIVE_M, cols / 16, 0, (n - cols) / 16));
         if (t + NT < span) SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
+}
+} // namespace
+
+extern "C" __global__ __aicore__ void q8_nz_stream_mm(
+    __gm__ uint8_t* xPtr, __gm__ uint8_t* wPtr, __gm__ uint8_t* wsPtr,
+    __gm__ uint8_t* xsPtr, __gm__ uint8_t* outPtr, uint32_t k, uint32_t n) {
+    q_nz_stream_mm_impl<M>(xPtr, wPtr, wsPtr, xsPtr, outPtr, k, n);
+}
+
+extern "C" __global__ __aicore__ void q16_nz_stream_mm(
+    __gm__ uint8_t* xPtr, __gm__ uint8_t* wPtr, __gm__ uint8_t* wsPtr,
+    __gm__ uint8_t* xsPtr, __gm__ uint8_t* outPtr, uint32_t k, uint32_t n) {
+    q_nz_stream_mm_impl<MP>(xPtr, wPtr, wsPtr, xsPtr, outPtr, k, n);
 }
 
 extern "C" int launch_dense_v6_mm(void* stream, uint8_t* x, uint8_t* w,
@@ -150,5 +162,15 @@ extern "C" int launch_dense_v6_mm(void* stream, uint8_t* x, uint8_t* w,
     if (!((k == 5120 && (n == 8704 || n == 4096)) ||
           ((k == 4352 || k == 1536) && n == 5120))) return -2;
     q8_nz_stream_mm<<<CORES, nullptr, stream>>>(x, w, ws, xs, out, k, n);
+    return 0;
+}
+
+extern "C" int launch_dense_v6_mm_q16(void* stream, uint8_t* x, uint8_t* w,
+                                      uint8_t* ws, uint8_t* xs, uint8_t* out,
+                                      uint32_t k, uint32_t n, uint32_t order) {
+    if (!x || !w || !ws || !xs || !out || order != 0) return -1;
+    if (!((k == 5120 && (n == 8704 || n == 4096)) ||
+          ((k == 4352 || k == 1536) && n == 5120))) return -2;
+    q16_nz_stream_mm<<<CORES, nullptr, stream>>>(x, w, ws, xs, out, k, n);
     return 0;
 }

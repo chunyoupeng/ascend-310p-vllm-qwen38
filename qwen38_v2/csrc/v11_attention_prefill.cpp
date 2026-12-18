@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Experimental v11 prefill. Opt-in only, see patches/v11_attn_prefill.py.
-// dav-m200. One request, 6 Q heads sharing one K/V, D=256. Only complete
-// 256-token chunks and prefixes. Input/output ND [Q,6,256], cache NZ64
+// Experimental v11/v12 prefill. Opt-in only, see patches/v11_attn_prefill.py.
+// dav-m200. One request, 6 Q heads sharing one K/V, D=256. Arbitrary single-seq
+// rows (1..4096) and kv_len (rows..204800). Input/output ND [Q,6,256], cache NZ64
 // [capacity,16,64,16]. Caller supplies the current INT32[3200] block table.
 #include "kernel_operator.h"
 
@@ -11,8 +11,8 @@ constexpr uint32_t CORES = 8, H = 6, R = 64, T = 256, D = 256, PAGE = 64, TABLE 
 constexpr uint32_t F = R * 16, S = R * T, KV = T * D, P = PAGE * D;
 constexpr float NEG = -1.0e30f;
 // UB: logits/PV and O ping-pong (128 KiB), cast (32), tree (36),
-// diagonal (16), stats (1.25), table (12.5), bank padding (.75). No GM scratch.
-static_assert(2*S*4 + S*2 + (9*F + R*R + 5*R + TABLE + 192)*4 <= 256*1024);
+// diagonal (16), stats (1.25), table (12.5), bank/mask padding (1.0). No GM scratch.
+static_assert(2*S*4 + S*2 + (9*F + R*R + 5*R + TABLE + 256)*4 <= 256*1024);
 static_assert((2*S + 4*KV)*2 <= 1024*1024); // L1
 static_assert(2*S*2 <= 64*1024 && KV <= 64*1024 && 2*S*4 <= 256*1024); // L0A/B/C
 
@@ -61,12 +61,52 @@ __aicore__ inline void InitMask(LocalTensor<float> mask) {
     PipeBarrier<PIPE_V>();
 }
 
+// Exact causal + tail-page mask on NZ score tile x[16, R, 16] for unaligned
+// start positions or partial last Q-tiles: keep iff pos_k < length and
+// pos_k <= pos + r. Overwrites masked lanes directly with NEG.
+__aicore__ inline void ApplyExactMask(LocalTensor<float> x, uint32_t tileStart,
+                                      uint32_t pos, uint32_t validRows, uint32_t length) {
+    const uint32_t lastPos = pos + validRows - 1;
+    for (uint32_t f = 0; f < 16; ++f) {
+        const uint32_t k0 = tileStart + f * 16;
+        if (k0 + 15 <= pos) continue;
+        if (k0 > lastPos) {
+            Duplicate<float>(x[f * F], NEG, (16 - f) * F);
+            break;
+        }
+        const uint32_t fullMask = (k0 > pos) ? ((k0 - pos < validRows) ? (k0 - pos) : validRows) : 0;
+        if (fullMask) Duplicate<float>(x[f * F], NEG, fullMask * 16);
+        const uint32_t partialEnd = (k0 + 15 > pos)
+            ? ((k0 + 15 - pos < validRows) ? (k0 + 15 - pos) : validRows)
+            : 0;
+        for (uint32_t r = fullMask; r < partialEnd; ++r) {
+            const uint32_t keep = (pos + r) - k0 + 1;
+            uint64_t bits[2] = {(0xffffULL << keep) & 0xffffULL, 0};
+            Duplicate<float>(x[f * F + r * 16], NEG, bits, 1, 1, 2);
+        }
+        if (validRows < R) {
+            if (k0 >= length) {
+                Duplicate<float>(x[f * F + validRows * 16], NEG, (R - validRows) * 16);
+            } else if (k0 + 15 >= length) {
+                const uint32_t keep = length - k0;
+                uint64_t bits[2] = {(0xffffULL << keep) & 0xffffULL, 0};
+                Duplicate<float>(x[f * F + validRows * 16], NEG, bits,
+                                 static_cast<uint8_t>(R - validRows), 1, 2);
+            }
+        }
+    }
+    PipeBarrier<PIPE_V>();
+}
+
 // Two [16,128,16] K slabs plus four page-major V pages in each L1 slot.
+// Clamp out-of-range logical page indices on the tail tile to numPages - 1.
 __aicore__ inline void Fetch(LocalTensor<half> slot, GlobalTensor<half> k,
                             GlobalTensor<half> v, LocalTensor<int32_t> bt,
-                            uint32_t tile) {
+                            uint32_t tile, uint32_t numPages) {
     for (uint32_t j = 0; j < 4; ++j) {
-        uint32_t page = static_cast<uint32_t>(bt.GetValue(tile*4+j));
+        const uint32_t pageIdx = tile * 4 + j;
+        const uint32_t clamped = pageIdx < numPages ? pageIdx : (numPages - 1);
+        uint32_t page = static_cast<uint32_t>(bt.GetValue(clamped));
         auto key = slot[(j/2)*2*P + (j%2)*PAGE*16];
         DataCopy(key, k[page*P], DataCopyParams(16, 64, 0, 64));
         DataCopy(slot[KV+j*P], v[page*P], P);
@@ -166,7 +206,7 @@ extern "C" __global__ __aicore__ void v11_prefill_nz64(
     pipe.InitBuffer(ab, 2*S*2);
     pipe.InitBuffer(bb, KV);
     pipe.InitBuffer(cb, 2*S*4);
-    pipe.InitBuffer(ub, (2*S+64)*4);
+    pipe.InitBuffer(ub, (2*S+128)*4);
     pipe.InitBuffer(tmpBuf, (9*F+5*R+128)*4);
     pipe.InitBuffer(btBuf, TABLE*4);
     pipe.InitBuffer(diagBuf, R*R*4);
@@ -181,27 +221,47 @@ extern "C" __global__ __aicore__ void v11_prefill_nz64(
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     InitMask(diag);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    for (uint32_t i=0; i<length/PAGE; ++i) {
+    const uint32_t numPages = (length + PAGE - 1) / PAGE;
+    const uint32_t qBlocks = (rows + R - 1) / R;
+    for (uint32_t i=0; i<numPages; ++i) {
         if (static_cast<uint32_t>(bt.GetValue(i)) >= capacity) {
             // Invalid block metadata is outside the backend contract. Never
             // dereference that page, or return uninitialized allocator data.
             Duplicate<half>(p, static_cast<half>(0.0f), S);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            for (uint32_t j=GetBlockIdx(); j<rows/R*H; j+=CORES) DataCopy(out[j*S], p, S);
+            for (uint32_t job=GetBlockIdx(); job<qBlocks*H; job+=CORES) {
+                const uint32_t start = (job / H) * R;
+                const uint32_t validRows = rows - start < R ? rows - start : R;
+                const uint32_t base = (start * H + job % H) * D;
+                for (uint32_t f=0; f<16; ++f)
+                    DataCopy(out[base+f*16], p[f*F], DataCopyParams(validRows, 1, 0, H*16-1));
+            }
             return;
         }
     }
 
     // Every group of T consecutive query tokens gives 24 equal-size jobs:
     // three per core, visiting the same logical pages for L2 reuse.
-    for (uint32_t job = GetBlockIdx(); job < rows/R*H; job += CORES) {
-        uint32_t start = job/H*R, base = (start*H + job%H)*D;
-        uint32_t pos = length - rows + start, tiles = pos/T + 1;
+    for (uint32_t job = GetBlockIdx(); job < qBlocks*H; job += CORES) {
+        const uint32_t start = (job / H) * R;
+        const uint32_t validRows = rows - start < R ? rows - start : R;
+        const uint32_t base = (start * H + job % H) * D;
+        const uint32_t pos = length - rows + start;
+        const uint32_t lastPos = pos + validRows - 1;
+        const uint32_t tiles = lastPos / T + 1;
+        if (validRows < R) {
+            Duplicate<half>(p, static_cast<half>(0.0f), S);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            DataCopy(q1, p, S);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        }
         for (uint32_t f=0; f<16; ++f)
-            DataCopy(q1[f*F], q[base+f*16], DataCopyParams(R, 1, H*16-1, 0));
+            DataCopy(q1[f*F], q[base+f*16], DataCopyParams(validRows, 1, H*16-1, 0));
         SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
-        Fetch(kv, k, v, bt, 0);
+        Fetch(kv, k, v, bt, 0, numPages);
         WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
         LoadData2DParams ldQ(0, 16, 4, 0, 0, false, 0);
         for (uint32_t i = 0; i < 4; ++i) LoadData(a[i*4096], q1[i*256], ldQ);
@@ -214,7 +274,7 @@ extern "C" __global__ __aicore__ void v11_prefill_nz64(
             auto x = pair[(t%2)*(S+64)], prev = pair[((t+1)%2)*(S+64)];
             if (t+1 < tiles) {
                 if (t) WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
-                Fetch(kv[2*KV-off], k, v, bt, t+1);
+                Fetch(kv[2*KV-off], k, v, bt, t+1, numPages);
             }
             WaitFlag<HardEvent::M_V>(EVENT_ID0);
             ToUB(x, c);
@@ -228,11 +288,16 @@ extern "C" __global__ __aicore__ void v11_prefill_nz64(
             LoadV(b, kv[off+KV]);
             Muls(x, x, 0.0625f, S);
             PipeBarrier<PIPE_V>();
-            if (t+1 == tiles) {
-                uint32_t begin = (pos%T)*R;
-                Add(x[begin], x[begin], diag, R*R);
-                if (begin+R*R < S) Duplicate<float>(x[begin+R*R], NEG, S-begin-R*R);
-                PipeBarrier<PIPE_V>();
+            const uint32_t tileStart = t * T;
+            if (tileStart + T - 1 > pos) {
+                if ((pos % R) == 0 && validRows == R) {
+                    uint32_t begin = (pos%T)*R;
+                    Add(x[begin], x[begin], diag, R*R);
+                    if (begin+R*R < S) Duplicate<float>(x[begin+R*R], NEG, S-begin-R*R);
+                    PipeBarrier<PIPE_V>();
+                } else {
+                    ApplyExactMask(x, tileStart, pos, validRows, length);
+                }
             }
             ReduceRows<true>(newMax, x, tmp);
             Max(newMax, newMax, m, R); PipeBarrier<PIPE_V>();
@@ -275,7 +340,7 @@ extern "C" __global__ __aicore__ void v11_prefill_nz64(
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         for (uint32_t f=0; f<16; ++f)
-            DataCopy(out[base+f*16], p[f*F], DataCopyParams(R, 1, 0, H*16-1));
+            DataCopy(out[base+f*16], p[f*F], DataCopyParams(validRows, 1, 0, H*16-1));
         PipeBarrier<PIPE_ALL>(); // next job may overwrite Q, K/V, and output scratch
     }
 }
@@ -283,9 +348,10 @@ extern "C" __global__ __aicore__ void v11_prefill_nz64(
 extern "C" int launch_full_attn_v11_prefill(void* stream, uint8_t* q, uint8_t* k,
     uint8_t* v, uint8_t* table, uint8_t* out, uint32_t capacity,
     uint32_t rows, uint32_t length) {
+    const uint32_t numPages = (length + PAGE - 1) / PAGE;
     if (!q || !k || !v || !table || !out || !capacity || capacity > 65536 ||
-        !rows || rows > 4096 || rows%T || length%T || length < rows ||
-        length > TABLE*PAGE || length > capacity*PAGE) return -1;
+        !rows || rows > 4096 || length < rows ||
+        length > TABLE*PAGE || numPages > capacity) return -1;
     v11_prefill_nz64<<<CORES, nullptr, stream>>>(q, k, v, table, out, capacity, rows, length);
     return 0;
 }

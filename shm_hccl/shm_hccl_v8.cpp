@@ -3,7 +3,7 @@
 //   bash build_shm.sh shm_hccl_v8.cpp /tmp/libshm_hccl_v8.so
 // Run bench_v7_large.py with SHM_HCCL_V8_PIPE=1 and the above library.
 // Set SHM_HCCL_V8_PIPE=2 instead for direct DMA to/from tmpfs without staging.
-// Set SHM_HCCL_V8_MIN_ROWS=1024 for 1024..4096 x 5120 (element count only).
+// Set SHM_HCCL_V8_MIN_ROWS=512 (512..4096) for 512..4096 x 5120 (element count only).
 // SHM_HCCL_V8_THREADS=4,8,10 overrides only the pipeline's OpenMP team.
 // For PIPE=1 only: SHM_HCCL_V8_SLOTS=1 or 2 reuses shared scratch. Default 0.
 // SHM_HCCL_V8_LANE_GATHER=1 stripes gather across ranks for PIPE=1, SLOTS=1.
@@ -62,9 +62,10 @@ static void pipe_prepare(ShmComm *c) {
     const char *rows = getenv("SHM_HCCL_V8_MIN_ROWS");
     unsigned min_rows = 4096;
     if (rows) {
-        if (strlen(rows) != 4 || strspn(rows, "0123456789") != 4) return;
+        const size_t len = strlen(rows);
+        if (len < 3 || len > 4 || strspn(rows, "0123456789") != len) return;
         min_rows = (unsigned)atoi(rows);
-        if (min_rows < 1024 || min_rows > 4096) return;
+        if (min_rows < 512 || min_rows > 4096) return;
     }
     const char *reuse = getenv("SHM_HCCL_V8_SLOTS");
     unsigned slots = 0;
@@ -202,8 +203,8 @@ static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool 
     };
     // Each rank's shard starts on a 128 B line (64 FP16 elements), even
     // on the last tile: total is a multiple of 5120 * 2, hence of 4 * 128.
-    // At >=1024 rows and <=32 tiles, rounding up adds <16 KiB overall;
-    // the last tile is nonempty and 4*pitch always fits 40 MiB of scratch.
+    // At >=512 rows and <=32 tiles, rounding up adds <16 KiB overall;
+    // the last tile is nonempty (>=148 KiB) and 4*pitch fits 40 MiB of scratch.
     const size_t pitch = ((total + tiles * 512 - 1) / (tiles * 512)) * 512;
     auto tile_bytes = [&](unsigned t) { return t + 1 == tiles ? total - t * pitch : pitch; };
     auto *reg = c->region;
@@ -252,9 +253,19 @@ static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool 
                 }
             }
         } else if (!direct) {
+            size_t pub_blk = kBlock;
+            if (bytes < static_cast<size_t>(nt) * kBlock) {
+                pub_blk = ((bytes / static_cast<size_t>(nt) + 127) / 128) * 128;
+                if (pub_blk < 128) pub_blk = 128;
+                if (pub_blk > kBlock) pub_blk = kBlock;
+            }
+            const size_t pub_blocks = (bytes + pub_blk - 1) / pub_blk;
             #pragma omp parallel for schedule(static) num_threads(nt)
-            for (size_t i = 0; i < bytes; i += kBlock)
-                memcpy(reg->in_buf[rank] + scratch + i, input + i, bytes - i < kBlock ? bytes - i : kBlock);
+            for (size_t b = 0; b < pub_blocks; ++b) {
+                const size_t i = b * pub_blk;
+                memcpy(reg->in_buf[rank] + scratch + i, input + i,
+                       bytes - i < pub_blk ? bytes - i : pub_blk);
+            }
         }
         lap(1);
         pipe_publish(reg->rank_sync, rank, &RankSync::pipe_input, seq);
@@ -289,12 +300,18 @@ static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool 
                 }
             }
         } else if (!direct) {
-            const size_t blocks = (part + kBlock - 1) / kBlock;
+            size_t gath_blk = kBlock;
+            if (4 * part < static_cast<size_t>(nt) * kBlock) {
+                gath_blk = ((4 * part / static_cast<size_t>(nt) + 127) / 128) * 128;
+                if (gath_blk < 128) gath_blk = 128;
+                if (gath_blk > kBlock) gath_blk = kBlock;
+            }
+            const size_t blocks = (part + gath_blk - 1) / gath_blk;
             #pragma omp parallel for schedule(static) num_threads(nt)
             for (size_t b = 0; b < 4 * blocks; ++b) {
-                const size_t r = b / blocks, i = (b % blocks) * kBlock;
+                const size_t r = b / blocks, i = (b % blocks) * gath_blk;
                 memcpy(output + r * part + i, reg->in_buf[r] + sum_off + i,
-                       part - i < kBlock ? part - i : kBlock);
+                       part - i < gath_blk ? part - i : gath_blk);
             }
         }
         lap(5);
@@ -346,7 +363,7 @@ static void pipe_job(void *arg) {
 
 extern "C" int shm_v11_kick(ShmComm *c, void *dst, const void *src, size_t rows) {
     if (!c || !dst || !src || !shm_v8_lane_gather(c) || c->world_size != 4 || c->fp16_reduce ||
-        (rows != 2048 && rows != 1792) || rows < c->pipe_min_rows) return -1;
+        rows > 2048 || (rows % 16) != 0 || rows < c->pipe_min_rows) return -1;
     void *stream = flush_npu_stream();  // drain torch_npu's submission queue, not device
     auto *job = static_cast<PipeJob *>(malloc(sizeof(PipeJob)));
     if (!job) return -1;

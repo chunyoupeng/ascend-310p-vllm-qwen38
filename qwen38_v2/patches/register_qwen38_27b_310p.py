@@ -536,6 +536,19 @@ def install_all(*, strict_ops: bool = False, eager: bool = False) -> dict[str, s
         split.install(on_module_imported)
         status["v4_split_attn"] = "ok"
 
+    if os.getenv("QWEN38_DDTREE") == "1":
+        ddtree = _import_peer_module("ddtree_27b")
+        if ddtree is None:
+            raise ModuleNotFoundError("QWEN38_DDTREE=1 requires ddtree_27b.py")
+        status["ddtree_27b"] = ddtree.install(on_module_imported)
+
+    if os.getenv("QWEN38_HICACHE") == "1":
+        hicache = _import_peer_module("hicache_27b_310p")
+        if hicache is None:
+            raise ModuleNotFoundError("QWEN38_HICACHE=1 requires hicache_27b_310p.py")
+        hicache.install(on_module_imported)
+        status["hicache_27b_310p"] = "ok"
+
     _INSTALLED = True
     _INSTALLED_STATUS = status
     logger.debug("[qwen38_27b_310p] Installed status (eager=%s): %s", eager, status)

@@ -6,8 +6,30 @@
 #   bash run_qwen38_27b_v034_310p.sh
 #   PORT=8004 CONTAINER_NAME=qwen38-27b-v034 bash run_qwen38_27b_v034_310p.sh
 #   ENFORCE_EAGER=1 bash run_qwen38_27b_v034_310p.sh
+#   OVERRIDE_GENERATION_CONFIG='{"temperature":0.6,"top_p":0.95,"top_k":20}' bash run_qwen38_27b_v034_310p.sh
 #   QWEN38_STEP_TIMER=1 QWEN38_STEP_TIMER_SYNC=1 bash run_qwen38_27b_v034_310p.sh
 set -euo pipefail
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --override-generation-config)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --override-generation-config requires a JSON argument" >&2
+        exit 1
+      fi
+      OVERRIDE_GENERATION_CONFIG="$2"
+      shift 2
+      ;;
+    --override-generation-config=*)
+      OVERRIDE_GENERATION_CONFIG="${1#*=}"
+      shift
+      ;;
+    *)
+      echo "ERROR: Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
 
 PORT="${PORT:-8004}"
 CONTAINER_NAME="${CONTAINER_NAME:-qwen38-27b-v034}"
@@ -109,6 +131,16 @@ fi
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
 CAPTURE_SIZES="${CAPTURE_SIZES:-[8, 16, 24, 32, 48, 64]}"
+if [ -z "${OVERRIDE_GENERATION_CONFIG+x}" ]; then
+  OVERRIDE_GENERATION_CONFIG='{"temperature": 1.0}'
+fi
+
+if [ -n "${OVERRIDE_GENERATION_CONFIG}" ] && command -v python3 >/dev/null 2>&1; then
+  if ! python3 -c 'import json,sys; obj=json.loads(sys.argv[1]); assert isinstance(obj, dict)' "${OVERRIDE_GENERATION_CONFIG}" >/dev/null 2>&1; then
+    echo "ERROR: OVERRIDE_GENERATION_CONFIG must be a valid JSON object: ${OVERRIDE_GENERATION_CONFIG}" >&2
+    exit 1
+  fi
+fi
 
 if [[ "${QWEN38_SPLIT_KV}" == 1 ]]; then
   if [[ "${QWEN38_310P_PATCHES}" != 1 || ! -f "${PATCH_DIR}/v4_split_attn.py" ]]; then
@@ -200,11 +232,14 @@ SERVE_ARGS=(
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
   --safetensors-load-strategy prefetch
   --enable-prompt-tokens-details
-  --override-generation-config '{"temperature": 1.0}'
   --enable-auto-tool-choice
   --tool-call-parser qwen3_coder
   --reasoning-parser qwen3
 )
+
+if [ -n "${OVERRIDE_GENERATION_CONFIG}" ]; then
+  SERVE_ARGS+=(--override-generation-config "${OVERRIDE_GENERATION_CONFIG}")
+fi
 
 if [ -n "${KV_CACHE_MEMORY}" ]; then
   SERVE_ARGS+=(--kv-cache-memory-bytes "${KV_CACHE_MEMORY}")
@@ -316,7 +351,7 @@ docker run -d --name "${CONTAINER_NAME}" \
   -e "SHM_HCCL_LARGE_OVERLAP=${SHM_HCCL_LARGE_OVERLAP}" \
   -e "SHM_HCCL_PART_MIN=${SHM_HCCL_PART_MIN}" \
   -e "SHM_HCCL_STATS=${SHM_HCCL_STATS}" \
-  "${EXTRA_ENV[@]}" \
+  ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
   "${IMAGE}" \
   bash -c 'export PYTHONPATH="${QWEN38_PATCH_DIR}:${PYTHONPATH:-}"; exec "$@"' -- "${SERVE_ARGS[@]}"
 

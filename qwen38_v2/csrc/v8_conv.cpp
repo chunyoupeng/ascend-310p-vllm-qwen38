@@ -16,7 +16,8 @@ constexpr uint32_t E = TILE * D;
 extern "C" __global__ __aicore__ void v8_conv_prefill_fp16_kernel(
     __gm__ uint8_t* xPtr, __gm__ uint8_t* wPtr, __gm__ uint8_t* statePtr,
     __gm__ uint8_t* slotPtr, __gm__ uint8_t* initialPtr, __gm__ uint8_t* outPtr,
-    uint32_t rows, uint32_t pitch, uint32_t slots, uint32_t stateLen) {
+    uint32_t rows, uint32_t pitch, uint32_t slots, uint32_t stateLen,
+    uint32_t ckptRow, __gm__ uint8_t* ckptSlotPtr) {
     // Each core owns disjoint channels for ALL times, including read and
     // writeback of initial state. A time split could race the first tile.
     const uint32_t col = AscendC::GetBlockIdx() * D;
@@ -100,33 +101,56 @@ extern "C" __global__ __aicore__ void v8_conv_prefill_fp16_kernel(
         auto result = output.DeQue<half>();
 #ifdef QWEN38_V10_QKV_STORE
         static_assert(D == 320 && TILE == 32 && C == 2560);
-        StoreQkv(out, result, rows, t, col);
+        StoreQkv(out, result, rows, t, col, n);
 #else
         AscendC::DataCopy(out[t * C + col], result,
                           AscendC::DataCopyParams(static_cast<uint16_t>(n), D/16, 0, gap));
 #endif
         output.FreeTensor(result);
     }
-    // Last three raw input rows; leave all speculative history beyond them alone.
+    // Optional mid-chunk 3-row raw input checkpoint saved to the 512-aligned slot.
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID5);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID5);
+    if (ckptRow >= H && ckptRow <= rows && ckptSlotPtr != nullptr) {
+        AscendC::GlobalTensor<int32_t> ckptIndex;
+        ckptIndex.SetGlobalBuffer((__gm__ int32_t*)ckptSlotPtr, 1);
+        const int32_t ckptSlot = ckptIndex.GetValue(0);
+        if (ckptSlot >= 0 && static_cast<uint32_t>(ckptSlot) < slots) {
+            const uint64_t ckptBase = static_cast<uint64_t>(ckptSlot) * stateLen * C + col;
+            AscendC::DataCopy(w16, x[(ckptRow - H) * pitch + col], AscendC::DataCopyParams(H, D/16, xGap, 0));
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID5);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID5);
+            AscendC::DataCopy(state[ckptBase], w16, AscendC::DataCopyParams(H, D/16, 0, gap));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+        }
+    }
+    // Last three raw input rows; leave all speculative history beyond them alone.
     AscendC::DataCopy(w16, x[(rows - H) * pitch + col], AscendC::DataCopyParams(H, D/16, xGap, 0));
     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID5);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID5);
     AscendC::DataCopy(state[base], w16, AscendC::DataCopyParams(H, D/16, 0, gap));
 }
 
-extern "C" int launch_gdn_v8_conv(void* stream, void* x, void* w, void* state,
-                                   void* slot, void* initial, void* out,
-                                   uint32_t rows, uint32_t pitch, uint32_t slots, uint32_t stateLen) {
-#ifdef QWEN38_V10_QKV_STORE
-    if (rows != 2048 && rows != 1792) return -1;
-#endif
+extern "C" int launch_gdn_v8_conv_ckpt(void* stream, void* x, void* w, void* state,
+                                       void* slot, void* initial, void* out,
+                                       uint32_t rows, uint32_t pitch, uint32_t slots,
+                                       uint32_t stateLen, uint32_t ckptRow, void* ckptSlot) {
+    if (!x || !w || !out || !state || !slot || !initial) return -1;
     if (rows < 32 || rows > 4096 || (pitch != C && pitch != 4096) || !slots || stateLen < H) return -1;
+    if (ckptRow != 0 && (ckptRow < H || ckptRow > rows || !ckptSlot)) return -1;
     v8_conv_prefill_fp16_kernel<<<CORES, nullptr, stream>>>(
         reinterpret_cast<uint8_t*>(x), reinterpret_cast<uint8_t*>(w),
         reinterpret_cast<uint8_t*>(state), reinterpret_cast<uint8_t*>(slot),
         reinterpret_cast<uint8_t*>(initial), reinterpret_cast<uint8_t*>(out),
-        rows, pitch, slots, stateLen);
+        rows, pitch, slots, stateLen, ckptRow, reinterpret_cast<uint8_t*>(ckptSlot));
     return 0;
+}
+
+extern "C" int launch_gdn_v8_conv(void* stream, void* x, void* w, void* state,
+                                   void* slot, void* initial, void* out,
+                                   uint32_t rows, uint32_t pitch, uint32_t slots, uint32_t stateLen) {
+    return launch_gdn_v8_conv_ckpt(
+        stream, x, w, state, slot, initial, out,
+        rows, pitch, slots, stateLen, 0U, nullptr);
 }

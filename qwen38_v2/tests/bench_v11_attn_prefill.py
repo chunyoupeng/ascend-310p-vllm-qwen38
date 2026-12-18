@@ -23,7 +23,7 @@ CHUNKS = [(4096, n * 4096) for n in range(1, 5)] + [(3584, 19968)]
 
 
 def valid_chunk(rows, length):
-    return 0 < rows <= 4096 and rows <= length <= MAX_LEN and rows % TILE == length % TILE == 0
+    return 0 < rows <= 4096 and rows <= length <= MAX_LEN
 
 
 def causal_mask(rows, length):
@@ -35,12 +35,13 @@ def inputs(rows, length, probe):
     q = torch.randn(rows, H, D).half()
     k, v = [torch.randn(length, D).half() for _ in range(2)]
     if probe:
-        # Mark all columns of the last tile, including every 64-row diagonal.
+        # Mark up to the last min(rows, TILE) columns so every diagonal/tail boundary is probed.
+        mark = min(rows, TILE)
         q[:, :, 0] = 16
         k[:, 0] = 0
-        k[-TILE:, 0] = 14
+        k[-mark:, 0] = 14
         v.zero_()
-        v[-TILE:] = torch.eye(TILE)
+        v[-mark:, :mark] = torch.eye(mark)
     return q, k, v
 
 
@@ -58,43 +59,62 @@ def reference(q, k, v):
     return out
 
 
-def check(actual, ref, probe):
+def check(actual, ref, probe, *, max_err=0.003, max_rel=0.003):
     if probe:
         rows = len(actual)
-        future = (torch.arange(TILE) + rows - TILE) > torch.arange(rows)[:, None]
-        if actual.masked_select(future[:, None]).count_nonzero():
+        mark = min(rows, TILE)
+        # Future columns within the last `mark` columns of KV must have exact 0.
+        # Since V[-mark:, :mark] = I, lane `c` corresponds to global key `length - mark + c`.
+        # Query row `q_idx` has global position `length - rows + q_idx`, so lane `c`
+        # is future iff `length - mark + c > length - rows + q_idx` <-> `c + rows - mark > q_idx`.
+        future = (torch.arange(mark) + rows - mark) > torch.arange(rows)[:, None]
+        if actual[:, :, :mark].masked_select(future[:, None]).count_nonzero():
             raise AssertionError('future KV leak')
     diff = actual.float() - ref
     err = diff.abs().max().item()
     rel = (diff.norm() / ref.norm().clamp_min(1e-12)).item()
-    if not (err <= 0.003 and rel <= 0.003):
+    if not (err <= max_err and rel <= max_rel):
         raise AssertionError(f'FP32 max_abs={err:.6g}, relative_L2={rel:.6g}')
     return err, rel
 
 
 def online_oracle(q, k, v):
     """CPU emulation of causal tile visits and Cube rounding, not device timing."""
-    if not valid_chunk(len(q), len(k)) or k.shape != v.shape:
-        raise ValueError('requires a full tile-aligned chunk')
+    rows, length = len(q), len(k)
+    if not valid_chunk(rows, length) or k.shape != v.shape:
+        raise ValueError('requires 0 < rows <= 4096 and rows <= length <= MAX_LEN')
     out = torch.empty_like(q)
-    for start in range(0, len(q), PAGE):
-        pos = len(k) - len(q) + start
-        x = q[start:start+PAGE].float().flatten(0, 1)
+    # Pad K/V to whole 256-token tiles with huge finite sentinels to verify masking
+    # never lets pos_k >= length leak into outputs.
+    pad_len = ((length + TILE - 1) // TILE) * TILE
+    if pad_len > length:
+        k_pad = torch.cat([k, torch.full((pad_len - length, D), 14.0, dtype=k.dtype)], dim=0)
+        v_pad = torch.cat([v, torch.full((pad_len - length, D), 64.0, dtype=v.dtype)], dim=0)
+    else:
+        k_pad, v_pad = k, v
+    for start in range(0, rows, PAGE):
+        valid = min(PAGE, rows - start)
+        pos = length - rows + start
+        last_pos = pos + valid - 1
+        x = q[start:start+valid].float().flatten(0, 1)
         m = torch.full((len(x), 1), -torch.inf)
         l = torch.zeros_like(m)
         acc = torch.zeros_like(x)
-        for j in range(0, pos + 1, TILE):
-            score = x @ k[j:j+TILE].float().T / 16
-            if j + TILE > pos:
-                mask = j + torch.arange(TILE) > pos + torch.arange(PAGE)[:, None]
+        tiles = last_pos // TILE + 1
+        for t in range(tiles):
+            j = t * TILE
+            score = x @ k_pad[j:j+TILE].float().T / 16
+            if j + TILE - 1 > pos:
+                cols = j + torch.arange(TILE)
+                mask = (cols >= length) | (cols > pos + torch.arange(valid)[:, None])
                 score.masked_fill_(mask.repeat_interleave(H, 0), -torch.inf)
             new_m = torch.maximum(m, score.amax(-1, keepdim=True))
             alpha = (m - new_m).exp()
             prob = (score - new_m).exp() * 32768
             l = l * alpha + prob.sum(-1, keepdim=True)
-            acc = acc * alpha + prob.half().float() @ v[j:j+TILE].float()
+            acc = acc * alpha + prob.half().float() @ v_pad[j:j+TILE].float()
             m = new_m
-        out[start:start+PAGE] = (acc/l).view(PAGE, H, D)
+        out[start:start+valid] = (acc/l).view(valid, H, D)
     return out
 
 
@@ -136,9 +156,19 @@ class Case:
         self.k, self.v = (x[:, None].to(device) for x in (k, v))
         table = torch.randperm(self.capacity, dtype=torch.int32)[:MAX_LEN//PAGE]
         self.table = table.view(1, -1).to(device)
-        slots = (table[:self.length//PAGE, None]*PAGE + torch.arange(PAGE, dtype=torch.int32)).flatten()
+        num_pages = (self.length + PAGE - 1) // PAGE
+        all_slots = (table[:num_pages, None]*PAGE + torch.arange(PAGE, dtype=torch.int32)).flatten()
+        # Poison tail slots beyond self.length with huge finite sentinels to verify zero OOB leak.
+        tail_count = num_pages * PAGE - self.length
+        if tail_count > 0:
+            poison_k = torch.full((tail_count, 1, D), 14.0, dtype=torch.float16, device=device)
+            poison_v = torch.full((tail_count, 1, D), 64.0, dtype=torch.float16, device=device)
+            self.npu._npu_reshape_and_cache(key=poison_k, value=poison_v, key_cache=self.cache[0],
+                                            value_cache=self.cache[1],
+                                            slot_indices=all_slots[self.length:].to(device))
+        slots = all_slots[:self.length]
         for offset in range(0, self.length, 4096):
-            sl = slice(offset, offset+4096)
+            sl = slice(offset, min(offset+4096, self.length))
             self.npu._npu_reshape_and_cache(key=self.k[sl], value=self.v[sl], key_cache=self.cache[0],
                                             value_cache=self.cache[1], slot_indices=slots[sl].to(device))
         tensors = (self.q, *self.cache, self.table, self.out)
@@ -236,7 +266,7 @@ def main():
     chunks = args.chunk or CHUNKS
     if (min(args.rounds, args.iters) <= 0 or args.device < 0 or not all(valid_chunk(*c) for c in chunks)
             or bool(args.library) != (args.candidate == 'custom')):
-        parser.error('positive rounds/iters; Q,KV multiples of 256; Q<=4096; Q<=KV<=204800; custom needs --library')
+        parser.error('positive rounds/iters; 0<Q<=4096; Q<=KV<=204800; custom needs --library')
     import torch_npu
     device = torch.device(f'npu:{args.device}')
     torch.npu.set_device(device)

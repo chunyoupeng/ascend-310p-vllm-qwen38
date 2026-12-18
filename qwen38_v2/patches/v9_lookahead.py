@@ -20,8 +20,10 @@ import types
 
 if __package__:
     from . import v9_pipeline as v9
+    from . import v11_dense as _v11_dense
 else:
     import v9_pipeline as v9
+    import v11_dense as _v11_dense
 
 logger = logging.getLogger(__name__)
 _QKVZ_NZ = os.getenv('QWEN38_V11_QKVZ_NZ') == '1'
@@ -124,18 +126,20 @@ class _SplitZ:
     """Two local [half,12,128] views, consumed by the same z[span] API as v9."""
 
     def __init__(self, halves, rows):
-        self.half = rows // 2
+        self.rows = rows
+        self.half, self.hi_rows = _v11_dense.split_half_rows(rows)
         # Each view keeps its QKVZ storage alive even when second() replaces
         # the low mixed-QKV input. No copy, no device read, same 4096 stride.
         if _QKVZ_NZ:
             self.lo, self.hi = halves  # quant() reads Z starting at physical slab 160
         else:
-            self.lo, self.hi = (t[:, 2560:].view(self.half, 12, 128) for t in halves)
+            self.lo = halves[0][:, 2560:].view(self.half, 12, 128)
+            self.hi = halves[1][:, 2560:].view(self.hi_rows, 12, 128)
 
     def __getitem__(self, span):
         if span == slice(0, self.half):
             return self.lo
-        if span == slice(self.half, 2 * self.half):
+        if span == slice(self.half, self.rows):
             return self.hi
         raise ValueError('expected exactly one v9 GDN half')
 
@@ -171,17 +175,26 @@ def _advance(torch, dense, lib, comm, side, layer, r, z, parts, pending, split_z
             gdn.out_proj.weight_scale, float(gdn.norm.eps), act, 2)
 
     def next_input(out, residual, span):
+        span_m = span.stop - span.start
         if _FUSED_BA:
-            import v11_dense
+            try:
+                from . import v11_dense
+            except ImportError:
+                import v11_dense
             q, xs = v11_dense.ba_norm_into(torch, out[span], residual[span], nw, next_r[span],
                                            fp16[span], neps, pending.gdn.in_proj_ba.weight)
         else:
             q, xs = v9.edges.norm_into(torch, dense, out, residual, nw, span, next_r, fp16, neps)
         if _QKVZ_NZ:
-            import v11_dense
+            try:
+                from . import v11_dense
+            except ImportError:
+                import v11_dense
             qkvz = v11_dense.qbm(torch, q, iw, iscale, xs)
         else:
             qkvz = mm(q, iw, iscale, xs)
+            if qkvz.shape[0] != span_m:
+                qkvz = qkvz[:span_m]
         pending.stage(span, fp16, qkvz)
         return qkvz
 
@@ -197,7 +210,8 @@ def _advance(torch, dense, lib, comm, side, layer, r, z, parts, pending, split_z
         # The original suffix consumes a full QKVZ, not the split-z adapter.
         if _QKVZ_NZ:
             import torch_npu
-            qkvz = tuple(torch_npu.npu_format_cast(t, 2) for t in qkvz)
+            lo_n, hi_n = _v11_dense.split_half_rows(r.shape[0])
+            qkvz = tuple(torch_npu.npu_format_cast(t, 2)[:n] for t, n in zip(qkvz, (lo_n, hi_n)))
         qkvz = torch.cat(qkvz, dim=0)
     return out, next_r, fp16, qkvz, post_r
 
@@ -274,7 +288,7 @@ def _attach(model, registry, split_z=False, whole_ba=False):
            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         triple, methods = groups[prefix]
         rows = inputs[0].shape[0]
-        if rows not in (4096, 3584) or torch.npu.is_current_stream_capturing():
+        if not (512 <= rows <= 4096) or torch.npu.is_current_stream_capturing():
             return _legacy(methods, inputs)
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict):

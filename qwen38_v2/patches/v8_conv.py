@@ -22,9 +22,15 @@ C = 2560
 def load(path):
     if not os.path.isabs(path):
         raise ValueError('QWEN38_V8_CONV_LIB must be an absolute path')
-    fn = ctypes.CDLL(path).launch_gdn_v8_conv
+    lib = ctypes.CDLL(path)
+    fn = lib.launch_gdn_v8_conv
     fn.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_uint32] * 4
     fn.restype = ctypes.c_int
+    ckpt = getattr(lib, 'launch_gdn_v8_conv_ckpt', None)
+    if ckpt is not None:
+        ckpt.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_uint32] * 5 + [ctypes.c_void_p]
+        ckpt.restype = ctypes.c_int
+    fn._ckpt = ckpt
     return fn
 
 
@@ -40,7 +46,8 @@ def eligible(torch, npu, x, w, state, idx, initial, cu, *, packed=False):
             or cu is None or cu.shape != (2,) or cu.dtype not in (torch.int32, torch.int64)):
         return False
     if packed:
-        if (x.shape[0] not in (1792, 2048) or x.stride(0) != 4096 or x.storage_offset()
+        if (not (64 <= x.shape[0] <= 2048 and x.shape[0] % 64 == 0)
+                or x.stride(0) != 4096 or x.storage_offset()
                 or x.untyped_storage().nbytes() != x.numel()*2 or npu.get_npu_format(x) != 29):
             return False
     elif npu.get_npu_format(x) not in (0, 2):
@@ -49,13 +56,23 @@ def eligible(torch, npu, x, w, state, idx, initial, cu, *, packed=False):
                for a in (w, state, idx, initial, cu))
 
 
-def launch(fn, x, w, state, idx, initial):
+def launch(fn, x, w, state, idx, initial, *, ckpt_row: int = 0, ckpt_slot=None):
     """Caller ensures eligible() and one unpadded sequence, cu=[0,len(x)]."""
     import torch
     out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
-    rc = fn(torch.npu.current_stream().npu_stream, x.data_ptr(), w.data_ptr(),
-            state.data_ptr(), idx.data_ptr(), initial.data_ptr(), out.data_ptr(),
-            x.shape[0], x.stride(0), state.shape[0], state.shape[1])
+    stream = int(torch.npu.current_stream().npu_stream)
+    if ckpt_row:
+        ckpt_fn = getattr(fn, '_ckpt', None)
+        if ckpt_fn is None or ckpt_slot is None:
+            raise RuntimeError('conv checkpoint requires launch_gdn_*_ckpt and ckpt_slot')
+        rc = ckpt_fn(stream, x.data_ptr(), w.data_ptr(),
+                     state.data_ptr(), idx.data_ptr(), initial.data_ptr(), out.data_ptr(),
+                     x.shape[0], x.stride(0), state.shape[0], state.shape[1],
+                     int(ckpt_row), ckpt_slot.data_ptr())
+    else:
+        rc = fn(stream, x.data_ptr(), w.data_ptr(),
+                state.data_ptr(), idx.data_ptr(), initial.data_ptr(), out.data_ptr(),
+                x.shape[0], x.stride(0), state.shape[0], state.shape[1])
     if rc:
         raise RuntimeError(f'v8_conv failed: {rc}')
     return out

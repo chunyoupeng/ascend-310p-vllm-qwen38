@@ -118,9 +118,11 @@ class PipelineTests(unittest.TestCase):
 
         self.assertTrue(allowed(2048, 4))
         self.assertTrue(allowed(3616, 2))
+        self.assertTrue(allowed(2387, 2))
+        self.assertTrue(allowed(512, 2))
         self.assertFalse(allowed(3616, 4))
         self.assertTrue(allowed(4096, 4))
-        for rows in (0, 8, 128, 2047, 4095, 4097, 8192):
+        for rows in (0, 8, 128, 511, 4097, 8192):
             self.assertFalse(allowed(rows, 2))
         for overrides in (dict(num_prefills=2), dict(num_decodes=1),
                           dict(spec_sequence_masks=[]), dict(num_actual_tokens=4095)):

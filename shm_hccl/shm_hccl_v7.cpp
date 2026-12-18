@@ -22,7 +22,7 @@
 #define SLOT_SIZE (80UL * 1024UL * 1024UL)
 #define RING_SLOTS 4
 #define RING_SLOT_BYTES (1024UL * 1024UL)
-#define SMALL_SLOT_BYTES (64UL * 1024UL)
+#define SMALL_SLOT_BYTES (512UL * 1024UL)
 // 4-slot large ring (each slot up to 20 MB per rank -> 4 slots x 4 active ranks x 20 MB = 320 MB in /dev/shm)
 // Supports 2-half synchronous-DMA + OpenMP overlap up to 40 MB with ZERO mid_seq and ZERO done_seq barriers!
 #define LARGE_RING_SLOTS 4
@@ -36,9 +36,11 @@ typedef struct __attribute__((aligned(128))) {
 #ifdef SHM_BUILD_V8
     uint64_t pipe_input, pipe_sum;
     uint32_t pipe_vote;
-    uint8_t pad[128 - 32 - 20];
+    uint32_t v7_vote;
+    uint8_t pad[128 - 32 - 24];
 #else
-    uint8_t pad[128 - 32];
+    uint32_t v7_vote;
+    uint8_t pad[128 - 32 - 4];
 #endif
 } RankSync;
 
@@ -200,10 +202,12 @@ typedef struct {
     int pinned_d2h;
     int pair_overlap;
     int q8_early_team;
+    int v11_local_small;
     int large_overlap;   // 1 = 2-half sync-DMA + OpenMP overlap into local pinned H2D!
     int max_omp_threads;
     int stats_mode;
     uint64_t q8_early_calls;
+    uint64_t v11_local_small_calls;
     uint64_t ar_calls;
     uint64_t ar_bytes;
     uint64_t ar_d2h_ns;
@@ -233,6 +237,10 @@ static void pipe_reduce(ShmComm *comm, void *out, const void *in, size_t total);
 // Read after stream synchronization to verify actual dispatch, not just config.
 uint64_t shm_q8_early_count(const ShmComm *comm) {
     return __atomic_load_n(&comm->q8_early_calls, __ATOMIC_RELAXED);
+}
+
+uint64_t shm_v11_local_small_count(const ShmComm *comm) {
+    return __atomic_load_n(&comm->v11_local_small_calls, __ATOMIC_RELAXED);
 }
 
 static inline uint64_t mono_ns() {
@@ -453,12 +461,29 @@ ShmComm* shm_comm_init(const char *name, int world_size, int rank, int create_fr
     comm->region->rank_sync[rank].arrive_seq = 0;
     comm->region->rank_sync[rank].mid_seq = 0;
     comm->region->rank_sync[rank].done_seq = 0;
+    {
+        const char *sl_env = getenv("SHM_HCCL_SMALL_LOCAL");
+        if (sl_env == NULL || sl_env[0] == '\0') sl_env = getenv("SHM_HCCL_V11_LOCAL");
+        const bool want_sl = (sl_env == NULL || sl_env[0] != '0');
+        const bool can_sl = want_sl && world_size == 4 && comm->pinned_d2h && comm->bounce_pinned &&
+                            comm->host_bounce != NULL &&
+                            (comm->bounce_size >= 2UL * SMALL_SLOT_BYTES || comm->local_h2d_buf != NULL) &&
+                            !comm->fp16_reduce && !comm->q8_early_team && !comm->pair_overlap;
+        comm->region->rank_sync[rank].v7_vote = can_sl ? 1U : 0U;
+    }
 #ifdef SHM_BUILD_V8
     pipe_prepare(comm);
 #endif
     uint64_t next_init = __atomic_load_n(&comm->region->rank_sync[rank].init_seq, __ATOMIC_SEQ_CST) + 1;
     __atomic_store_n(&comm->region->rank_sync[rank].init_seq, next_init, __ATOMIC_SEQ_CST);
     wait_init(comm->region->rank_sync, world_size, next_init);
+    if (world_size == 4) {
+        int all_sl = 1;
+        for (int r = 0; r < 4; r++) {
+            if (comm->region->rank_sync[r].v7_vote != 1U) all_sl = 0;
+        }
+        comm->v11_local_small = all_sl;
+    }
 #ifdef SHM_BUILD_V8
     pipe_commit(comm);
 #endif
@@ -468,8 +493,9 @@ ShmComm* shm_comm_init(const char *name, int world_size, int rank, int create_fr
     }
     if (rank == 0) {
         fprintf(stderr,
-                "[shm_hccl_v7] init name=%s ws=%d pinned_d2h=%d pair_ov=%d large_ov=%d(dma_thr=%d,h2d_pin=%d) fp16_red=%d part=%d part_min=%zu omp=%d(min=%zu,max=%zu) stats=%d\n",
-                name, world_size, comm->pinned_d2h, comm->pair_overlap,
+                "[shm_hccl_v7] init name=%s ws=%d small_kb=%lu pinned_d2h=%d v11_local_small=%d pair_ov=%d large_ov=%d(dma_thr=%d,h2d_pin=%d) fp16_red=%d part=%d part_min=%zu omp=%d(min=%zu,max=%zu) stats=%d\n",
+                name, world_size, (unsigned long)(SMALL_SLOT_BYTES / 1024UL), comm->pinned_d2h,
+                comm->v11_local_small, comm->pair_overlap,
                 comm->large_overlap, comm->dma_worker.running, comm->local_h2d_pinned,
                 comm->fp16_reduce, comm->part_reduce, comm->part_reduce_min_bytes,
                 comm->max_omp_threads, comm->omp_min_elems, comm->omp_max_elems, comm->stats_mode);
@@ -617,6 +643,54 @@ static inline void reduce_finish_fp16_from_f32(
         dst_fp16[i] = (float16_t)acc;
     }
 }
+
+static inline void stnp_store_f16x16(float16_t *dst, float16x8_t v0, float16x8_t v1) {
+    if ((((uintptr_t)dst) & 15UL) == 0UL) {
+        __asm__ volatile(
+            "stnp %q[a], %q[b], [%[d]]\n"
+            :: [a] "w"(v0), [b] "w"(v1), [d] "r"(dst)
+            : "memory");
+    } else {
+        vst1q_f16(dst, v0);
+        vst1q_f16(dst + 8, v1);
+    }
+}
+
+// Non-temporal copy into local-NUMA pinned H2D output buffer (read next by PCIe DMA, not CPU).
+static inline void stnp_copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t i = 0;
+    if ((((uintptr_t)dst) & 15UL) == 0UL && (((uintptr_t)src) & 7UL) == 0UL) {
+        for (; i + 128UL <= n; i += 128UL) {
+            if (i + 512UL < n) __builtin_prefetch(src + i + 512UL, 0, 3);
+            __asm__ volatile(
+                "ldp q0, q1, [%[p]]\n"
+                "ldp q2, q3, [%[p], #32]\n"
+                "ldp q4, q5, [%[p], #64]\n"
+                "ldp q6, q7, [%[p], #96]\n"
+                "stnp q0, q1, [%[d]]\n"
+                "stnp q2, q3, [%[d], #32]\n"
+                "stnp q4, q5, [%[d], #64]\n"
+                "stnp q6, q7, [%[d], #96]\n"
+                :: [p] "r"(src + i), [d] "r"(dst + i)
+                : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "memory");
+        }
+        for (; i + 32UL <= n; i += 32UL) {
+            __asm__ volatile(
+                "ldp q0, q1, [%[p]]\n"
+                "stnp q0, q1, [%[d]]\n"
+                :: [p] "r"(src + i), [d] "r"(dst + i)
+                : "v0", "v1", "memory");
+        }
+    }
+    if (i < n) {
+        memcpy(dst + i, src + i, n - i);
+    }
+    __asm__ volatile("dmb ishst" ::: "memory");
+}
+#else
+static inline void stnp_copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
+    if (n > 0) memcpy(dst, src, n);
+}
 #endif
 
 // Stack-local for the duration of one synchronous OMP region.
@@ -639,7 +713,8 @@ static inline void reduce_ptrs_to_dst(
     int max_threads,
     size_t omp_min_elems = 65536UL,
     size_t omp_max_elems = 262144UL,
-    const TeamArrival *arrival = nullptr
+    const TeamArrival *arrival = nullptr,
+    bool stnp_dst = false
 ) {
     if (start_elem >= end_elem) return;
     size_t count = end_elem - start_elem;
@@ -743,8 +818,14 @@ static inline void reduce_ptrs_to_dst(
                             lo1 = vaddq_f32(lo1, vaddq_f32(vcvt_f32_f16(vget_low_f16(w2)), vcvt_f32_f16(vget_low_f16(w3))));
                             hi1 = vaddq_f32(hi1, vaddq_f32(vcvt_f32_f16(vget_high_f16(w2)), vcvt_f32_f16(vget_high_f16(w3))));
 
-                            vst1q_f16(dst + i, vcombine_f16(vcvt_f16_f32(lo0), vcvt_f16_f32(hi0)));
-                            vst1q_f16(dst + i + 8, vcombine_f16(vcvt_f16_f32(lo1), vcvt_f16_f32(hi1)));
+                            float16x8_t out0 = vcombine_f16(vcvt_f16_f32(lo0), vcvt_f16_f32(hi0));
+                            float16x8_t out1 = vcombine_f16(vcvt_f16_f32(lo1), vcvt_f16_f32(hi1));
+                            if (stnp_dst) {
+                                stnp_store_f16x16(dst + i, out0, out1);
+                            } else {
+                                vst1q_f16(dst + i, out0);
+                                vst1q_f16(dst + i + 8, out1);
+                            }
                         }
                         for (; i + 8 <= tc; i += 8) {
                             float16x8_t v0 = vld1q_f16(p0 + i);
@@ -767,6 +848,9 @@ static inline void reduce_ptrs_to_dst(
                         dst[i] = (float16_t)acc;
                     }
                 }
+            }
+            if (stnp_dst) {
+                __asm__ volatile("dmb ishst" ::: "memory");
             }
             return;
         } else if (world_size == 2) {
@@ -947,9 +1031,79 @@ static inline void do_ring_all_reduce(
     int track = (comm->stats_mode >= 2) || (comm->stats_mode == 1 && rank == 0);
     if (track) t0 = mono_ns();
 
-    if (comm->pinned_d2h && comm->bounce_pinned && comm->host_bounce != NULL && use_small) {
-        aclrtMemcpy(comm->host_bounce, chunk_bytes, in_dev_ptr, chunk_bytes, ACL_MEMCPY_DEVICE_TO_HOST);
-        memcpy(my_slot, comm->host_bounce, chunk_bytes);
+    const bool pinned_ok = comm->pinned_d2h && comm->bounce_pinned && comm->host_bounce != NULL && use_small;
+    uint8_t *d2h_pin = (uint8_t*)comm->host_bounce;
+    uint8_t *h2d_pin = NULL;
+    if (comm->host_bounce != NULL && comm->bounce_size >= 2UL * SMALL_SLOT_BYTES && chunk_bytes <= SMALL_SLOT_BYTES) {
+        h2d_pin = d2h_pin + SMALL_SLOT_BYTES;
+    } else if (comm->local_h2d_buf != NULL && comm->local_h2d_pinned && comm->local_h2d_size >= chunk_bytes) {
+        h2d_pin = (uint8_t*)comm->local_h2d_buf;
+    }
+
+    // V11_LOCAL small-packet path (<= 512 KiB, covering Q=8 80 KiB, Q=16 160 KiB & M=32/B=4 320 KiB):
+    // Pinned D2H -> skip writing own 1/4 shard to /dev/shm -> feed own shard directly
+    // from local pinned d2h_pin into NEON FP32 accumulator -> STNP writeback to pinned h2d_pin.
+    const bool use_v11_local = (ws == 4 && comm->v11_local_small && pinned_ok && h2d_pin != NULL &&
+                                dtype == 0 && op == 0 && !comm->fp16_reduce &&
+                                !comm->q8_early_team && !comm->pair_overlap && chunk_elems >= 256UL);
+    if (use_v11_local) {
+        const size_t per_rank = (((chunk_elems + 3UL) / 4UL) + 63UL) & ~63UL;
+        size_t own_s = (size_t)rank * per_rank;
+        if (own_s > chunk_elems) own_s = chunk_elems;
+        size_t own_e = own_s + per_rank;
+        if (own_e > chunk_elems) own_e = chunk_elems;
+        const size_t own_off = own_s * 2UL;
+        const size_t own_end = own_e * 2UL;
+
+        aclrtMemcpy(d2h_pin, chunk_bytes, in_dev_ptr, chunk_bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+        if (own_off > 0UL) {
+            memcpy(my_slot, d2h_pin, own_off);
+        }
+        if (own_end < chunk_bytes) {
+            memcpy(my_slot + own_end, d2h_pin + own_end, chunk_bytes - own_end);
+        }
+        if (track) t1 = mono_ns();
+        __atomic_store_n(&reg->rank_sync[rank].arrive_seq, step, __ATOMIC_RELEASE);
+        wait_arrive(reg->rank_sync, 4, rank, step);
+        if (track) t2 = mono_ns();
+
+        srcs[rank] = d2h_pin;
+        uint8_t *ring_out = reg->ring_out[slot_idx];
+        const size_t shard_omp_min = (comm->omp_min_elems > 4UL) ? (comm->omp_min_elems / 4UL) : 1UL;
+        const size_t shard_omp_max = (comm->omp_max_elems > 4UL) ? (comm->omp_max_elems / 4UL) : 1UL;
+        reduce_ptrs_to_dst(
+            ring_out + own_off, srcs, 4, rank, own_s, own_e,
+            0, 0, 0, comm->max_omp_threads, shard_omp_min, shard_omp_max);
+
+        __atomic_store_n(&reg->rank_sync[rank].mid_seq, step, __ATOMIC_RELEASE);
+        if (own_end > own_off) {
+            stnp_copy_bytes(h2d_pin + own_off, ring_out + own_off, own_end - own_off);
+        }
+        wait_mid(reg->rank_sync, 4, rank, step);
+
+        for (int j = 1; j < 4; j++) {
+            const int r = rank ^ j;
+            size_t rs = (size_t)r * per_rank;
+            if (rs >= chunk_elems) continue;
+            size_t re = rs + per_rank;
+            if (re > chunk_elems) re = chunk_elems;
+            stnp_copy_bytes(h2d_pin + rs * 2UL, ring_out + rs * 2UL, (re - rs) * 2UL);
+        }
+        if (track) t3 = mono_ns();
+
+        __atomic_add_fetch(&comm->v11_local_small_calls, 1, __ATOMIC_RELAXED);
+        aclrtMemcpy(out_dev_ptr, chunk_bytes, h2d_pin, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+        if (track) {
+            t4 = mono_ns();
+            maybe_log_ar_stats(comm, chunk_bytes, t0, t1, t2, t3, t4);
+        }
+        return;
+    }
+
+    if (pinned_ok) {
+        aclrtMemcpy(d2h_pin, chunk_bytes, in_dev_ptr, chunk_bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+        memcpy(my_slot, d2h_pin, chunk_bytes);
+        srcs[rank] = d2h_pin;
     } else {
         aclrtMemcpy(my_slot, chunk_bytes, in_dev_ptr, chunk_bytes, ACL_MEMCPY_DEVICE_TO_HOST);
     }
@@ -972,14 +1126,15 @@ static inline void do_ring_all_reduce(
         reduce_pair_fp16_to_f32(comm->pair_f32_buf, p_self, (const float16_t*)srcs[partner], chunk_elems);
         wait_arrive_rank(reg->rank_sync, rem0, step);
         wait_arrive_rank(reg->rank_sync, rem1, step);
+        uint16_t *pair_dst = (uint16_t*)(h2d_pin != NULL ? h2d_pin : d2h_pin);
         reduce_finish_fp16_from_f32(
-            (float16_t*)comm->host_bounce,
+            (float16_t*)pair_dst,
             comm->pair_f32_buf,
             (const float16_t*)srcs[rem0],
             (const float16_t*)srcs[rem1],
             chunk_elems);
         if (track) t3 = mono_ns();
-        aclrtMemcpy(out_dev_ptr, chunk_bytes, comm->host_bounce, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+        aclrtMemcpy(out_dev_ptr, chunk_bytes, pair_dst, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
         if (track) {
             t4 = mono_ns();
             maybe_log_ar_stats(comm, chunk_bytes, t0, t1, t2, t3, t4);
@@ -1015,9 +1170,12 @@ static inline void do_ring_all_reduce(
 
         __atomic_store_n(&reg->rank_sync[rank].mid_seq, step, __ATOMIC_RELEASE);
         wait_mid(reg->rank_sync, ws, rank, step);
+        if (h2d_pin != NULL) {
+            stnp_copy_bytes(h2d_pin, ring_out, chunk_bytes);
+        }
         if (track) t3 = mono_ns();
 
-        aclrtMemcpy(out_dev_ptr, chunk_bytes, ring_out, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+        aclrtMemcpy(out_dev_ptr, chunk_bytes, h2d_pin != NULL ? h2d_pin : ring_out, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
         if (track) {
             t4 = mono_ns();
             maybe_log_ar_stats(comm, chunk_bytes, t0, t1, t2, t3, t4);
@@ -1025,10 +1183,11 @@ static inline void do_ring_all_reduce(
         return;
     }
 
-    reduce_ptrs_to_dst((uint8_t*)comm->host_bounce, srcs, ws, rank, 0, chunk_elems, dtype, op, comm->fp16_reduce, comm->max_omp_threads, comm->omp_min_elems, comm->omp_max_elems,
-                       early ? &arrival : nullptr);
+    uint8_t *h2d_dst = (h2d_pin != NULL) ? h2d_pin : d2h_pin;
+    reduce_ptrs_to_dst(h2d_dst, srcs, ws, rank, 0, chunk_elems, dtype, op, comm->fp16_reduce, comm->max_omp_threads, comm->omp_min_elems, comm->omp_max_elems,
+                       early ? &arrival : nullptr, h2d_pin != NULL);
     if (track) t3 = mono_ns();
-    aclrtMemcpy(out_dev_ptr, chunk_bytes, comm->host_bounce, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(out_dev_ptr, chunk_bytes, h2d_dst, chunk_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
     if (track) {
         t4 = mono_ns();
         maybe_log_ar_stats(comm, chunk_bytes, t0, t1, t2, t3, t4);

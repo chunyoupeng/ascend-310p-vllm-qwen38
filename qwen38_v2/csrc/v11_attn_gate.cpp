@@ -95,7 +95,7 @@ extern "C" int launch_full_attn_v11_gate(void* stream, uint8_t* attn, uint8_t* g
     uint8_t* q, uint8_t* scales, uint32_t rows, uint32_t dim, uint32_t emitQuant,
     uint32_t nz, uint32_t stride) {
     if (!attn || !gate || !q || !scales || dim!=D || emitQuant!=1 || nz>1 || stride!=1 ||
-        (rows!=1792 && rows!=2048 && rows!=3584 && rows!=4096)) return -1;
+        rows < 64 || rows > 4096 || (rows % 64) != 0) return -1;
     v11_attn_gate_kernel<<<8,nullptr,stream>>>(attn, gate, q, scales, rows, nz);
     return 0;
 }

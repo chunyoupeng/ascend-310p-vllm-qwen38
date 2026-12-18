@@ -32,9 +32,11 @@ def run(torch, edges, dense, lib, comm, side, mm, r, weights, project, full):
     next_r = torch.empty_like(r)
 
     def next_input(out, residual, span):
+        span_m = span.stop - span.start
         q, xs = v11_dense.norm_into(torch, out[span], residual[span], norm.weight,
                                     next_r[span], None, float(norm.variance_epsilon))
-        return mm(q, proj.weight, proj.weight_scale, xs)
+        y = mm(q, proj.weight, proj.weight_scale, xs)
+        return y[:span_m] if y.shape[0] != span_m else y
 
     out, post_r, qkv = edges.schedule(torch, edges.pipe, lib, comm, side, mm, 'D', r,
                                      weights, project, next_input,

@@ -151,7 +151,8 @@ extern "C" __global__ __aicore__ void v11_norm_ba(
 
 extern "C" int launch_dense_v11_ba(void *stream, uint8_t *x, uint8_t *r, uint8_t *w,
         uint8_t *ro, uint8_t *y, uint8_t *q, uint8_t *s, uint8_t *bw, uint32_t rows, float eps) {
-    if (!x || !r || !w || !ro || !q || !s || !y || !bw || !v11_rows(rows) || !(eps > 0)) return -1;
+    if (!x || !r || !w || !ro || !q || !s || !y || !bw ||
+        rows < 128 || rows > 4096 || (rows % 128) != 0 || !(eps > 0)) return -1;
     v11_norm_ba<<<8, nullptr, stream>>>(x, r, w, ro, y, q, s, bw, rows, 1.0f / H, eps);
     return 0;
 }

@@ -72,6 +72,21 @@ except ModuleNotFoundError:
         get_dflash2_ascendc_lib,
     )
 
+try:
+    from qwen38_v2.patches.suffix_decoding_27b import (
+        SuffixDrafter310P,
+        SuffixProposal,
+        is_suffix_decoding_enabled,
+        resolve_valid_token_len,
+    )
+except ModuleNotFoundError:
+    from suffix_decoding_27b import (  # type: ignore[no-redef]
+        SuffixDrafter310P,
+        SuffixProposal,
+        is_suffix_decoding_enabled,
+        resolve_valid_token_len,
+    )
+
 logger = logging.getLogger(__name__)
 
 _INSTALLED = False
@@ -237,23 +252,28 @@ def _grouped_conv_taps2_pt(
 # ---------------------------------------------------------------------------
 
 
-def _candidate_topk(logits: Any, k: int, vocab_start: int, tp_group: Any, via_i32: bool) -> tuple[Any, Any]:
-    """Keep TP payload, top-k order and returned dtypes unchanged on 310P."""
+def _gather_candidate_topk(
+    local_vals: Any,
+    local_ids: Any,
+    k: int,
+    vocab_start: int,
+    shard_span: int,
+    tp_group: Any,
+    via_i32: bool,
+) -> tuple[Any, Any]:
+    """Gather per-rank Top-K candidates across TP ranks preserving exact dtypes and order."""
     import torch
 
-    local_vals, local_idx = torch.topk(logits, k=k, dim=-1)
-    local_ids = local_idx.to(torch.int64) + vocab_start
     if tp_group.world_size <= 1:
-        return local_vals.to(torch.float32), local_ids
+        return local_vals.to(torch.float32), local_ids.to(torch.int64)
 
     # Native i64 <-> f32 can dispatch to AI_CPU even for 7x16 integers.
     # Token IDs in this vocabulary (including shard padding) fit exactly
     # in both i32 and f32. Do not narrow the logits or any probabilities.
-    via_i32 = via_i32 and 0 <= vocab_start and vocab_start + logits.shape[-1] <= 2**24
-    if via_i32:
-        local_ids = local_ids.to(torch.int32)
-    packed = torch.cat((local_vals.to(torch.float32), local_ids.to(torch.float32)), dim=-1)
-    rows = logits.shape[0]
+    via_i32 = via_i32 and 0 <= vocab_start and vocab_start + shard_span <= 2**24
+    local_ids_work = local_ids.to(torch.int32) if via_i32 else local_ids.to(torch.int64)
+    packed = torch.cat((local_vals.to(torch.float32), local_ids_work.to(torch.float32)), dim=-1)
+    rows = local_vals.shape[0]
     gathered = tp_group.all_gather(packed, dim=0).view(tp_group.world_size, rows, 2 * k)
     g_vals = gathered[:, :, :k].permute(1, 0, 2).reshape(rows, tp_group.world_size * k)
     g_ids = gathered[:, :, k:].permute(1, 0, 2).reshape(rows, tp_group.world_size * k)
@@ -262,6 +282,28 @@ def _candidate_topk(logits: Any, k: int, vocab_start: int, tp_group: Any, via_i3
     g_ids = g_ids.to(torch.int64)
     unary_vals, top_sel = torch.topk(g_vals, k=k, dim=-1)
     return unary_vals, g_ids.gather(-1, top_sel)
+
+
+def _candidate_topk(logits: Any, k: int, vocab_start: int, tp_group: Any, via_i32: bool) -> tuple[Any, Any]:
+    """Keep TP payload, top-k order and returned dtypes unchanged on 310P."""
+    import torch
+
+    local_vals, local_idx = torch.topk(logits, k=k, dim=-1)
+    local_ids = local_idx.to(torch.int64) + vocab_start
+    return _gather_candidate_topk(local_vals, local_ids, k, vocab_start, logits.shape[-1], tp_group, via_i32)
+
+
+def _parse_vocab_prune_budget(env_val: str | None = None, default_budget: int = 48000) -> int:
+    raw = (os.getenv("QWEN38_DFLASH2_VOCAB_PRUNE", "0") if env_val is None else env_val).strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "yes", "on", "auto"):
+        return default_budget
+    try:
+        val = int(raw)
+    except ValueError:
+        return 0
+    return max(0, val)
 
 
 def _build_linear_310p():
@@ -598,14 +640,155 @@ class DFlash2ModelOpt310P:
         self.succ_codebook = _to_dev(weights["candidate_selector.successor_codebook"], torch.float16)
         self.sel_hidden_proj_w = _to_dev(weights["candidate_selector.hidden_projection.weight"], torch.float32)
         del weights
-        torch.npu.empty_cache()
+
+        # Optional env-gated draft lm_head vocabulary pruning (Static Top-48K + Dynamic Context)
+        self._vocab_prune_enabled = False
+        self._init_pruned_lm_head()
+        if hasattr(torch, "npu") and getattr(self.device, "type", None) == "npu":
+            torch.npu.empty_cache()
 
         self._next_ln_ws = [self.layers[i + 1].in_ln_w for i in range(self.num_layers - 1)] + [self.norm_w]
         logger.info(
-            "[DFlash2-Opt-310P] Loaded %s on TP %d/%d (mode=%s, ascendc=%s, layers=%d, block=%d, W=%d, K=%d)",
+            "[DFlash2-Opt-310P] Loaded %s on TP %d/%d (mode=%s, ascendc=%s, layers=%d, block=%d, W=%d, K=%d, vocab_prune=%s)",
             self.model_dir, self.tp_rank, self.tp_size, self.w8a8_mode,
-            self.asc_lib is not None, self.num_layers, self.block_size, self.sliding_window, self.selector_top_k,
+            self.asc_lib is not None, self.num_layers, self.block_size, self.sliding_window,
+            self.selector_top_k, getattr(self, "_pruned_local_size", 0) if self._vocab_prune_enabled else "off",
         )
+
+    def _init_pruned_lm_head(self, prune_budget: int | None = None) -> None:
+        """Build balanced TP-local Static Top-48K compact lm_head + CPU dynamic row table."""
+        import torch
+
+        self._vocab_prune_enabled = False
+        budget = _parse_vocab_prune_budget() if prune_budget is None else int(prune_budget)
+        if budget <= 0 or self.lm_head is None:
+            return
+        w_raw = getattr(self.lm_head, "weight", None)
+        if not isinstance(w_raw, torch.Tensor):
+            return
+
+        ws_raw = getattr(self.lm_head, "weight_scale", None)
+        is_w8a8 = isinstance(ws_raw, torch.Tensor) and w_raw.dtype == torch.int8
+        if is_w8a8:
+            shard_width = int(ws_raw.numel())
+        else:
+            shard_width = int(w_raw.shape[0] if w_raw.shape[1] == self.hidden_size else w_raw.shape[1])
+
+        shard_indices = getattr(self.lm_head, "shard_indices", None)
+        if shard_indices is not None:
+            num_pad = int(shard_indices.num_org_vocab_padding)
+            vocab_start = int(shard_indices.org_vocab_start_index)
+        else:
+            vocab_start = self.tp_rank * shard_width
+            num_pad = max(0, vocab_start + shard_width - self.vocab_size)
+        valid_width = max(0, shard_width - num_pad)
+
+        # Round per-rank static budget to 32 rows (exact FRACTAL_NZ INT8 & FP16 alignment)
+        per_rank_target = max(self.selector_top_k, (budget + self.tp_size - 1) // self.tp_size)
+        n_local = ((per_rank_target + 31) // 32) * 32
+        if n_local >= valid_width or valid_width <= self.selector_top_k:
+            return
+
+        # Rank local tokens using trained CandidateSelector codebook energy + structural BPE priors
+        g_end = min(self.vocab_size, vocab_start + valid_width)
+        span = max(0, g_end - vocab_start)
+        priority = torch.zeros(valid_width, dtype=torch.float32)
+        if span > 0 and self.pred_codebook.shape[0] >= g_end and self.succ_codebook.shape[0] >= g_end:
+            p_norm = self.pred_codebook[vocab_start:g_end].detach().to(device="cpu", dtype=torch.float32).norm(dim=-1)
+            s_norm = self.succ_codebook[vocab_start:g_end].detach().to(device="cpu", dtype=torch.float32).norm(dim=-1)
+            priority[:span] = p_norm + s_norm
+
+        local_arange = torch.arange(valid_width, dtype=torch.int64)
+        global_arange = local_arange + vocab_start
+        # Deterministic BPE merge-order tie-breaker (earlier BPE rank preferred)
+        priority = priority - local_arange.to(torch.float32) * 1e-5
+        # Mandatory special/chat/tool/think control tail & mask_token_id
+        special_tail = min(512, max(8, n_local // 8))
+        special_floor = max(0, self.vocab_size - special_tail)
+        priority = torch.where(global_arange == self.mask_token_id, priority + 2e6, priority)
+        priority = torch.where(global_arange >= special_floor, priority + 1e6, priority)
+        # Mandatory base bytes + top ASCII/code/JSON BPE merges on Rank 0
+        ascii_cap = 4096 if self.vocab_size >= 16384 else min(32, max(8, n_local // 4))
+        if vocab_start < ascii_cap:
+            ascii_mask = global_arange < ascii_cap
+            priority = torch.where(ascii_mask, priority + 1e5 - global_arange.to(torch.float32) * 1e-2, priority)
+        # Mandatory top Chinese (CJK) single-char & high-freq BPE block [95600..104000)
+        if self.vocab_size >= 150000 and vocab_start < 104000 and (vocab_start + valid_width) > 95600:
+            cjk_mask = (global_arange >= 95600) & (global_arange < 104000)
+            priority = torch.where(cjk_mask, priority + 1e5 - (global_arange - 95600).to(torch.float32) * 1e-2, priority)
+
+        keep_local = torch.topk(priority, k=n_local, largest=True).indices.sort().values
+        in_static = np.zeros(shard_width, dtype=bool)
+        in_static[keep_local.numpy()] = True
+
+        # Materialize ND [shard_width, hidden_size] once to slice static weights & build host dynamic table
+        is_transposed = (
+            w_raw.shape == (self.hidden_size, shard_width)
+            and (shard_width != self.hidden_size or (w_raw.stride(0) == 1 and w_raw.stride(1) == self.hidden_size))
+        )
+        is_npu = getattr(w_raw.device, "type", "cpu") == "npu"
+        if is_npu:
+            import torch_npu
+            fmt = int(torch_npu.get_npu_format(w_raw))
+            if is_transposed:
+                w_nk = torch_npu.npu_format_cast(w_raw.data.transpose(0, 1), 2) if fmt == 29 else w_raw.data.transpose(0, 1).contiguous()
+            else:
+                w_nk = torch_npu.npu_format_cast(w_raw.data, 2) if fmt == 29 else w_raw.data.contiguous()
+        else:
+            if is_transposed:
+                w_nk = w_raw.data.transpose(0, 1).contiguous()
+            else:
+                w_nk = w_raw.data.contiguous()
+
+        keep_dev = keep_local.to(device=w_nk.device, dtype=torch.int64)
+        w_sub = w_nk.index_select(0, keep_dev).contiguous()
+        bias_raw = getattr(self.lm_head, "bias", None)
+        bias_sub = bias_raw.data.index_select(0, keep_dev).contiguous() if isinstance(bias_raw, torch.Tensor) else None
+        bias_cpu = bias_raw.detach().to(device="cpu", dtype=torch.float32).contiguous() if isinstance(bias_raw, torch.Tensor) else None
+
+        if is_w8a8:
+            ws_full = ws_raw.data.to(torch.float32).flatten().contiguous()
+            ws_sub = ws_full.index_select(0, keep_dev).contiguous()
+            self._pruned_is_w8a8 = True
+            self._pruned_weight = _maybe_trans_nz(w_sub).transpose(0, 1) if is_npu else w_sub
+            self._pruned_weight_scale = ws_sub
+            self._dyn_src_w_cpu = w_nk.detach().to("cpu").contiguous()
+            self._dyn_src_ws_cpu = ws_full.detach().to("cpu").contiguous()
+        else:
+            w_sub_fp16 = w_sub.to(torch.float16).contiguous()
+            self._pruned_is_w8a8 = False
+            self._pruned_weight = _maybe_trans_nz(w_sub_fp16) if is_npu else w_sub_fp16
+            self._pruned_weight_scale = None
+            self._dyn_src_w_cpu = w_nk.detach().to(device="cpu", dtype=torch.float16).contiguous()
+            self._dyn_src_ws_cpu = None
+
+        del w_nk
+        self._pruned_bias = bias_sub
+        self._dyn_src_bias_cpu = bias_cpu
+        self._pruned_vocab_start = vocab_start
+        self._pruned_shard_width = shard_width
+        self._pruned_valid_width = valid_width
+        self._pruned_local_size = n_local
+        self._pruned_in_static_np = in_static
+        self._pruned_global_ids = (keep_local + vocab_start).to(device=self.device, dtype=torch.int64).contiguous()
+        self._vocab_prune_enabled = True
+
+    def extract_dynamic_lm_rows_cpu(self, local_ids: list[int] | np.ndarray) -> tuple[Any, np.ndarray]:
+        """Materialize dequantized FP16 [M, hidden_size] rows & FP32 bias on CPU for dynamic context tokens."""
+        import torch
+
+        idx_t = torch.as_tensor(local_ids, dtype=torch.int64)
+        if self._pruned_is_w8a8:
+            w_i8 = self._dyn_src_w_cpu.index_select(0, idx_t).to(torch.float32)
+            ws = self._dyn_src_ws_cpu.index_select(0, idx_t).unsqueeze(1)
+            rows_fp16 = (w_i8 * ws).to(torch.float16).contiguous()
+        else:
+            rows_fp16 = self._dyn_src_w_cpu.index_select(0, idx_t).to(torch.float16).contiguous()
+        if self._dyn_src_bias_cpu is not None:
+            b_np = self._dyn_src_bias_cpu.index_select(0, idx_t).numpy().astype(np.float32, copy=True)
+        else:
+            b_np = np.zeros(int(idx_t.numel()), dtype=np.float32)
+        return rows_fp16, b_np
 
     def _compute_cos_sin(self, positions: Any) -> tuple[Any, Any]:
         import torch
@@ -868,7 +1051,43 @@ class DFlash2ModelOpt310P:
         out = _npu_rms_norm(residual + hidden, self.norm_w, self.rms_norm_eps).to(torch.float16)
         return out.view(b, q_len, self.hidden_size)[:, 1:, :].contiguous()
 
-    def compute_candidates_and_scores(self, spec_hidden: Any, anchor_token_ids: Any) -> tuple[Any, Any]:
+    def _pruned_static_logits(self, flat_h: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+
+        if self._pruned_is_w8a8:
+            if getattr(flat_h.device, "type", "cpu") == "npu":
+                import torch_npu
+
+                qx, ps = torch_npu.npu_dynamic_quant(flat_h)
+                out = torch_npu.npu_quant_matmul(
+                    qx,
+                    self._pruned_weight,
+                    self._pruned_weight_scale,
+                    pertoken_scale=ps,
+                    bias=self._pruned_bias,
+                    output_dtype=torch.float16,
+                )
+                return out
+            # Exact symmetric per-token INT8 reference path for offline CPU unit tests
+            hf = flat_h.to(torch.float32)
+            ps = (hf.abs().amax(dim=-1).clamp(min=1e-8) / 127.0).to(torch.float32)
+            qx = torch.clamp(torch.round(hf / ps.unsqueeze(1)), -127, 127).to(torch.int8)
+            dots = torch.matmul(qx.to(torch.int32), self._pruned_weight.to(torch.int32).transpose(0, 1)).to(torch.float32)
+            out = (dots * self._pruned_weight_scale.unsqueeze(0) * ps.unsqueeze(1)).to(torch.float16)
+            if self._pruned_bias is not None:
+                out = out + self._pruned_bias.to(out.dtype)
+            return out
+        return F.linear(flat_h, self._pruned_weight, self._pruned_bias)
+
+    def compute_candidates_and_scores(
+        self,
+        spec_hidden: Any,
+        anchor_token_ids: Any,
+        dyn_weight: Any | None = None,
+        dyn_bias: Any | None = None,
+        dyn_ids: Any | None = None,
+    ) -> tuple[Any, Any]:
         import torch
         import torch.nn.functional as F
         from vllm.distributed.parallel_state import get_tp_group
@@ -877,21 +1096,57 @@ class DFlash2ModelOpt310P:
         k = self.selector_top_k
         flat_h = spec_hidden.reshape(b * s_len, h_dim)
 
-        if hasattr(self.lm_head, "quant_method") and self.lm_head.quant_method is not None:
-            logits = self.lm_head.quant_method.apply(self.lm_head, flat_h)
-        else:
-            logits = F.linear(flat_h, self.lm_head.weight, getattr(self.lm_head, "bias", None))
+        if getattr(self, "_vocab_prune_enabled", False) is True:
+            static_logits = self._pruned_static_logits(flat_h)
+            s_vals, s_idx = torch.topk(static_logits, k=k, dim=-1)
+            # 1D flat index_select avoids 2D fancy indexing AICPU fallback on 310P3
+            s_ids = self._pruned_global_ids.index_select(0, s_idx.reshape(-1)).view(b * s_len, k)
 
-        shard_indices = getattr(self.lm_head, "shard_indices", None)
-        if shard_indices is not None:
-            num_pad = shard_indices.num_org_vocab_padding
-            if num_pad > 0:
-                logits[:, -num_pad:] = -float("inf")
-            vocab_start = int(shard_indices.org_vocab_start_index)
-        else:
-            vocab_start = self.tp_rank * logits.shape[-1]
+            if dyn_weight is not None and dyn_bias is not None and dyn_ids is not None and int(dyn_weight.shape[1]) > 0:
+                d_cap = int(dyn_weight.shape[1])
+                d_k = min(k, d_cap)
+                dyn_logits = torch.bmm(spec_hidden.to(dyn_weight.dtype), dyn_weight.transpose(1, 2)).to(torch.float32)
+                dyn_logits = dyn_logits + dyn_bias.unsqueeze(1)
+                d_vals, d_idx = torch.topk(dyn_logits, k=d_k, dim=-1)
+                if b == 1:
+                    flat_d_idx = d_idx.reshape(-1)
+                else:
+                    row_off = (torch.arange(b, device=spec_hidden.device, dtype=torch.int64) * d_cap).view(b, 1, 1)
+                    flat_d_idx = (d_idx + row_off).reshape(-1)
+                d_ids = dyn_ids.reshape(-1).index_select(0, flat_d_idx).view(b * s_len, d_k)
+                merged_vals = torch.cat((s_vals.to(torch.float32), d_vals.reshape(b * s_len, d_k)), dim=-1)
+                merged_ids = torch.cat((s_ids, d_ids), dim=-1)
+                local_vals, top_m = torch.topk(merged_vals, k=k, dim=-1)
+                local_ids = merged_ids.gather(-1, top_m)
+            else:
+                local_vals = s_vals
+                local_ids = s_ids
 
-        unary_vals, cand_ids = _candidate_topk(logits, k, vocab_start, get_tp_group(), self._cast_ids_via_i32)
+            unary_vals, cand_ids = _gather_candidate_topk(
+                local_vals,
+                local_ids,
+                k,
+                self._pruned_vocab_start,
+                self._pruned_shard_width,
+                get_tp_group(),
+                self._cast_ids_via_i32,
+            )
+        else:
+            if hasattr(self.lm_head, "quant_method") and self.lm_head.quant_method is not None:
+                logits = self.lm_head.quant_method.apply(self.lm_head, flat_h)
+            else:
+                logits = F.linear(flat_h, self.lm_head.weight, getattr(self.lm_head, "bias", None))
+
+            shard_indices = getattr(self.lm_head, "shard_indices", None)
+            if shard_indices is not None:
+                num_pad = shard_indices.num_org_vocab_padding
+                if num_pad > 0:
+                    logits[:, -num_pad:] = -float("inf")
+                vocab_start = int(shard_indices.org_vocab_start_index)
+            else:
+                vocab_start = self.tp_rank * logits.shape[-1]
+
+            unary_vals, cand_ids = _candidate_topk(logits, k, vocab_start, get_tp_group(), self._cast_ids_via_i32)
 
         if self.output_multiplier != 1.0:
             unary_vals = unary_vals * self.output_multiplier
@@ -984,10 +1239,29 @@ class DFlash2Speculator310P:
         self._slot_is_prob = torch.zeros(shape, dtype=torch.int32, device=device)
 
         self._ctx_start_cpu = np.zeros(self.max_slots, dtype=np.int32)
-        self._meta_cpu = torch.zeros((2, self.max_slots), dtype=torch.int64, pin_memory=True)
+        self._ring_max_end_cpu = np.zeros(self.max_slots, dtype=np.int32)
+        use_pin = getattr(device, "type", "cpu") != "cpu" if not isinstance(device, str) else (device != "cpu")
+        self._meta_cpu = torch.zeros((2, self.max_slots), dtype=torch.int64, pin_memory=use_pin)
         self._meta_gpu = torch.zeros((2, self.max_slots), dtype=torch.int64, device=device)
         self._q_offs = torch.arange(self.block_size, dtype=torch.int32, device=device).unsqueeze(0)
         self._q_ids_buf = torch.full((self.max_slots, self.block_size), int(dc["mask_token_id"]), dtype=torch.int64, device=device)
+        self._suffix_dt_cpu = torch.full((self.max_slots, self.block_size), -1, dtype=torch.int32, pin_memory=use_pin)
+        self.suffix_drafter: SuffixDrafter310P | None = (
+            SuffixDrafter310P(self.max_slots, self.num_spec_tokens) if is_suffix_decoding_enabled() else None
+        )
+
+        # Dynamic request-context vocabulary projection cache (allocated in load_model when vocab pruning active)
+        self._slot_dyn_weight: Any = None
+        self._slot_dyn_bias: Any = None
+        self._slot_dyn_ids: Any = None
+        self._dyn_bias_cpu: Any = None
+        self._dyn_ids_cpu: Any = None
+        self._dyn_weight_cpu: Any = None
+        self._dyn_vocab_cap: int = 0
+        self._dyn_slot_sets: list[set[int]] = [set() for _ in range(self.max_slots)]
+        self._dyn_slot_counts = np.zeros(self.max_slots, dtype=np.int32)
+        self._dyn_slot_write_ptr = np.zeros(self.max_slots, dtype=np.int32)
+        self._dyn_slot_cursor = np.zeros(self.max_slots, dtype=np.int64)
 
         # Ring KV allocated in load_model once TP head count is known
         self.k_ring: Any = None
@@ -1020,11 +1294,176 @@ class DFlash2Speculator310P:
         H_kv = self.model.num_kv_heads
         D = self.model.head_dim
         self._draft_snapshot = None
+        if _DRAFT_PREFIX is not None and hasattr(_DRAFT_PREFIX, "reset_worker_pool"):
+            _DRAFT_PREFIX.reset_worker_pool(self)
         self.k_ring = torch.zeros((self.max_slots, L, H_kv, self.W, D), dtype=torch.float16, device=self.device)
         self.v_ring = torch.zeros((self.max_slots, L, H_kv, self.W, D), dtype=torch.float16, device=self.device)
         self.ring_pos = torch.full((self.max_slots, self.W), -1, dtype=torch.int32, device=self.device)
         if os.getenv("QWEN38_DFLASH2_FLAT_RING", "0") == "1":
             self._init_flat_ring()
+        if getattr(self.model, "_vocab_prune_enabled", False):
+            self._init_dynamic_vocab_buffers()
+
+    def _init_dynamic_vocab_buffers(self, dyn_cap: int | None = None) -> None:
+        """Allocate 32B-aligned per-slot NPU dynamic context vocabulary cache."""
+        import torch
+
+        assert self.model is not None
+        raw_cap = int(os.getenv("QWEN38_DFLASH2_DYN_VOCAB", "256")) if dyn_cap is None else int(dyn_cap)
+        if raw_cap <= 0:
+            self._slot_dyn_weight = None
+            self._slot_dyn_bias = None
+            self._slot_dyn_ids = None
+            self._dyn_vocab_cap = 0
+            return
+        # Multiple of 16 guarantees 32B alignment for FP16/FP32/INT64 slot vectors
+        cap = max(16, ((raw_cap + 15) // 16) * 16)
+        h_dim = int(self.model.hidden_size)
+        use_pin = getattr(self.device, "type", "cpu") != "cpu" if not isinstance(self.device, str) else (self.device != "cpu")
+        self._dyn_vocab_cap = cap
+        self._slot_dyn_weight = torch.zeros((self.max_slots, cap, h_dim), dtype=torch.float16, device=self.device)
+        self._slot_dyn_bias = torch.full((self.max_slots, cap), -1e30, dtype=torch.float32, device=self.device)
+        self._slot_dyn_ids = torch.zeros((self.max_slots, cap), dtype=torch.int64, device=self.device)
+        self._dyn_bias_cpu = torch.full((self.max_slots, cap), -1e30, dtype=torch.float32, pin_memory=use_pin)
+        self._dyn_ids_cpu = torch.zeros((self.max_slots, cap), dtype=torch.int64, pin_memory=use_pin)
+        self._dyn_weight_cpu = (
+            torch.zeros((self.max_slots, cap, h_dim), dtype=torch.float16, pin_memory=use_pin)
+            if (h_dim * 2) % 32 != 0
+            else None
+        )
+        self._dyn_slot_sets = [set() for _ in range(self.max_slots)]
+        self._dyn_slot_counts = np.zeros(self.max_slots, dtype=np.int32)
+        self._dyn_slot_write_ptr = np.zeros(self.max_slots, dtype=np.int32)
+        self._dyn_slot_cursor = np.zeros(self.max_slots, dtype=np.int64)
+
+    def _reset_slot_dynamic_vocab(self, slot: int) -> None:
+        if getattr(self, "_slot_dyn_weight", None) is None or not (0 <= slot < self.max_slots):
+            return
+        if int(self._dyn_slot_counts[slot]) > 0:
+            self._dyn_bias_cpu[slot].fill_(-1e30)
+            self._dyn_ids_cpu[slot].zero_()
+            if self._dyn_weight_cpu is not None:
+                self._dyn_weight_cpu[slot].zero_()
+            self._slot_dyn_bias[slot].copy_(self._dyn_bias_cpu[slot], non_blocking=True)
+            self._slot_dyn_ids[slot].copy_(self._dyn_ids_cpu[slot], non_blocking=True)
+        self._dyn_slot_sets[slot].clear()
+        self._dyn_slot_counts[slot] = 0
+        self._dyn_slot_write_ptr[slot] = 0
+        self._dyn_slot_cursor[slot] = 0
+
+    def _reset_all_dynamic_vocab(self) -> None:
+        if getattr(self, "_slot_dyn_weight", None) is None:
+            return
+        self._dyn_bias_cpu.fill_(-1e30)
+        self._dyn_ids_cpu.zero_()
+        if self._dyn_weight_cpu is not None:
+            self._dyn_weight_cpu.zero_()
+        self._slot_dyn_bias.copy_(self._dyn_bias_cpu, non_blocking=True)
+        self._slot_dyn_ids.copy_(self._dyn_ids_cpu, non_blocking=True)
+        for s in range(self.max_slots):
+            self._dyn_slot_sets[s].clear()
+        self._dyn_slot_counts.fill(0)
+        self._dyn_slot_write_ptr.fill(0)
+        self._dyn_slot_cursor.fill(0)
+
+    def _sync_slot_dynamic_vocab(self, slot: int, cur_len: int) -> None:
+        """Incrementally stage rare context/generated tokens not in Static Top-48K into slot's dynamic cache."""
+        if (
+            self.model is None
+            or not getattr(self.model, "_vocab_prune_enabled", False)
+            or getattr(self, "_slot_dyn_weight", None) is None
+            or cur_len <= 0
+        ):
+            return
+        all_tok_obj = getattr(getattr(self, "req_states", None), "all_token_ids", None)
+        tokens_all = getattr(all_tok_obj, "np", all_tok_obj)
+        if tokens_all is None or slot >= tokens_all.shape[0]:
+            return
+        eff_len = min(int(cur_len), int(tokens_all.shape[1]))
+        prev_cur = int(self._dyn_slot_cursor[slot])
+        if eff_len <= prev_cur:
+            return
+
+        v_start = int(self.model._pruned_vocab_start)
+        v_end = v_start + int(self.model._pruned_valid_width)
+        in_static = self.model._pruned_in_static_np
+        seen = self._dyn_slot_sets[slot]
+        cap = int(self._dyn_vocab_cap)
+
+        span = tokens_all[slot, prev_cur:eff_len]
+        self._dyn_slot_cursor[slot] = eff_len
+
+        if span.size > 32:
+            # Vectorized pre-filter on prefill admission (prefer most recent rare context tokens)
+            mask = (span >= v_start) & (span < v_end)
+            if not np.any(mask):
+                return
+            local_cands = span[mask] - v_start
+            rare_locals = local_cands[~in_static[local_cands]]
+            if rare_locals.size == 0:
+                return
+            # Preserve recency order from tail backwards so recent context tokens win if > cap
+            rev_u, rev_idx = np.unique(rare_locals[::-1], return_index=True)
+            ordered_locals = rev_u[np.argsort(rev_idx)][::-1]
+            if ordered_locals.size > cap:
+                ordered_locals = ordered_locals[-cap:]
+            new_local_ids = [int(lid) for lid in ordered_locals if (int(lid) + v_start) not in seen]
+        else:
+            new_local_ids = []
+            for raw_gid in span:
+                gid = int(raw_gid)
+                if v_start <= gid < v_end:
+                    lid = gid - v_start
+                    if not in_static[lid] and gid not in seen:
+                        seen.add(gid)
+                        new_local_ids.append(lid)
+            if new_local_ids:
+                # Re-sync seen insertion below uniformly
+                for lid in new_local_ids:
+                    seen.discard(lid + v_start)
+
+        if not new_local_ids:
+            return
+        if len(new_local_ids) > cap:
+            new_local_ids = new_local_ids[-cap:]
+
+        rows_fp16, bias_np = self.model.extract_dynamic_lm_rows_cpu(new_local_ids)
+        w_ptr = int(self._dyn_slot_write_ptr[slot])
+        cnt = int(self._dyn_slot_counts[slot])
+        m = len(new_local_ids)
+
+        # Ring insertion into [0..cap); evict overwritten token IDs from `seen`
+        first_chunk = min(m, cap - w_ptr)
+        second_chunk = m - first_chunk
+        chunks = [(w_ptr, 0, first_chunk)]
+        if second_chunk > 0:
+            chunks.append((0, first_chunk, second_chunk))
+
+        ids_np = self._dyn_ids_cpu[slot].numpy()
+        bias_slot_np = self._dyn_bias_cpu[slot].numpy()
+        for dst0, src0, n_c in chunks:
+            if cnt >= cap:
+                for old_gid in ids_np[dst0 : dst0 + n_c]:
+                    seen.discard(int(old_gid))
+            gids_chunk = [new_local_ids[src0 + j] + v_start for j in range(n_c)]
+            for g in gids_chunk:
+                seen.add(g)
+            ids_np[dst0 : dst0 + n_c] = gids_chunk
+            bias_slot_np[dst0 : dst0 + n_c] = bias_np[src0 : src0 + n_c]
+            if self._dyn_weight_cpu is not None:
+                self._dyn_weight_cpu[slot, dst0 : dst0 + n_c].copy_(rows_fp16[src0 : src0 + n_c])
+            else:
+                # hidden_size * 2 is an exact multiple of 32 bytes -> 32B-aligned contiguous row DMA!
+                self._slot_dyn_weight[slot, dst0 : dst0 + n_c].copy_(rows_fp16[src0 : src0 + n_c], non_blocking=True)
+
+        if self._dyn_weight_cpu is not None:
+            self._slot_dyn_weight[slot].copy_(self._dyn_weight_cpu[slot], non_blocking=True)
+        # Full-slot vector DMA (cap % 16 == 0 -> exact multiple of 64B/128B, zero sub-32B slice clobber!)
+        self._slot_dyn_bias[slot].copy_(self._dyn_bias_cpu[slot], non_blocking=True)
+        self._slot_dyn_ids[slot].copy_(self._dyn_ids_cpu[slot], non_blocking=True)
+
+        self._dyn_slot_write_ptr[slot] = (w_ptr + m) % cap
+        self._dyn_slot_counts[slot] = min(cap, cnt + m)
 
     def _init_flat_ring(self) -> None:
         import torch
@@ -1059,22 +1498,50 @@ class DFlash2Speculator310P:
 
     def reset_state(self) -> None:
         self._draft_snapshot = None
+        if _DRAFT_PREFIX is not None and hasattr(_DRAFT_PREFIX, "reset_worker_pool"):
+            _DRAFT_PREFIX.reset_worker_pool(self)
         if self.ring_pos is not None:
             self.ring_pos.fill_(-1)
         self._ctx_start_cpu.fill(0)
+        ring_max = getattr(self, "_ring_max_end_cpu", None)
+        if ring_max is not None:
+            ring_max.fill(0)
         self._slot_is_prob.zero_()
         self._slot_req_id = [None] * self.max_slots
+        sd = getattr(self, "suffix_drafter", None)
+        if sd is not None:
+            sd.reset_state()
+        if getattr(self, "_slot_dyn_weight", None) is not None:
+            self._reset_all_dynamic_vocab()
 
     def on_requests_finished(self, finished_req_ids: Any) -> None:
         if not finished_req_ids:
             return
         finished = set(finished_req_ids)
+        ring_max = getattr(self, "_ring_max_end_cpu", None)
+        sd = getattr(self, "suffix_drafter", None)
         for slot, rid in enumerate(self._slot_req_id):
             if rid in finished:
                 self._slot_req_id[slot] = None
                 self._slot_is_prob[slot] = 0
+                if ring_max is not None and slot < len(ring_max):
+                    ring_max[slot] = 0
                 if self.ring_pos is not None:
                     self.ring_pos[slot].fill_(-1)
+                if sd is not None:
+                    sd.reset_slot(slot)
+                if getattr(self, "_slot_dyn_weight", None) is not None:
+                    self._reset_slot_dynamic_vocab(slot)
+
+    def get_suffix_proposal(self, slot: int) -> SuffixProposal | None:
+        sd = getattr(self, "suffix_drafter", None)
+        return sd.get_slot_proposal(slot) if sd is not None else None
+
+    def get_ddtree_suffix_branch(
+        self, slots_np: np.ndarray, *, min_step_conf: float | None = None
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        sd = getattr(self, "suffix_drafter", None)
+        return sd.build_ddtree_branch(slots_np, min_step_conf=min_step_conf) if sd is not None else None
 
     def init_cudagraph_manager(self, cudagraph_mode: Any = None) -> None:
         del cudagraph_mode
@@ -1110,6 +1577,11 @@ class DFlash2Speculator310P:
                 valid = (rpos >= cs_c) & (rpos < ap_c) & (rpos >= (ap_c - self.W))
                 mask_ctx = torch.where(valid, 0.0, -1e4).to(torch.float16).view(B, 1, 1, self.W)
                 sh = self.model.forward_blocks(q_ids_c, q_pos_c, k_ctx, v_ctx, mask_ctx)
+                if self._slot_dyn_weight is not None:
+                    dw = self._slot_dyn_weight[first_slot:first_slot + B]
+                    db = self._slot_dyn_bias[first_slot:first_slot + B]
+                    di = self._slot_dyn_ids[first_slot:first_slot + B]
+                    return self.model.compute_candidates_and_scores(sh, at_c, dw, db, di)
                 return self.model.compute_candidates_and_scores(sh, at_c)
 
             try:
@@ -1146,6 +1618,11 @@ class DFlash2Speculator310P:
                 valid = (rpos >= cs_i) & (rpos < ap_i) & (rpos >= (ap_i - self.W))
                 mask_ctx = torch.where(valid, 0.0, -1e4).to(torch.float16).view(B, 1, 1, self.W)
                 sh = self.model.forward_blocks(q_ids_i, q_pos_i, k_ctx, v_ctx, mask_ctx)
+                if self._slot_dyn_weight is not None:
+                    dw = self._slot_dyn_weight.index_select(0, slots_i)
+                    db = self._slot_dyn_bias.index_select(0, slots_i)
+                    di = self._slot_dyn_ids.index_select(0, slots_i)
+                    return self.model.compute_candidates_and_scores(sh, at_i, dw, db, di)
                 return self.model.compute_candidates_and_scores(sh, at_i)
 
             try:
@@ -1275,7 +1752,15 @@ class DFlash2Speculator310P:
         if 0 <= req_idx < self.max_slots:
             self.ring_pos[req_idx].fill_(-1)
             self._ctx_start_cpu[req_idx] = int(init_pos)
+            ring_max = getattr(self, "_ring_max_end_cpu", None)
+            if ring_max is not None and req_idx < len(ring_max):
+                ring_max[req_idx] = int(init_pos)
             self._slot_is_prob[req_idx] = 0
+            sd = getattr(self, "suffix_drafter", None)
+            if sd is not None:
+                sd.reset_slot(req_idx)
+            if getattr(self, "_slot_dyn_weight", None) is not None:
+                self._reset_slot_dynamic_vocab(req_idx)
 
     def get_sparse_draft_probs(self, input_batch: Any, num_rows: int) -> SparseDraftProbs | None:
         """Build NPU-resident SparseDraftProbs aligned 1:1 with ``logits_indices``."""
@@ -1356,7 +1841,7 @@ class DFlash2Speculator310P:
         import torch
 
         B, S, K = cand_ids.shape
-        asc = self.model.asc_lib if self.model is not None else None
+        asc = getattr(self.model, "asc_lib", None) if self.model is not None else None
 
         if sampler is not None and self.enable_prob_draft:
             temps = sampler._temperature_np[idx_mapping_np].astype(np.float32, copy=False)
@@ -1369,7 +1854,8 @@ class DFlash2Speculator310P:
             top_ps = np.ones(B, dtype=np.float32)
             rngs = []
 
-        if asc is not None and self.device.type == "npu":
+        dev_type = getattr(self.device, "type", "cpu") if not isinstance(self.device, str) else self.device
+        if asc is not None and dev_type == "npu":
             ring = _get_staging_ring(self.device)
             slot = ring.acquire_slot()
             inv_t = np.where(temps >= _SAMPLING_EPS, 1.0 / np.maximum(temps, _SAMPLING_EPS), 0.0).astype(np.float32)
@@ -1398,6 +1884,69 @@ class DFlash2Speculator310P:
             ring.mark_slot_submitted(slot)
             if rc == 0:
                 return dt_out, dp_out, ip_out
+
+        # Exact CPU probabilistic SparseDraftProbs walk when T > 0 and AscendC lib is absent (offline CPU tests)
+        if (
+            dev_type == "cpu"
+            and sampler is not None
+            and self.enable_prob_draft
+            and any(not chunked[b] and float(temps[b]) >= _SAMPLING_EPS for b in range(B))
+        ):
+            c_np = cand_ids.detach().cpu().numpy().astype(np.int32, copy=False)
+            s_np = scores.detach().cpu().numpy().astype(np.float32, copy=False)
+            dt_np = np.zeros((B, S), dtype=np.int32)
+            dp_np = np.zeros((B, S, K), dtype=np.float32)
+            ip_np = np.zeros((B,), dtype=np.int32)
+            for b in range(B):
+                t_b = float(temps[b])
+                if chunked[b] or t_b < _SAMPLING_EPS or b >= len(rngs):
+                    prev_c = 0
+                    for s in range(S):
+                        col_c = int(np.argmax(s_np[b, s, prev_c]))
+                        dt_np[b, s] = c_np[b, s, col_c]
+                        prev_c = col_c
+                    continue
+                u_row = rngs[b].random(S, dtype=np.float64).astype(np.float32)
+                tk_b = int(top_ks[b])
+                tp_b = float(top_ps[b])
+                prev_c = 0
+                for s in range(S):
+                    row_l = s_np[b, s, prev_c].astype(np.float64) / max(t_b, _SAMPLING_EPS)
+                    order = np.argsort(-row_l, kind="mergesort")
+                    keep_n = K if (tk_b <= 0 or tk_b >= K) else max(1, tk_b)
+                    top_ord = order[:keep_n]
+                    shifted = row_l[top_ord] - row_l[top_ord[0]]
+                    exps = np.exp(np.maximum(shifted, -80.0))
+                    probs_sub = exps / np.sum(exps)
+                    if 0.0 < tp_b < 1.0 and keep_n > 1:
+                        csum = np.cumsum(probs_sub)
+                        cut = int(np.searchsorted(csum, tp_b, side="left")) + 1
+                        cut = max(1, min(keep_n, cut))
+                        top_ord = top_ord[:cut]
+                        probs_sub = probs_sub[:cut] / np.sum(probs_sub[:cut])
+                    row_probs = np.zeros(K, dtype=np.float32)
+                    row_probs[top_ord] = probs_sub.astype(np.float32)
+                    total_p = float(row_probs.sum())
+                    if total_p > 0.0:
+                        row_probs /= total_p
+                    else:
+                        row_probs[top_ord[0]] = 1.0
+                    dp_np[b, s] = row_probs
+                    cdf = np.cumsum(row_probs, dtype=np.float64)
+                    pick = int(np.searchsorted(cdf, float(u_row[s]), side="right"))
+                    if pick >= K:
+                        pick = int(top_ord[-1])
+                    elif row_probs[pick] <= 0.0:
+                        nz = np.flatnonzero(row_probs > 0.0)
+                        pick = int(nz[-1]) if nz.size > 0 else int(top_ord[0])
+                    dt_np[b, s] = c_np[b, s, pick]
+                    prev_c = pick
+                ip_np[b] = 1
+            return (
+                torch.from_numpy(dt_np).to(self.device),
+                torch.from_numpy(dp_np).to(self.device),
+                torch.from_numpy(ip_np).to(self.device),
+            )
 
         # Greedy fallback if AscendC lib not loaded
         all_cols = scores.argmax(dim=-1)
@@ -1462,10 +2011,23 @@ class DFlash2Speculator310P:
 
         # 1. Select context token slices to project into ring KV cache (skip prefill > W ago!)
         ctx_slices: list[tuple[int, int, int]] = []
+        mid_saves: dict[int, tuple[int, Any, int]] = {}  # slice_ord -> (batch_i, req_ticket, split_cnt)
         seq_lens_np = input_batch.seq_lens_np[:num_reqs]
         prefill_len_np = input_batch.prefill_len_np[:num_reqs]
         req_ids = getattr(input_batch, "req_ids", None)
         ticket = getattr(input_batch, "_draft_ticket", None) if _DRAFT_PREFIX is not None else None
+        ticket_map = (
+            _DRAFT_PREFIX.tickets_by_req(ticket)
+            if (ticket is not None and hasattr(_DRAFT_PREFIX, "tickets_by_req"))
+            else {}
+        )
+        ring_max = getattr(self, "_ring_max_end_cpu", None)
+        sd = getattr(self, "suffix_drafter", None)
+        has_dyn_vocab = (
+            getattr(self, "_slot_dyn_weight", None) is not None
+            and getattr(self.model, "_vocab_prune_enabled", False)
+        )
+
         for i in range(num_reqs):
             r_idx = int(idx_mapping_np[i])
             c0 = int(q_start_np[i])
@@ -1474,53 +2036,125 @@ class DFlash2Speculator310P:
             end_pos = int(seq_lens_np[i])
             init_pos = max(0, end_pos - n_sched)
             rid = req_ids[i] if (req_ids is not None and i < len(req_ids)) else None
+            req_t = ticket_map.get(rid) if (rid is not None and ticket_map) else None
             # Detect brand-new or reused request slot (even with prefix cache hit init_pos > 0!)
             if (rid is not None and self._slot_req_id[r_idx] != rid) or (rid is None and init_pos == 0):
                 self.ring_pos[r_idx].fill_(-1)
                 self._ctx_start_cpu[r_idx] = init_pos
+                if ring_max is not None and r_idx < len(ring_max):
+                    ring_max[r_idx] = init_pos
                 self._slot_is_prob[r_idx] = 0
                 self._slot_req_id[r_idx] = rid
-                if ticket is not None:
+                if sd is not None:
+                    sd.reset_slot(r_idx)
+                if has_dyn_vocab:
+                    self._reset_slot_dynamic_vocab(r_idx)
+                if req_t is not None and req_t[5] is not None:
+                    _DRAFT_PREFIX.transfer(self, input_batch, req_t, save=False, req_batch_idx=i)
+                elif ticket is not None and not ticket_map:
                     _DRAFT_PREFIX.transfer(self, input_batch, ticket, save=False)
 
             prompt_len = int(prefill_len_np[i])
             if end_pos < prompt_len - self.W:
                 self._ctx_start_cpu[r_idx] = end_pos
                 continue
-            if n_sched > self.W:
+
+            # If a prefill save boundary H_512 sits strictly inside [init_pos, end_pos),
+            # start projection from max(init_pos, save_b - W) so we capture all 2048 rows at H_512!
+            mid_b: int | None = None
+            if (
+                req_t is not None
+                and req_t[3] is not None
+                and end_pos <= prompt_len
+                and init_pos < int(req_t[4]) < end_pos
+                and 0 <= prompt_len - int(req_t[4]) < self.W
+            ):
+                mid_b = int(req_t[4])
+
+            if mid_b is not None:
+                min_needed = max(init_pos, mid_b - self.W)
+                skip = min_needed - init_pos
+                c0_eff = c0 + skip
+                if skip > 0 and self._ctx_start_cpu[r_idx] < min_needed:
+                    self._ctx_start_cpu[r_idx] = min_needed
+            elif n_sched > self.W:
                 skip = n_sched - self.W
                 c0_eff = c0 + skip
                 if self._ctx_start_cpu[r_idx] < init_pos + skip:
                     self._ctx_start_cpu[r_idx] = init_pos + skip
             else:
+                skip = 0
                 c0_eff = c0
+
             if c1 > c0_eff:
+                slice_ord = len(ctx_slices)
                 ctx_slices.append((r_idx, c0_eff, c1))
+                if mid_b is not None:
+                    split_cnt = mid_b - (init_pos + skip)
+                    if 0 < split_cnt < (c1 - c0_eff):
+                        mid_saves[slice_ord] = (i, req_t, split_cnt)
 
         # 2. Project context KV in one fused GEMM & write into ring buffer
         if ctx_slices:
             ctx_idx = _context_token_indices(ctx_slices, num_tokens, self.device, self.enable_ctx_views)
             ctx_pos = pos_1d_i32 if ctx_idx is None else pos_1d_i32[ctx_idx]
-            if len(ctx_slices) == 1:
+            if len(ctx_slices) == 1 and not mid_saves:
                 s0 = ctx_slices[0][0]
                 full_decode = (num_reqs == 1 and ctx_idx is None and seq_lens_np[0] > prefill_len_np[0]
                                and num_tokens == self.block_size)
-                if not (full_decode and self._ctx_graphs and self._replay_context_graph(s0, aux_hidden_states, ctx_pos)):
-                    base = self._slot_bases[s0] if full_decode and self._slot_bases is not None else None
+                ctx_graphs = getattr(self, "_ctx_graphs", None)
+                slot_bases = getattr(self, "_slot_bases", None)
+                if not (full_decode and ctx_graphs and self._replay_context_graph(s0, aux_hidden_states, ctx_pos)):
+                    base = slot_bases[s0] if full_decode and slot_bases is not None else None
                     self._write_single_context(s0, aux_hidden_states, ctx_pos, ctx_idx, slot_base=base)
+                if ring_max is not None and s0 < len(ring_max):
+                    ring_max[s0] = max(int(ring_max[s0]), int(seq_lens_np[0]))
+                if ticket is not None:
+                    _DRAFT_PREFIX.transfer(self, input_batch, ticket, save=True)
             else:
                 all_k, all_v = self.model.project_context_kv(aux_hidden_states, ctx_pos, token_indices=ctx_idx)
                 ring_cols = self._ring_columns(ctx_pos)
                 cursor = 0
-                for s_slot, c0_e, c1_e in ctx_slices:
+                handled_save_rids: set[str] = set()
+                for slice_ord, (s_slot, c0_e, c1_e) in enumerate(ctx_slices):
                     cnt = c1_e - c0_e
-                    cols_s = ring_cols[cursor : cursor + cnt]
-                    self.k_ring[s_slot].index_copy_(2, cols_s, all_k[:, :, cursor : cursor + cnt, :].contiguous())
-                    self.v_ring[s_slot].index_copy_(2, cols_s, all_v[:, :, cursor : cursor + cnt, :].contiguous())
-                    self.ring_pos[s_slot].index_copy_(0, cols_s, ctx_pos[cursor : cursor + cnt].contiguous())
+                    mid_info = mid_saves.get(slice_ord)
+                    if mid_info is not None:
+                        b_i, req_t, split_cnt = mid_info
+                        cols_pre = ring_cols[cursor : cursor + split_cnt]
+                        self.k_ring[s_slot].index_copy_(2, cols_pre, all_k[:, :, cursor : cursor + split_cnt, :].contiguous())
+                        self.v_ring[s_slot].index_copy_(2, cols_pre, all_v[:, :, cursor : cursor + split_cnt, :].contiguous())
+                        self.ring_pos[s_slot].index_copy_(0, cols_pre, ctx_pos[cursor : cursor + split_cnt].contiguous())
+                        if ring_max is not None and s_slot < len(ring_max):
+                            ring_max[s_slot] = max(int(ring_max[s_slot]), int(req_t[4]))
+                        _DRAFT_PREFIX.transfer(
+                            self, input_batch, req_t, save=True, req_batch_idx=b_i, max_written_pos=int(req_t[4])
+                        )
+                        handled_save_rids.add(req_t[0])
+                        cols_post = ring_cols[cursor + split_cnt : cursor + cnt]
+                        self.k_ring[s_slot].index_copy_(2, cols_post, all_k[:, :, cursor + split_cnt : cursor + cnt, :].contiguous())
+                        self.v_ring[s_slot].index_copy_(2, cols_post, all_v[:, :, cursor + split_cnt : cursor + cnt, :].contiguous())
+                        self.ring_pos[s_slot].index_copy_(0, cols_post, ctx_pos[cursor + split_cnt : cursor + cnt].contiguous())
+                    else:
+                        cols_s = ring_cols[cursor : cursor + cnt]
+                        self.k_ring[s_slot].index_copy_(2, cols_s, all_k[:, :, cursor : cursor + cnt, :].contiguous())
+                        self.v_ring[s_slot].index_copy_(2, cols_s, all_v[:, :, cursor : cursor + cnt, :].contiguous())
+                        self.ring_pos[s_slot].index_copy_(0, cols_s, ctx_pos[cursor : cursor + cnt].contiguous())
                     cursor += cnt
-            if ticket is not None:
-                _DRAFT_PREFIX.transfer(self, input_batch, ticket, save=True)
+                if ring_max is not None:
+                    for i in range(num_reqs):
+                        r_i = int(idx_mapping_np[i])
+                        if r_i < len(ring_max):
+                            ring_max[r_i] = max(int(ring_max[r_i]), int(seq_lens_np[i]))
+                if ticket is not None:
+                    if handled_save_rids and ticket_map:
+                        for b_i in range(num_reqs):
+                            rid_i = req_ids[b_i] if (req_ids is not None and b_i < len(req_ids)) else None
+                            rt_i = ticket_map.get(rid_i) if rid_i is not None else None
+                            if rt_i is not None and rt_i[3] is not None and rt_i[0] not in handled_save_rids:
+                                _DRAFT_PREFIX.transfer(self, input_batch, rt_i, save=True, req_batch_idx=b_i)
+                    else:
+                        _DRAFT_PREFIX.transfer(self, input_batch, ticket, save=True)
 
         # Keep the last window of context above, but never draft on a step
         # that cannot emit a token. The next scheduled chunk is still prompt.
@@ -1533,6 +2167,85 @@ class DFlash2Speculator310P:
             dt_buf = getattr(self.req_states, "draft_tokens", None)
             return torch.zeros((num_reqs, self.num_spec_tokens), device=self.device,
                                dtype=dt_buf.dtype if dt_buf is not None else torch.int64)
+
+        # 2b. Optional CPU SuffixDecoding hybrid check (Two-Stage rank-invariant async guard)
+        if sd is not None:
+            all_tok_obj = getattr(getattr(self, "req_states", None), "all_token_ids", None)
+            tokens_all = getattr(all_tok_obj, "np", all_tok_obj)
+            if tokens_all is not None and not bool(np.any(chunked)):
+                pre_lens = [
+                    int(prefill_len_np[i])
+                    if int(seq_lens_np[i]) <= int(prefill_len_np[i])
+                    else (max(0, int(seq_lens_np[i]) - int(q_start_np[i + 1] - q_start_np[i])) + 1)
+                    for i in range(num_reqs)
+                ]
+                any_potential = any(
+                    sd.has_potential_match(int(idx_mapping_np[i]), tokens_all[int(idx_mapping_np[i])], pre_lens[i])
+                    for i in range(num_reqs)
+                )
+                if any_potential or _ASYNC_DFLASH2_COMMIT.get() is None:
+                    commit = _ASYNC_DFLASH2_COMMIT.get()
+                    if commit is not None:
+                        _ASYNC_DFLASH2_COMMIT.set(None)
+                        commit()
+                    proposals: list[SuffixProposal | None] = []
+                    all_skip = True
+                    for i in range(num_reqs):
+                        r_idx = int(idx_mapping_np[i])
+                        cur_len = resolve_valid_token_len(self.req_states, r_idx, pre_lens[i])
+                        if has_dyn_vocab:
+                            self._sync_slot_dynamic_vocab(r_idx, cur_len)
+                        prop = sd.propose_slot(r_idx, tokens_all[r_idx], cur_len)
+                        proposals.append(prop)
+                        if prop is None or not prop.skip_dflash2:
+                            all_skip = False
+                    if all_skip and proposals:
+                        # High-confidence suffix match across batch: bypass 5-layer DFlash2 graph!
+                        col_w = (
+                            int(self._slot_draft_tokens.shape[1])
+                            if self.enable_prob_draft and getattr(self, "_slot_draft_tokens", None) is not None
+                            else self.block_size
+                        )
+                        buf_cpu = getattr(self, "_suffix_dt_cpu", None)
+                        if buf_cpu is None or buf_cpu.shape[0] < num_reqs or buf_cpu.shape[1] != col_w:
+                            buf_cpu = torch.full((max(self.max_slots, num_reqs), col_w), -1, dtype=torch.int32)
+                            self._suffix_dt_cpu = buf_cpu
+                        dt_view_np = buf_cpu[:num_reqs].numpy()
+                        for i, prop in enumerate(proposals):
+                            assert prop is not None
+                            dt_view_np[i, : self.num_spec_tokens] = prop.tokens[: self.num_spec_tokens]
+                            dt_view_np[i, self.num_spec_tokens :] = -1
+                        padded_dt = buf_cpu[:num_reqs].to(device=self.device, non_blocking=True)
+                        if self.enable_prob_draft:
+                            idx_i64 = idx_mapping.to(torch.int64)
+                            # 32B-aligned full-row index_copy_ (avoids aclnnInplaceIndexFill DT_INT32 unsupported on 310P3);
+                            # valid_mask=0 selects exact lossless one-hot Leviathan!
+                            prob_w = int(self._slot_is_prob.shape[1])
+                            z = getattr(self, "_suffix_zero_prob", None)
+                            if z is None or z.shape[0] < num_reqs or z.shape[1] != prob_w:
+                                z = torch.zeros((max(self.max_slots, num_reqs), prob_w), dtype=torch.int32, device=self.device)
+                                self._suffix_zero_prob = z
+                            self._slot_draft_tokens.index_copy_(0, idx_i64, padded_dt)
+                            self._slot_is_prob.index_copy_(0, idx_i64, z[:num_reqs])
+                        draft_tokens = padded_dt[:, : self.num_spec_tokens].contiguous()
+                        dt_buf = getattr(getattr(self, "req_states", None), "draft_tokens", None)
+                        out_dtype = dt_buf.dtype if dt_buf is not None else torch.int64
+                        return draft_tokens if draft_tokens.dtype == out_dtype else draft_tokens.to(out_dtype)
+
+        # 2c. Incrementally sync dynamic request-context tokens when draft lm_head vocab pruning is active
+        if has_dyn_vocab:
+            is_deferred = _ASYNC_DFLASH2_COMMIT.get() is not None
+            for i in range(num_reqs):
+                if chunked[i]:
+                    continue
+                r_idx = int(idx_mapping_np[i])
+                pre_len = (
+                    int(prefill_len_np[i])
+                    if int(seq_lens_np[i]) <= int(prefill_len_np[i])
+                    else (max(0, int(seq_lens_np[i]) - int(q_start_np[i + 1] - q_start_np[i])) + 1)
+                )
+                cur_len = pre_len if is_deferred else resolve_valid_token_len(self.req_states, r_idx, pre_len)
+                self._sync_slot_dynamic_vocab(r_idx, cur_len)
 
         # Upload slots & ctx_start in ONE pinned async H2D copy
         for i in range(num_reqs):
@@ -1605,13 +2318,30 @@ class DFlash2Speculator310P:
                 valid = (rpos >= ctx_start_t) & (rpos < ap) & (rpos >= (ap - self.W))
                 mask_ctx = torch.where(valid, 0.0, -1e4).to(torch.float16).view(num_reqs, 1, 1, self.W)
                 sh = self.model.forward_blocks(q_ids, q_pos, k_ctx, v_ctx, mask_ctx)
-                cand_ids, scores = self.model.compute_candidates_and_scores(sh, next_tok_i64)
+                if has_dyn_vocab:
+                    dw = self._slot_dyn_weight.index_select(0, slots_t)
+                    db = self._slot_dyn_bias.index_select(0, slots_t)
+                    di = self._slot_dyn_ids.index_select(0, slots_t)
+                    cand_ids, scores = self.model.compute_candidates_and_scores(sh, next_tok_i64, dw, db, di)
+                else:
+                    cand_ids, scores = self.model.compute_candidates_and_scores(sh, next_tok_i64)
+
+        if sd is not None and (
+            os.getenv("QWEN38_DDTREE", "0") == "1"
+            or os.getenv("QWEN38_SUFFIX_INJECT_SCORES", "0") == "1"
+        ):
+            cand_ids, scores = sd.inject_candidates_for_ddtree(cand_ids, scores, idx_mapping_np)
 
         # 5. Single-launch Ascend C++ 7-step bigram path walk (zero D2H sync!)
         eff_sampler = sampler if sampler is not None else self._sampler_ref
         draft_tokens, draft_probs, is_prob = self._walk_selector_path_npu(
             cand_ids, scores, idx_mapping_np, eff_sampler, chunked
         )
+
+        if sd is not None and getattr(draft_tokens.device, "type", "cpu") == "cpu":
+            dt_cpu_np = draft_tokens.detach().numpy()
+            for i in range(num_reqs):
+                sd.record_draft_tokens(int(idx_mapping_np[i]), dt_cpu_np[i])
 
         if self.enable_prob_draft:
             self._store_sparse_draft_probs(idx_i64, cand_ids, draft_probs, draft_tokens, is_prob)
@@ -1850,6 +2580,8 @@ def install_dflash2_opt_27b_patches(eager: bool = False) -> dict[str, str]:
         "w8a8_mode": os.getenv("QWEN38_DFLASH2_W8A8_MODE", "fp16"),
         "ascendc": os.getenv("QWEN38_DFLASH2_ASCENDC", "1"),
         "async_dflash2": os.getenv("QWEN38_ASYNC_DFLASH2", "1"),
+        "vocab_prune": os.getenv("QWEN38_DFLASH2_VOCAB_PRUNE", "0"),
+        "suffix_decoding": os.getenv("QWEN38_SUFFIX_DECODING", "0"),
     }
 
 

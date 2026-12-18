@@ -145,7 +145,7 @@ extern "C" __global__ __aicore__ void v11_gdn_norm_kernel(
 
 extern "C" int launch_gdn_v11_norm(void* stream, void* x, void* z, void* w, void* q, void* s,
                                    uint32_t m, uint32_t pitch, float eps, uint32_t act, uint32_t nz) {
-    if (!x || !z || !w || !q || !s || (m != 1792 && m != 2048) || act > 1 || nz > 1 ||
+    if (!x || !z || !w || !q || !s || m < 64 || m > 4096 || (m % 64) != 0 || act > 1 || nz > 1 ||
         (pitch && pitch != 4096 && pitch != 1536)) return -1;
     v11_gdn_norm_kernel<<<8, nullptr, stream>>>(
         reinterpret_cast<uint8_t*>(x), reinterpret_cast<uint8_t*>(z), reinterpret_cast<uint8_t*>(w),

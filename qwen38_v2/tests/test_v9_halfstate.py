@@ -106,7 +106,7 @@ class TestHalfState(unittest.TestCase):
                              [True if enabled else None, None, None])
 
     def test_whole_or_reject_before_launch(self):
-        for n in (8, 32, 2048, 3583, 3585, 4095, 4097):
+        for n in (8, 32, 256, 511, 4097):
             args = self.data(n)
             self.assertIsNone(hs.prepare(*args, mod=self.mod))
         args = self.data(4096)

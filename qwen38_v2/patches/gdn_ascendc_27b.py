@@ -784,6 +784,20 @@ def _v11_ho(path):
     return fn
 
 
+@cache
+def _v11_ho_ckpt(path):
+    if not os.path.isabs(path):
+        raise ValueError('QWEN38_V11_HO_LIB must be an absolute path')
+    lib = ctypes.CDLL(path)
+    fn = getattr(lib, 'launch_gdn_v11_ho_ckpt', None)
+    if fn is None:
+        return None
+    fn.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_uint32] * 9 + [ctypes.c_float]
+    fn.restype = ctypes.c_int
+    logger.warning('[V11-HO-CKPT] loaded %s', path)
+    return fn
+
+
 def _gdn_wy_prepare_flat(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -905,7 +919,7 @@ def _gdn_wy_prepare_flat(
     path = path64 or os.getenv('QWEN38_V11_SOLVE_LIB')
     merged = False
     if (path and batch_size == num_states == 1 and cu_seqlens is None
-            and num_v_heads == 12 and (seq_len, num_blocks) in ((2048, 384), (1792, 336))
+            and num_v_heads == 12 and 1 <= num_blocks <= 768
             and os.getenv('QWEN38_V9_HALF') == '1'):
         merged = bool(path64)
         solve = _v11_solve64(path) if merged else _v11_solve(path)
@@ -984,7 +998,8 @@ def chunk_gated_delta_rule_27b_fast(
     *,
     _fallback_fn: Any = None,
     _return_state_view: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+    _ckpt_chunk: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Drop-in Ascend C++ accelerated replacement for ``chunk_gated_delta_rule_310``."""
     _ensure_torch()
     lib = _GDN_LIB if _RUNTIME_INITIALIZED else get_gdn_27b_lib()
@@ -1101,33 +1116,75 @@ def chunk_gated_delta_rule_27b_fast(
 
         ho = lib.launch_gdn_chunk_fwd_ho_fp16
         path = os.getenv('QWEN38_V11_HO_LIB')
-        if (path and batch_size == num_states == 1 and cu_seqlens is None
-                and num_k_heads == 4 and num_v_heads == 12 and output_final_state
-                and init_state_is_fp32 and (total_tokens, num_chunks) in ((2048, 32), (1792, 28))
-                and os.getenv('QWEN38_V9_HALF') == '1'):
-            ho = _v11_ho(path)
-        rc = ho(
-            _current_npu_stream_ptr(),
-            q_flat.data_ptr(),
-            k_flat.data_ptr(),
-            w_flat.data_ptr(),
-            u_flat.data_ptr(),
-            g_flat.data_ptr(),
-            init_state_ptr,
-            seq_info_t.data_ptr(),
-            chunk_map_t.data_ptr(),
-            out_flat.data_ptr(),
-            final_state_ptr,
-            total_tokens,
-            num_states,
-            num_chunks,
-            num_k_heads,
-            num_v_heads,
-            has_init_state,
-            init_state_is_fp32,
-            1 if output_final_state else 0,
-            float(scale_val),
+        use_v11_ho = (
+            bool(path) and batch_size == num_states == 1 and cu_seqlens is None
+            and num_k_heads == 4 and num_v_heads == 12 and output_final_state
+            and init_state_is_fp32 and 1 <= total_tokens <= 4096
+            and num_chunks == _cdiv(total_tokens, GDN_CHUNK_SIZE)
+            and os.getenv('QWEN38_V9_HALF') == '1'
         )
+        ckpt_state_kv: torch.Tensor | None = None
+        if _ckpt_chunk > 0:
+            if not use_v11_ho or _ckpt_chunk > num_chunks:
+                raise RuntimeError(
+                    f'mid-chunk SSM checkpoint requires v11_ho with 1 <= _ckpt_chunk <= {num_chunks}, '
+                    f'got _ckpt_chunk={_ckpt_chunk}, use_v11_ho={use_v11_ho}'
+                )
+            ho_ckpt = _v11_ho_ckpt(path)
+            if ho_ckpt is None:
+                raise RuntimeError('v11_ho DSO missing launch_gdn_v11_ho_ckpt')
+            ckpt_state_kv = torch.empty(
+                (num_states, num_v_heads, head_dim, head_dim), dtype=torch.float32, device=v_4d.device
+            )
+            rc = ho_ckpt(
+                _current_npu_stream_ptr(),
+                q_flat.data_ptr(),
+                k_flat.data_ptr(),
+                w_flat.data_ptr(),
+                u_flat.data_ptr(),
+                g_flat.data_ptr(),
+                init_state_ptr,
+                seq_info_t.data_ptr(),
+                chunk_map_t.data_ptr(),
+                out_flat.data_ptr(),
+                final_state_ptr,
+                ckpt_state_kv.data_ptr(),
+                total_tokens,
+                num_states,
+                num_chunks,
+                int(_ckpt_chunk),
+                num_k_heads,
+                num_v_heads,
+                has_init_state,
+                init_state_is_fp32,
+                1 if output_final_state else 0,
+                float(scale_val),
+            )
+        else:
+            if use_v11_ho:
+                ho = _v11_ho(path)
+            rc = ho(
+                _current_npu_stream_ptr(),
+                q_flat.data_ptr(),
+                k_flat.data_ptr(),
+                w_flat.data_ptr(),
+                u_flat.data_ptr(),
+                g_flat.data_ptr(),
+                init_state_ptr,
+                seq_info_t.data_ptr(),
+                chunk_map_t.data_ptr(),
+                out_flat.data_ptr(),
+                final_state_ptr,
+                total_tokens,
+                num_states,
+                num_chunks,
+                num_k_heads,
+                num_v_heads,
+                has_init_state,
+                init_state_is_fp32,
+                1 if output_final_state else 0,
+                float(scale_val),
+            )
         if rc != 0:
             raise RuntimeError(f"launch_gdn_chunk_fwd_ho_fp16 failed with rc={rc}")
 
@@ -1142,6 +1199,10 @@ def chunk_gated_delta_rule_27b_fast(
             final_state = final_state.contiguous()
         if initial_state is not None and initial_state.dtype != torch.float32:
             final_state = final_state.to(initial_state.dtype)
+        if _ckpt_chunk > 0:
+            assert ckpt_state_kv is not None
+            ckpt_state = ckpt_state_kv.transpose(-1, -2).contiguous()
+            return out, final_state, ckpt_state
         return out, final_state
 
     # Fallback: Ascend C++ WY + stock fwd_h/fwd_o

@@ -242,7 +242,7 @@ extern "C" __global__ __aicore__ void v11_dense4_norm(
 
 
 static bool pair_rows(uint32_t rows) {
-    return rows == 1792 || rows == 2048;
+    return rows >= 64 && rows <= 4096 && (rows % 64) == 0;
 }
 
 extern "C" int launch_dense_v11_norm(void *stream, uint8_t *x, uint8_t *r, uint8_t *w,

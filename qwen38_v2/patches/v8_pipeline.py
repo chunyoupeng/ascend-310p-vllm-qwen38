@@ -16,15 +16,24 @@ logger = logging.getLogger(__name__)
 
 def eligible(rows, parts, meta):
     # All ranks use the same host metadata. Never inspect a device tensor.
-    return (parts in (2, 4) and 2048 <= rows <= 4096 and rows % (16 * parts) == 0
-            and meta is not None and meta.num_prefills == 1 and meta.num_decodes == 0
-            and meta.spec_sequence_masks is None and meta.num_actual_tokens == rows)
+    if meta is None or meta.num_prefills != 1 or meta.num_decodes != 0:
+        return False
+    if meta.spec_sequence_masks is not None or meta.num_actual_tokens != rows:
+        return False
+    if parts == 2:
+        return 512 <= rows <= 4096
+    if parts == 4:
+        return 2048 <= rows <= 4096 and rows % 64 == 0
+    return False
 
 
 def mlp(torch, mm, x, residual, weights):
-    if (os.getenv('QWEN38_V11_DENSE') == '1' and x.shape[0] in (1792, 2048)
+    if (os.getenv('QWEN38_V11_DENSE') == '1' and 64 <= x.shape[0] <= 2048
             and not torch.npu.is_current_stream_capturing()):
-        import v11_dense
+        try:
+            from . import v11_dense
+        except ImportError:
+            import v11_dense
         return v11_dense.mlp(torch, mm, x, residual, weights)
     norm, eps, gate, gate_scale, down, down_scale = weights
     ops = torch.ops.vllm
@@ -47,8 +56,12 @@ def reduce_into(lib, comm, dst, src):
 def run(torch, lib, comm, side, mm, y, residual, weights, parts):
     """Eager only. parts=1 is the unfragmented reference for microbenchmarks."""
     rows = y.shape[0]
-    if (parts not in (1, 2, 4) or rows % (parts * 16) or not 2048 <= rows <= 4096
-            or y.shape != (rows, 5120) or residual.shape != y.shape
+    valid_rows = (
+        (parts == 1 and 512 <= rows <= 4096)
+        or (parts == 2 and 512 <= rows <= 4096)
+        or (parts == 4 and 2048 <= rows <= 4096 and rows % 64 == 0)
+    )
+    if (not valid_rows or y.shape != (rows, 5120) or residual.shape != y.shape
             or y.dtype != torch.float16 or residual.dtype != torch.float16
             or torch.npu.is_current_stream_capturing()):
         raise ValueError('expected eager aligned 27B large FP16 rows')
@@ -64,8 +77,16 @@ def run(torch, lib, comm, side, mm, y, residual, weights, parts):
     # including all previous collectives and uses of recycled storage. Thereafter
     # the whole input is ready. The side stream only ever waits and runs a
     # blocking CPU/DMA AR. It leaves no outstanding uses of any tensor on return.
-    width = rows // parts
-    slices = [slice(i * width, (i + 1) * width) for i in range(parts)]
+    if parts == 2:
+        try:
+            from . import v11_dense
+        except ImportError:
+            import v11_dense
+        lo, _ = v11_dense.split_half_rows(rows)
+        slices = [slice(0, lo), slice(lo, rows)]
+    else:
+        width = rows // parts
+        slices = [slice(i * width, (i + 1) * width) for i in range(parts)]
     reduce_into(lib, comm, reduced[slices[0]], y[slices[0]])
     main = torch.npu.current_stream()
     residuals = []
@@ -188,7 +209,7 @@ def _attach(model, parts, registry, full=False):
         rows = y.shape[0]
         if not rows:
             return torch.empty_like(y), torch.empty_like(residual)
-        if 2048 <= rows <= 4096 and not torch.npu.is_current_stream_capturing():
+        if 512 <= rows <= 4096 and not torch.npu.is_current_stream_capturing():
             metadata = get_forward_context().attn_metadata
             key = prefix or batch_prefix
             meta = metadata.get(key) if isinstance(metadata, dict) else None

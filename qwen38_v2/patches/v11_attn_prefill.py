@@ -3,8 +3,10 @@
 
 From isolated usercustomize after the v5 registry: v11_attn_prefill.install().
 Set QWEN38_V11_ATTN_PREFILL=1 and QWEN38_V11_ATTN_PREFILL_LIB=/absolute/lib.so.
-The stock backend handles all graph captures, decode, mixed and unaligned
-requests. Do not hot-toggle or replace libraries in an existing worker.
+Supports arbitrary single-sequence incremental prefill (128 <= rows <= 4096,
+rows <= kv_len <= 204800). The stock backend handles graph captures, decode,
+small tails (<128) and mixed batches. Do not hot-toggle or replace libraries
+in an existing worker.
 """
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ def _inputs(impl, query, output, meta, mod, fresh):
     # Do not read, transfer or synchronize a device length per layer.
     torch, npu = mod.torch, mod.torch_npu
     rows = query.shape[0]
-    if (rows not in (4096, 3584) or torch.npu.is_current_stream_capturing()
+    if (not (128 <= rows <= 4096) or torch.npu.is_current_stream_capturing()
             or meta.num_actual_tokens != rows or meta.max_query_len != rows
             or meta.num_prefills != 1 or meta.num_decodes != 0 or meta.num_decode_tokens != 0
             or not isinstance(meta.actual_seq_lengths_q, list) or meta.actual_seq_lengths_q != [rows]
@@ -38,7 +40,7 @@ def _inputs(impl, query, output, meta, mod, fresh):
             or meta.model_runner_type != 'generate'):
         return None
     length = meta.seq_lens_list[0]
-    if (type(length) is not int or not rows <= length <= 204800 or length % 256
+    if (type(length) is not int or not (rows <= length <= 204800)
             or (fresh and length != rows)):
         return None
     if ((impl.num_heads, impl.num_kv_heads, impl.head_size, impl.scale) != (6, 1, 256, 0.0625)
@@ -51,11 +53,12 @@ def _inputs(impl, query, output, meta, mod, fresh):
         t is None or t.device != query.device or not t.is_contiguous() for t in data
     ):
         return None
+    num_pages = (length + 63) // 64
     if (tuple(query.shape) not in ((rows, 6, 256), (rows, 1536))
             or tuple(output.shape) not in ((rows, 6, 256), (rows, 1536))
             or any(t.dtype != torch.float16 for t in (query, output, key, value))
             or key.shape != value.shape or key.shape[1:] != (16, 64, 16)
-            or not length//64 <= key.shape[0] <= 65536
+            or not (num_pages <= key.shape[0] <= 65536)
             or table.dtype != torch.int32 or tuple(table.shape) != (1, 3200)
             or any(npu.get_npu_format(t) != 29 for t in (key, value))
             or any(npu.get_npu_format(t) not in (0, 2) for t in (query, output, table))):
@@ -90,9 +93,9 @@ def _patch(mod, path):
                 rc = launch(int(mod.torch.npu.current_stream().npu_stream), *args)
                 if rc:
                     raise RuntimeError(f'launch_full_attn_v11_prefill failed: {rc}')
-                # One marker per state/shape, not per layer or request.
+                # One marker per state/shape (capped for arbitrary incremental rows).
                 shape = (state, args[-2])
-                if shape not in seen:
+                if shape not in seen and len(seen) < 64:
                     seen.add(shape)
                     logger.warning('[V11-ATTN] %s rows=%d KV=%d lib=%s', *shape, args[-1], path)
                 return output

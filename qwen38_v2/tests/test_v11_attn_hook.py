@@ -68,13 +68,15 @@ class TestHook(unittest.TestCase):
         self.install()
         with self.assertLogs(hook.logger, level='WARNING') as log:
             for rows, length, state in [(4096, 4096, 'fresh'), (4096, 8192, 'chunk'),
-                                        (4096, 204800, 'chunk'), (3584, 19968, 'chunk')]:
+                                        (4096, 204800, 'chunk'), (3584, 19968, 'chunk'),
+                                        (2387, 30571, 'chunk'), (148, 99988, 'chunk'),
+                                        (3616, 20000, 'chunk'), (128, 128, 'fresh')]:
                 self.shape(rows, length, state)
                 self.assertIs(self.forward(), self.o)
                 self.launch.assert_called_with(33, self.q.ptr, self.cache[0].ptr, self.cache[1].ptr,
                                                self.meta.block_tables.ptr, self.o.ptr, 4096, rows, length)
-        self.assertEqual(len(log.output), 3)
-        self.assertEqual(self.launch.call_count, 4)
+        self.assertEqual(len(log.output), 7)
+        self.assertEqual(self.launch.call_count, 8)
         self.load.assert_called_once_with('/abs/v11fa.so')
         self.launch.return_value = -1
         with self.assertRaisesRegex(RuntimeError, 'failed: -1'):
@@ -97,7 +99,7 @@ class TestHook(unittest.TestCase):
         for obj, name, invalid in [
             (m, 'attn_state', 'SpecDecoding'), (m, 'attn_state', 'fresh'), (m, 'attn_state', 'cache_hit'),
             (m, 'actual_seq_lengths_q', [2048, 4096]), (m, 'seq_lens_list', [8192, 8192]),
-            (m, 'seq_lens_list', [8193]), (m, 'seq_lens_list', [204800+256]), (m, 'seq_lens_list', [256]),
+            (m, 'seq_lens_list', [204800+1]), (m, 'seq_lens_list', [256]),
             (m, 'seq_lens_list', m.seq_lens), (m, 'num_prefills', 2), (m, 'num_actual_tokens', 4095),
             (m, 'max_query_len', 4095), (m, 'uses_pcp_sharded_layout', True), (m, 'causal', False),
             (m, 'diffusion_causal', m.seq_lens), (m, 'model_runner_type', 'pooling'),
@@ -109,7 +111,7 @@ class TestHook(unittest.TestCase):
         ]:
             with self.subTest(name=name), patch.object(obj, name, invalid):
                 self.assertEqual(self.forward(), 'stock')
-        for r, length in [(32, 20000), (8, 2048), (256, 512), (512, 512)]:
+        for r, length in [(32, 20000), (8, 2048), (127, 512), (4097, 8192)]:
             self.shape(r, length, 'chunk')
             self.assertEqual(self.forward(), 'stock')
         self.load.assert_not_called()

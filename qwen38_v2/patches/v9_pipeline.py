@@ -24,7 +24,7 @@ def _c_ba(layer, x):
     # Replay exactly the C producer's host guard (not this GDN's prefix).
     # MRv2 metadata is constant across a forward, also on the decline path.
     key = getattr(layer, '_edge_c_ba_prefix', None)
-    if key is None or x.shape[0] not in (4096, 3584):
+    if key is None or not (512 <= x.shape[0] <= 4096):
         return False
     import torch
     from vllm.forward_context import get_forward_context
@@ -120,8 +120,10 @@ def _run(torch, dense, lib, comm, side, layer, r, z, parts, *, full=None):
     def next_input(out, residual, span):
         if route == 'B':
             return None
+        span_m = span.stop - span.start
         q, xs = edges.norm_into(torch, dense, out, residual, nw, span, next_r, fp16, neps)
-        return mm(q, iw, iscale, xs)
+        y = mm(q, iw, iscale, xs)
+        return y[:span_m] if y.shape[0] != span_m else y
 
     out, post_r, qkvz = edges.schedule(torch, edges.pipe, lib, comm, side, mm, route,
                                       r, weights, project, next_input, residual_dense=edges.residual_target(dense))
@@ -159,7 +161,7 @@ def _attach(model, registry):
            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         layer, original = targets[prefix]
         rows = inputs[0].shape[0]
-        if rows not in (4096, 3584) or torch.npu.is_current_stream_capturing():
+        if not (512 <= rows <= 4096) or torch.npu.is_current_stream_capturing():
             return _fallback(original, inputs, route, dense)
         metadata = get_forward_context().attn_metadata
         meta = metadata.get(prefix) if isinstance(metadata, dict) else None

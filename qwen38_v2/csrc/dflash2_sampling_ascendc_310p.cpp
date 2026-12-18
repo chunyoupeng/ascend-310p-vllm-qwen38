@@ -2354,3 +2354,644 @@ extern "C" int launch_dflash2_update_last_sampled_tokens_310p(
         last_sampled_is_int64);
     return 0;
 }
+
+// ===========================================================================
+// Kernel 8: dflash2_ddtree_search_310p_kernel
+//   Single-core Best-First search over [B, S<=7, K<=16, K<=16] transition
+//   scores selecting 1 anchor + 15 draft nodes in DFS topological order with
+//   active branch stack depth <= 3.
+// ===========================================================================
+constexpr uint32_t DDTREE_MAX_N = 16U;
+constexpr uint32_t DDTREE_MAX_K = 16U;
+constexpr uint32_t DDTREE_MAX_STACK = 3U;
+constexpr uint32_t DDTREE_MAX_FRONTIER = 256U;
+
+__aicore__ inline bool DDTreeCanAddChild(
+    int32_t pid,
+    const int32_t* bfParent,
+    const uint32_t* bfChildCnt,
+    const int32_t bfChildren[DDTREE_MAX_N][DDTREE_MAX_N],
+    uint32_t maxStack) {
+    if (bfChildCnt[pid] != 1U) return true;
+    uint32_t ancBranches = 0U;
+    int32_t cur = bfParent[pid];
+    while (cur >= 0) {
+        if (bfChildCnt[cur] >= 2U) ++ancBranches;
+        cur = bfParent[cur];
+    }
+    if (ancBranches + 1U > maxStack) return false;
+    int32_t stkNode[DDTREE_MAX_N];
+    uint32_t stkB[DDTREE_MAX_N];
+    uint32_t sp = 0U;
+    stkNode[sp] = bfChildren[pid][0];
+    stkB[sp] = ancBranches + 1U;
+    ++sp;
+    while (sp > 0U) {
+        --sp;
+        int32_t u = stkNode[sp];
+        uint32_t bCnt = stkB[sp];
+        if (bCnt > maxStack) return false;
+        uint32_t nextB = bCnt + ((bfChildCnt[u] >= 2U) ? 1U : 0U);
+        if (nextB > maxStack && bfChildCnt[u] > 0U) return false;
+        for (uint32_t i = 0U; i < bfChildCnt[u]; ++i) {
+            stkNode[sp] = bfChildren[u][i];
+            stkB[sp] = nextB;
+            ++sp;
+        }
+    }
+    return true;
+}
+
+extern "C" __global__ __aicore__ void dflash2_ddtree_search_310p_kernel(
+    __gm__ uint8_t* anchorToksPtr,
+    __gm__ uint8_t* candIdsPtr,
+    __gm__ uint8_t* scoresPtr,
+    __gm__ uint8_t* invTempPtr,
+    __gm__ uint8_t* tokensOutPtr,
+    __gm__ uint8_t* parentOutPtr,
+    __gm__ uint8_t* depthsOutPtr,
+    __gm__ uint8_t* candColOutPtr,
+    __gm__ uint8_t* treeMaskOutPtr,
+    __gm__ uint8_t* treeMaskBitsOutPtr,
+    __gm__ uint8_t* nodeProbsOutPtr,
+    uint32_t batchSize,
+    uint32_t numSteps,
+    uint32_t topKWidth,
+    uint32_t maxNodes,
+    uint32_t maxStack,
+    uint32_t emitNodeProbs) {
+    if (AscendC::GetBlockIdx() != 0U) return;
+    if (batchSize == 0U || numSteps == 0U || topKWidth == 0U || topKWidth > DDTREE_MAX_K) return;
+    const uint32_t K = topKWidth;
+    const uint32_t cap = (maxNodes == 0U || maxNodes > DDTREE_MAX_N) ? DDTREE_MAX_N : maxNodes;
+    const uint32_t stackLim = (maxStack == 0U || maxStack > DDTREE_MAX_STACK) ? DDTREE_MAX_STACK : maxStack;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> shiftTBuf, expTBuf, lnTBuf;
+    pipe.InitBuffer(shiftTBuf, DDTREE_MAX_K * sizeof(float));
+    pipe.InitBuffer(expTBuf, DDTREE_MAX_K * sizeof(float));
+    pipe.InitBuffer(lnTBuf, SCALAR_FLOATS * sizeof(float));
+    AscendC::LocalTensor<float> shiftBuf = shiftTBuf.Get<float>();
+    AscendC::LocalTensor<float> expBuf = expTBuf.Get<float>();
+    AscendC::LocalTensor<float> lnBuf = lnTBuf.Get<float>();
+
+    AscendC::GlobalTensor<int32_t> anchorGm, candIdsGm, toksOutGm, parentOutGm, depthsOutGm, colOutGm, maskOutGm;
+    AscendC::GlobalTensor<float> scoresGm, invTempGm, nodeProbsGm;
+    AscendC::GlobalTensor<uint16_t> maskBitsGm;
+    anchorGm.SetGlobalBuffer((__gm__ int32_t*)anchorToksPtr, batchSize);
+    candIdsGm.SetGlobalBuffer((__gm__ int32_t*)candIdsPtr, static_cast<uint64_t>(batchSize) * numSteps * K);
+    scoresGm.SetGlobalBuffer((__gm__ float*)scoresPtr, static_cast<uint64_t>(batchSize) * numSteps * K * K);
+    invTempGm.SetGlobalBuffer((__gm__ float*)invTempPtr, batchSize);
+    toksOutGm.SetGlobalBuffer((__gm__ int32_t*)tokensOutPtr, static_cast<uint64_t>(batchSize) * DDTREE_MAX_N);
+    parentOutGm.SetGlobalBuffer((__gm__ int32_t*)parentOutPtr, static_cast<uint64_t>(batchSize) * DDTREE_MAX_N);
+    depthsOutGm.SetGlobalBuffer((__gm__ int32_t*)depthsOutPtr, static_cast<uint64_t>(batchSize) * DDTREE_MAX_N);
+    colOutGm.SetGlobalBuffer((__gm__ int32_t*)candColOutPtr, static_cast<uint64_t>(batchSize) * DDTREE_MAX_N);
+    maskOutGm.SetGlobalBuffer((__gm__ int32_t*)treeMaskOutPtr,
+                              static_cast<uint64_t>(batchSize) * DDTREE_MAX_N * DDTREE_MAX_N);
+    maskBitsGm.SetGlobalBuffer((__gm__ uint16_t*)treeMaskBitsOutPtr, static_cast<uint64_t>(batchSize) * DDTREE_MAX_N);
+    if (emitNodeProbs != 0U) {
+        nodeProbsGm.SetGlobalBuffer((__gm__ float*)nodeProbsOutPtr,
+                                    static_cast<uint64_t>(batchSize) * DDTREE_MAX_N * K);
+    }
+
+    const uint32_t kAligned = (K + 7U) & ~7U;
+    for (uint32_t b = 0U; b < batchSize; ++b) {
+        float invT = invTempGm.GetValue(b);
+        if (!(invT > 0.0f)) invT = 1.0f;
+
+        int32_t bfTok[DDTREE_MAX_N];
+        int32_t bfParent[DDTREE_MAX_N];
+        int32_t bfDepth[DDTREE_MAX_N];
+        int32_t bfCol[DDTREE_MAX_N];
+        float bfScore[DDTREE_MAX_N];
+        uint32_t bfChildCnt[DDTREE_MAX_N];
+        int32_t bfChildren[DDTREE_MAX_N][DDTREE_MAX_N];
+        float bfNodeProbs[DDTREE_MAX_N][DDTREE_MAX_K];
+
+        uint32_t numNodes = 1U;
+        bfTok[0] = anchorGm.GetValue(b);
+        bfParent[0] = -1;
+        bfDepth[0] = 0;
+        bfCol[0] = 0;
+        bfScore[0] = 0.0f;
+        bfChildCnt[0] = 0U;
+        for (uint32_t c = 0U; c < K; ++c) bfNodeProbs[0][c] = 0.0f;
+
+        float fScore[DDTREE_MAX_FRONTIER];
+        int32_t fParent[DDTREE_MAX_FRONTIER];
+        int32_t fStep[DDTREE_MAX_FRONTIER];
+        int32_t fCol[DDTREE_MAX_FRONTIER];
+        int32_t fTok[DDTREE_MAX_FRONTIER];
+        uint8_t fUsed[DDTREE_MAX_FRONTIER];
+        uint32_t fCount = 0U;
+
+        uint32_t curExpand = 0U;
+        for (uint32_t iter = 0U; iter < cap; ++iter) {
+            uint32_t step = static_cast<uint32_t>(bfDepth[curExpand]);
+            if (step < numSteps) {
+                uint32_t prevC = static_cast<uint32_t>(bfCol[curExpand]);
+                uint64_t scBase = ((static_cast<uint64_t>(b) * numSteps + step) * K + prevC) * K;
+                uint64_t cidBase = (static_cast<uint64_t>(b) * numSteps + step) * K;
+
+                float scaled[DDTREE_MAX_K];
+                float maxS = -1e38f;
+                for (uint32_t c = 0U; c < K; ++c) {
+                    float v = scoresGm.GetValue(scBase + c) * invT;
+                    scaled[c] = v;
+                    if (c == 0U || v > maxS) maxS = v;
+                }
+                for (uint32_t c = 0U; c < K; ++c) {
+                    float d = scaled[c] - maxS;
+                    if (d < -80.0f) d = -80.0f;
+                    shiftBuf.SetValue(c, d);
+                }
+                for (uint32_t c = K; c < kAligned; ++c) shiftBuf.SetValue(c, -80.0f);
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::Exp(expBuf, shiftBuf, kAligned);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+                float z = 0.0f;
+                for (uint32_t c = 0U; c < K; ++c) z += expBuf.GetValue(c);
+                if (!(z > 0.0f)) z = 1.0f;
+                for (uint32_t i = 0U; i < SCALAR_FLOATS; ++i) lnBuf.SetValue(i, z);
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
+                AscendC::Ln(lnBuf, lnBuf, SCALAR_FLOATS);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                float logZ = lnBuf.GetValue(0);
+                float invZ = 1.0f / z;
+
+                for (uint32_t c = 0U; c < K && fCount < DDTREE_MAX_FRONTIER; ++c) {
+                    float d = scaled[c] - maxS;
+                    if (d < -80.0f) d = -80.0f;
+                    fScore[fCount] = bfScore[curExpand] + (d - logZ);
+                    fParent[fCount] = static_cast<int32_t>(curExpand);
+                    fStep[fCount] = static_cast<int32_t>(step);
+                    fCol[fCount] = static_cast<int32_t>(c);
+                    fTok[fCount] = candIdsGm.GetValue(cidBase + c);
+                    fUsed[fCount] = 0U;
+                    ++fCount;
+                    bfNodeProbs[curExpand][c] = expBuf.GetValue(c) * invZ;
+                }
+            }
+            if (numNodes >= cap) break;
+            int32_t bestIdx = -1;
+            float bestSc = -1e38f;
+            for (uint32_t i = 0U; i < fCount; ++i) {
+                if (fUsed[i] != 0U) continue;
+                int32_t pid = fParent[i];
+                int32_t tok = fTok[i];
+                bool dup = false;
+                for (uint32_t k = 0U; k < bfChildCnt[pid]; ++k) {
+                    if (bfTok[bfChildren[pid][k]] == tok) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                if (!DDTreeCanAddChild(pid, bfParent, bfChildCnt, bfChildren, stackLim)) continue;
+                if (bestIdx < 0 || fScore[i] > bestSc) {
+                    bestIdx = static_cast<int32_t>(i);
+                    bestSc = fScore[i];
+                }
+            }
+            if (bestIdx < 0) break;
+            fUsed[bestIdx] = 1U;
+            uint32_t nid = numNodes++;
+            int32_t pid = fParent[bestIdx];
+            bfTok[nid] = fTok[bestIdx];
+            bfParent[nid] = pid;
+            bfDepth[nid] = fStep[bestIdx] + 1;
+            bfCol[nid] = fCol[bestIdx];
+            bfScore[nid] = fScore[bestIdx];
+            bfChildCnt[nid] = 0U;
+            for (uint32_t c = 0U; c < K; ++c) bfNodeProbs[nid][c] = 0.0f;
+            bfChildren[pid][bfChildCnt[pid]++] = static_cast<int32_t>(nid);
+            curExpand = nid;
+        }
+
+        // Sort children of each node by descending bfScore (tie-break: lower bfCol)
+        for (uint32_t u = 0U; u < numNodes; ++u) {
+            for (uint32_t i = 1U; i < bfChildCnt[u]; ++i) {
+                int32_t key = bfChildren[u][i];
+                int32_t j = static_cast<int32_t>(i) - 1;
+                while (j >= 0) {
+                    int32_t prev = bfChildren[u][j];
+                    if (bfScore[prev] < bfScore[key] ||
+                        (bfScore[prev] == bfScore[key] && bfCol[prev] > bfCol[key])) {
+                        bfChildren[u][j + 1] = prev;
+                        --j;
+                    } else {
+                        break;
+                    }
+                }
+                bfChildren[u][j + 1] = key;
+            }
+        }
+
+        // DFS pre-order traversal
+        int32_t dfsOrder[DDTREE_MAX_N];
+        int32_t oldToNew[DDTREE_MAX_N];
+        int32_t dfsStk[DDTREE_MAX_N];
+        uint32_t sp = 0U, outCnt = 0U;
+        dfsStk[sp++] = 0;
+        while (sp > 0U) {
+            int32_t u = dfsStk[--sp];
+            oldToNew[u] = static_cast<int32_t>(outCnt);
+            dfsOrder[outCnt++] = u;
+            for (int32_t k = static_cast<int32_t>(bfChildCnt[u]) - 1; k >= 0; --k) {
+                dfsStk[sp++] = bfChildren[u][k];
+            }
+        }
+
+        uint64_t nodeBase = static_cast<uint64_t>(b) * DDTREE_MAX_N;
+        uint64_t maskBase = nodeBase * DDTREE_MAX_N;
+        int32_t newParent[DDTREE_MAX_N];
+        for (uint32_t i = 0U; i < DDTREE_MAX_N; ++i) {
+            if (i < outCnt) {
+                int32_t u = dfsOrder[i];
+                int32_t np = (bfParent[u] < 0) ? -1 : oldToNew[bfParent[u]];
+                newParent[i] = np;
+                toksOutGm.SetValue(nodeBase + i, bfTok[u]);
+                parentOutGm.SetValue(nodeBase + i, np);
+                depthsOutGm.SetValue(nodeBase + i, bfDepth[u]);
+                colOutGm.SetValue(nodeBase + i, bfCol[u]);
+                if (emitNodeProbs != 0U) {
+                    uint64_t npOff = (nodeBase + i) * K;
+                    for (uint32_t c = 0U; c < K; ++c) {
+                        nodeProbsGm.SetValue(npOff + c, bfNodeProbs[u][c]);
+                    }
+                }
+            } else {
+                newParent[i] = 0;
+                toksOutGm.SetValue(nodeBase + i, bfTok[0]);
+                parentOutGm.SetValue(nodeBase + i, 0);
+                depthsOutGm.SetValue(nodeBase + i, 1);
+                colOutGm.SetValue(nodeBase + i, 0);
+                if (emitNodeProbs != 0U) {
+                    uint64_t npOff = (nodeBase + i) * K;
+                    for (uint32_t c = 0U; c < K; ++c) nodeProbsGm.SetValue(npOff + c, 0.0f);
+                }
+            }
+        }
+        for (uint32_t i = 0U; i < DDTREE_MAX_N; ++i) {
+            uint16_t bits = 0U;
+            for (uint32_t j = 0U; j < DDTREE_MAX_N; ++j) {
+                maskOutGm.SetValue(maskBase + i * DDTREE_MAX_N + j, 0);
+            }
+            int32_t cur = static_cast<int32_t>(i);
+            while (cur >= 0) {
+                maskOutGm.SetValue(maskBase + i * DDTREE_MAX_N + static_cast<uint32_t>(cur), 1);
+                bits = static_cast<uint16_t>(bits | (1U << static_cast<uint32_t>(cur)));
+                cur = newParent[cur];
+            }
+            maskBitsGm.SetValue(nodeBase + i, bits);
+        }
+    }
+
+    FlushScalarRange(toksOutGm, batchSize * DDTREE_MAX_N);
+    FlushScalarRange(parentOutGm, batchSize * DDTREE_MAX_N);
+    FlushScalarRange(depthsOutGm, batchSize * DDTREE_MAX_N);
+    FlushScalarRange(colOutGm, batchSize * DDTREE_MAX_N);
+    FlushScalarRange(maskOutGm, batchSize * DDTREE_MAX_N * DDTREE_MAX_N);
+    FlushScalarRange(maskBitsGm, batchSize * DDTREE_MAX_N);
+    if (emitNodeProbs != 0U) FlushScalarRange(nodeProbsGm, batchSize * DDTREE_MAX_N * K);
+}
+
+extern "C" int launch_dflash2_ddtree_search_310p(
+    void* stream,
+    void* anchor_toks,
+    void* cand_ids,
+    void* scores,
+    void* inv_temp,
+    void* tokens_out,
+    void* parent_out,
+    void* depths_out,
+    void* cand_col_out,
+    void* tree_mask_out,
+    void* tree_mask_bits_out,
+    void* node_probs_out,
+    uint32_t batch_size,
+    uint32_t num_steps,
+    uint32_t top_k_width,
+    uint32_t max_nodes,
+    uint32_t max_stack) {
+    if (batch_size == 0U || num_steps == 0U) return 0;
+    if (top_k_width == 0U || top_k_width > DDTREE_MAX_K) return -1;
+    if (anchor_toks == nullptr || cand_ids == nullptr || scores == nullptr || inv_temp == nullptr ||
+        tokens_out == nullptr || parent_out == nullptr || depths_out == nullptr ||
+        cand_col_out == nullptr || tree_mask_out == nullptr || tree_mask_bits_out == nullptr) {
+        return -1;
+    }
+    dflash2_ddtree_search_310p_kernel<<<1, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(anchor_toks),
+        reinterpret_cast<uint8_t*>(cand_ids),
+        reinterpret_cast<uint8_t*>(scores),
+        reinterpret_cast<uint8_t*>(inv_temp),
+        reinterpret_cast<uint8_t*>(tokens_out),
+        reinterpret_cast<uint8_t*>(parent_out),
+        reinterpret_cast<uint8_t*>(depths_out),
+        reinterpret_cast<uint8_t*>(cand_col_out),
+        reinterpret_cast<uint8_t*>(tree_mask_out),
+        reinterpret_cast<uint8_t*>(tree_mask_bits_out),
+        reinterpret_cast<uint8_t*>(node_probs_out),
+        batch_size, num_steps, top_k_width, max_nodes, max_stack,
+        node_probs_out != nullptr ? 1U : 0U);
+    return 0;
+}
+
+// ===========================================================================
+// Kernel 9: dflash2_ddtree_reject_310p_kernel
+//   Single-core root-to-leaf multi-branch residual rejection sampling over a
+//   16-node DFS tree ([p - q_branch]+ update across siblings).
+//   Supports greedy mode, deterministic point-mass siblings (q = delta_t),
+//   and general SparseDraftProbs siblings (q over K<=16 candidates).
+// ===========================================================================
+extern "C" __global__ __aicore__ void dflash2_ddtree_reject_310p_kernel(
+    __gm__ uint8_t* targetIdsPtr,
+    __gm__ uint8_t* targetProbsPtr,
+    __gm__ uint8_t* treeToksPtr,
+    __gm__ uint8_t* parentIdxPtr,
+    __gm__ uint8_t* draftPropIdsPtr,
+    __gm__ uint8_t* draftPropProbsPtr,
+    __gm__ uint8_t* draftPropMaskPtr,
+    __gm__ uint8_t* uRandPtr,
+    __gm__ uint8_t* greedyPtr,
+    __gm__ uint8_t* sampledOutPtr,
+    __gm__ uint8_t* numSampledOutPtr,
+    __gm__ uint8_t* acceptedPathOutPtr,
+    __gm__ uint8_t* acceptedLeafOutPtr,
+    uint32_t batchSize,
+    uint32_t numNodes,
+    uint32_t candWidth,
+    uint32_t sparseK,
+    uint32_t maxOutStride,
+    uint32_t hasSparseProp) {
+    if (AscendC::GetBlockIdx() != 0U) return;
+    if (batchSize == 0U || numNodes == 0U || numNodes > DDTREE_MAX_N ||
+        candWidth == 0U || candWidth > MAX_TOPK_CAND || maxOutStride == 0U) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> resIdsTBuf, resProbsTBuf;
+    pipe.InitBuffer(resIdsTBuf, MAX_TOPK_CAND * sizeof(int32_t));
+    pipe.InitBuffer(resProbsTBuf, MAX_TOPK_CAND * sizeof(float));
+    AscendC::LocalTensor<int32_t> resIds = resIdsTBuf.Get<int32_t>();
+    AscendC::LocalTensor<float> resProbs = resProbsTBuf.Get<float>();
+
+    AscendC::GlobalTensor<int32_t> tgtIdsGm, treeToksGm, parentGm, propIdsGm, propMaskGm;
+    AscendC::GlobalTensor<int32_t> greedyGm, sampledOutGm, numSampledGm, pathOutGm, leafOutGm;
+    AscendC::GlobalTensor<float> tgtProbsGm, propProbsGm, uRandGm;
+
+    tgtIdsGm.SetGlobalBuffer((__gm__ int32_t*)targetIdsPtr,
+                             static_cast<uint64_t>(batchSize) * numNodes * candWidth);
+    tgtProbsGm.SetGlobalBuffer((__gm__ float*)targetProbsPtr,
+                               static_cast<uint64_t>(batchSize) * numNodes * candWidth);
+    treeToksGm.SetGlobalBuffer((__gm__ int32_t*)treeToksPtr, static_cast<uint64_t>(batchSize) * numNodes);
+    parentGm.SetGlobalBuffer((__gm__ int32_t*)parentIdxPtr, static_cast<uint64_t>(batchSize) * numNodes);
+    if (hasSparseProp != 0U && sparseK > 0U && sparseK <= MAX_SPARSE_K) {
+        propIdsGm.SetGlobalBuffer((__gm__ int32_t*)draftPropIdsPtr,
+                                  static_cast<uint64_t>(batchSize) * numNodes * sparseK);
+        propProbsGm.SetGlobalBuffer((__gm__ float*)draftPropProbsPtr,
+                                    static_cast<uint64_t>(batchSize) * numNodes * sparseK);
+        propMaskGm.SetGlobalBuffer((__gm__ int32_t*)draftPropMaskPtr,
+                                   static_cast<uint64_t>(batchSize) * numNodes);
+    }
+    uRandGm.SetGlobalBuffer((__gm__ float*)uRandPtr, static_cast<uint64_t>(batchSize) * (numNodes + 1U));
+    greedyGm.SetGlobalBuffer((__gm__ int32_t*)greedyPtr, batchSize);
+    sampledOutGm.SetGlobalBuffer((__gm__ int32_t*)sampledOutPtr,
+                                 static_cast<uint64_t>(batchSize) * maxOutStride);
+    numSampledGm.SetGlobalBuffer((__gm__ int32_t*)numSampledOutPtr, batchSize);
+    pathOutGm.SetGlobalBuffer((__gm__ int32_t*)acceptedPathOutPtr,
+                              static_cast<uint64_t>(batchSize) * maxOutStride);
+    leafOutGm.SetGlobalBuffer((__gm__ int32_t*)acceptedLeafOutPtr, batchSize);
+
+    for (uint32_t b = 0U; b < batchSize; ++b) {
+        const uint64_t nBase = static_cast<uint64_t>(b) * numNodes;
+        const uint64_t oBase = static_cast<uint64_t>(b) * maxOutStride;
+        const uint64_t uBase = static_cast<uint64_t>(b) * (numNodes + 1U);
+        const bool isGreedy = (greedyGm.GetValue(b) != 0);
+
+        int32_t tTok[DDTREE_MAX_N];
+        int32_t tPar[DDTREE_MAX_N];
+        uint32_t childCnt[DDTREE_MAX_N];
+        uint32_t children[DDTREE_MAX_N][DDTREE_MAX_N];
+        for (uint32_t i = 0U; i < numNodes; ++i) {
+            tTok[i] = treeToksGm.GetValue(nBase + i);
+            tPar[i] = parentGm.GetValue(nBase + i);
+            childCnt[i] = 0U;
+        }
+        for (uint32_t i = 1U; i < numNodes; ++i) {
+            int32_t p = tPar[i];
+            if (p >= 0 && p < static_cast<int32_t>(i)) {
+                children[p][childCnt[p]++] = i;
+            }
+        }
+        for (uint32_t i = 0U; i < maxOutStride; ++i) {
+            sampledOutGm.SetValue(oBase + i, -1);
+            pathOutGm.SetValue(oBase + i, -1);
+        }
+
+        uint32_t curU = 0U;
+        uint32_t numEmitted = 0U;
+        pathOutGm.SetValue(oBase + 0U, 0);
+
+        for (uint32_t depthIter = 0U; depthIter < maxOutStride; ++depthIter) {
+            const uint64_t rowOff = (nBase + curU) * candWidth;
+            float zT = 0.0f;
+            float maxP = -1.0f;
+            int32_t argmaxTok = 0;
+            for (uint32_t j = 0U; j < candWidth; ++j) {
+                int32_t tid = tgtIdsGm.GetValue(rowOff + j);
+                float pv = tgtProbsGm.GetValue(rowOff + j);
+                if (!(pv > 0.0f)) pv = 0.0f;
+                resIds.SetValue(j, tid);
+                resProbs.SetValue(j, pv);
+                zT += pv;
+                if (j == 0U || pv > maxP) {
+                    maxP = pv;
+                    argmaxTok = tid;
+                }
+            }
+            if (zT > 0.0f) {
+                float invZ = 1.0f / zT;
+                for (uint32_t j = 0U; j < candWidth; ++j) {
+                    resProbs.SetValue(j, resProbs.GetValue(j) * invZ);
+                }
+            }
+
+            if (isGreedy) {
+                int32_t hitChild = -1;
+                if (numEmitted + 1U < maxOutStride) {
+                    for (uint32_t k = 0U; k < childCnt[curU]; ++k) {
+                        uint32_t v = children[curU][k];
+                        if (tTok[v] == argmaxTok) {
+                            hitChild = static_cast<int32_t>(v);
+                            break;
+                        }
+                    }
+                }
+                sampledOutGm.SetValue(oBase + numEmitted, argmaxTok);
+                ++numEmitted;
+                if (hitChild >= 0) {
+                    curU = static_cast<uint32_t>(hitChild);
+                    pathOutGm.SetValue(oBase + numEmitted, hitChild);
+                    continue;
+                }
+                break;
+            }
+
+            int32_t accChild = -1;
+            if (numEmitted + 1U < maxOutStride) {
+                for (uint32_t k = 0U; k < childCnt[curU]; ++k) {
+                    uint32_t v = children[curU][k];
+                    int32_t tokV = tTok[v];
+                    float rt = 0.0f;
+                    for (uint32_t j = 0U; j < candWidth; ++j) {
+                        if (resIds.GetValue(j) == tokV) {
+                            rt += resProbs.GetValue(j);
+                        }
+                    }
+                    bool useSp = (hasSparseProp != 0U && sparseK > 0U && sparseK <= MAX_SPARSE_K &&
+                                  propMaskGm.GetValue(nBase + v) != 0);
+                    float qt = 1.0f;
+                    int32_t spIds[MAX_SPARSE_K];
+                    float spProbs[MAX_SPARSE_K];
+                    if (useSp) {
+                        uint64_t spOff = (nBase + v) * sparseK;
+                        float zq = 0.0f;
+                        for (uint32_t c = 0U; c < sparseK; ++c) {
+                            spIds[c] = propIdsGm.GetValue(spOff + c);
+                            float qv = propProbsGm.GetValue(spOff + c);
+                            if (!(qv > 0.0f)) qv = 0.0f;
+                            spProbs[c] = qv;
+                            zq += qv;
+                        }
+                        qt = 0.0f;
+                        if (zq > 0.0f) {
+                            float invZq = 1.0f / zq;
+                            for (uint32_t c = 0U; c < sparseK; ++c) {
+                                spProbs[c] *= invZq;
+                                if (spIds[c] == tokV) qt += spProbs[c];
+                            }
+                        }
+                    }
+                    float alpha = 0.0f;
+                    if (qt > 0.0f) {
+                        alpha = rt / qt;
+                        if (alpha > 1.0f) alpha = 1.0f;
+                    } else if (rt > 0.0f) {
+                        alpha = 1.0f;
+                    }
+                    float uAcc = uRandGm.GetValue(uBase + v);
+                    if (uAcc < alpha) {
+                        accChild = static_cast<int32_t>(v);
+                        sampledOutGm.SetValue(oBase + numEmitted, tokV);
+                        ++numEmitted;
+                        pathOutGm.SetValue(oBase + numEmitted, accChild);
+                        break;
+                    }
+                    // Residual update: resProbs <- normalize([resProbs - q_branch]+)
+                    float zRes = 0.0f;
+                    for (uint32_t j = 0U; j < candWidth; ++j) {
+                        int32_t tid = resIds.GetValue(j);
+                        float qv = 0.0f;
+                        if (useSp) {
+                            for (uint32_t c = 0U; c < sparseK; ++c) {
+                                if (spIds[c] == tid) qv += spProbs[c];
+                            }
+                        } else if (tid == tokV) {
+                            qv = 1.0f;
+                        }
+                        float diff = resProbs.GetValue(j) - qv;
+                        if (diff < 0.0f) diff = 0.0f;
+                        resProbs.SetValue(j, diff);
+                        zRes += diff;
+                    }
+                    if (zRes > 0.0f) {
+                        float invZr = 1.0f / zRes;
+                        for (uint32_t j = 0U; j < candWidth; ++j) {
+                            resProbs.SetValue(j, resProbs.GetValue(j) * invZr);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (accChild >= 0) {
+                curU = static_cast<uint32_t>(accChild);
+                continue;
+            }
+            float zFinal = 0.0f;
+            for (uint32_t j = 0U; j < candWidth; ++j) zFinal += resProbs.GetValue(j);
+            float uBonus = uRandGm.GetValue(uBase + numNodes);
+            int32_t bonusTok = SampleDiscreteWeightedUB(resIds, resProbs, candWidth, zFinal, uBonus);
+            sampledOutGm.SetValue(oBase + numEmitted, bonusTok);
+            ++numEmitted;
+            break;
+        }
+
+        numSampledGm.SetValue(b, static_cast<int32_t>(numEmitted));
+        leafOutGm.SetValue(b, static_cast<int32_t>(curU));
+    }
+
+    FlushScalarRange(sampledOutGm, batchSize * maxOutStride);
+    FlushScalarRange(numSampledGm, batchSize);
+    FlushScalarRange(pathOutGm, batchSize * maxOutStride);
+    FlushScalarRange(leafOutGm, batchSize);
+}
+
+extern "C" int launch_dflash2_ddtree_reject_310p(
+    void* stream,
+    void* target_ids,
+    void* target_probs,
+    void* tree_toks,
+    void* parent_idx,
+    void* draft_prop_ids,
+    void* draft_prop_probs,
+    void* draft_prop_mask,
+    void* u_rand,
+    void* greedy,
+    void* sampled_out,
+    void* num_sampled_out,
+    void* accepted_path_out,
+    void* accepted_leaf_out,
+    uint32_t batch_size,
+    uint32_t num_nodes,
+    uint32_t cand_width,
+    uint32_t sparse_k,
+    uint32_t max_out_stride) {
+    if (batch_size == 0U) return 0;
+    if (num_nodes == 0U || num_nodes > DDTREE_MAX_N ||
+        cand_width == 0U || cand_width > MAX_TOPK_CAND || max_out_stride == 0U) {
+        return -1;
+    }
+    if (target_ids == nullptr || target_probs == nullptr || tree_toks == nullptr ||
+        parent_idx == nullptr || u_rand == nullptr || greedy == nullptr ||
+        sampled_out == nullptr || num_sampled_out == nullptr ||
+        accepted_path_out == nullptr || accepted_leaf_out == nullptr) {
+        return -1;
+    }
+    uint32_t hasSparse = (draft_prop_ids != nullptr && draft_prop_probs != nullptr &&
+                          draft_prop_mask != nullptr && sparse_k > 0U && sparse_k <= MAX_SPARSE_K)
+                             ? 1U
+                             : 0U;
+    dflash2_ddtree_reject_310p_kernel<<<1, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(target_ids),
+        reinterpret_cast<uint8_t*>(target_probs),
+        reinterpret_cast<uint8_t*>(tree_toks),
+        reinterpret_cast<uint8_t*>(parent_idx),
+        reinterpret_cast<uint8_t*>(draft_prop_ids),
+        reinterpret_cast<uint8_t*>(draft_prop_probs),
+        reinterpret_cast<uint8_t*>(draft_prop_mask),
+        reinterpret_cast<uint8_t*>(u_rand),
+        reinterpret_cast<uint8_t*>(greedy),
+        reinterpret_cast<uint8_t*>(sampled_out),
+        reinterpret_cast<uint8_t*>(num_sampled_out),
+        reinterpret_cast<uint8_t*>(accepted_path_out),
+        reinterpret_cast<uint8_t*>(accepted_leaf_out),
+        batch_size, num_nodes, cand_width, sparse_k, max_out_stride, hasSparse);
+    return 0;
+}

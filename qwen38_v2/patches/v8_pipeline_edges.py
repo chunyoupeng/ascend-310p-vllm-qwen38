@@ -14,8 +14,10 @@ import types
 
 if __package__:
     from . import v8_pipeline as pipe
+    from . import v11_dense as _v11_dense
 else:
     import v8_pipeline as pipe
+    import v11_dense as _v11_dense
 
 logger = logging.getLogger(__name__)
 _EARLY = os.getenv('QWEN38_V11_EARLY_AR') == '1'
@@ -28,8 +30,8 @@ def bind_early(lib, comm):
     lib.shm_v8_lane_gather.restype = ctypes.c_uint
     lib.shm_v11_kick.argtypes = [ptr, ptr, ptr, ctypes.c_size_t]
     lib.shm_v11_kick.restype = ctypes.c_int
-    if not lib.shm_v8_lane_gather(comm) or os.getenv('SHM_HCCL_V8_MIN_ROWS') != '1024':
-        raise RuntimeError('V11 needs Y lane gather, slots=1, min_rows=1024')
+    if not lib.shm_v8_lane_gather(comm) or os.getenv('SHM_HCCL_V8_MIN_ROWS') not in ('512', '1024'):
+        raise RuntimeError('V11 needs Y lane gather, slots=1, min_rows=512 or 1024')
 
 
 def _early_schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
@@ -47,13 +49,13 @@ def _early_schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, p
 
     def submit(dst, src):
         if (dst.dtype != torch.float16 or src.dtype != torch.float16 or src.shape != dst.shape
-                or src.shape != (hi.start, 5120) or not dst.is_contiguous() or not src.is_contiguous()):
+                or src.shape[1] != 5120 or not dst.is_contiguous() or not src.is_contiguous()):
             raise ValueError('early AR needs a contiguous half of an FP16 hidden state')
         ready, done = torch.npu.Event(), torch.npu.Event()
         ready.record(main)
         with torch.npu.stream(side):
             side.wait_event(ready)
-            if lib.shm_v11_kick(comm, dst.data_ptr(), src.data_ptr(), hi.start):
+            if lib.shm_v11_kick(comm, dst.data_ptr(), src.data_ptr(), src.shape[0]):
                 raise RuntimeError('early AR submission failed')
             done.record(side)
         return done
@@ -87,9 +89,10 @@ def schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
              *, return_qkvz_halves=False, early=_EARLY, residual_dense=None):
     """Eager P2 variant. The callbacks operate on complete contiguous row spans."""
     rows = residual.shape[0]
-    if mode not in ('A', 'E', 'B', 'C', 'D') or rows not in (4096, 3584):
+    if mode not in ('A', 'E', 'B', 'C', 'D') or not (512 <= rows <= 4096):
         raise ValueError('unsupported schedule or rows')
-    whole, lo, hi = slice(0, rows), slice(0, rows // 2), slice(rows // 2, rows)
+    lo_n, hi_n = _v11_dense.split_half_rows(rows)
+    whole, lo, hi = slice(0, rows), slice(0, lo_n), slice(lo_n, rows)
     nz_ar = os.getenv('QWEN38_V11_DENSE_NZ_AR') == '1'
     if nz_ar and (early or os.getenv('QWEN38_V11_DENSE') != '1'):
         raise ValueError('NZ AR requires V11_DENSE without EARLY_AR')
@@ -112,15 +115,18 @@ def schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
         # storage: the residual is also visible to intermediate DFlash taps.
         r = torch.empty_like(residual)
 
-    def mlp(span):
+    def mlp(span, red_slice):
         if os.getenv('QWEN38_V11_DENSE') == '1':
-            import v11_dense
+            try:
+                from . import v11_dense
+            except ImportError:
+                import v11_dense
             return v11_dense.mlp(
-                torch, mm, reduced[span], residual[span], weights,
+                torch, mm, red_slice, residual[span], weights,
                 r[span] if residual_dense is not None else None,
                 packed_x=packed_x, packed_down=packed_down)
         if residual_dense is None:
-            return pipe.mlp(torch, mm, reduced[span], residual[span], weights)
+            return pipe.mlp(torch, mm, red_slice, residual[span], weights)
         norm, eps, gate, gs, down, ds = weights
         q, xs = norm_into(torch, residual_dense, reduced, residual, norm.contiguous(), span, r, None, eps)
         gu = mm(q, gate, gs, xs)
@@ -138,6 +144,7 @@ def schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
                 side.wait_event(event)
             pipe.reduce_into(lib, comm, dest, source)
 
+    red_lo, red_hi = reduced[lo], reduced[hi]
     if mode in ('B', 'D'):
         # The initial wait includes all previous collectives and earlier uses
         # of main-stream allocations. No side-stream tensor allocation.
@@ -146,18 +153,26 @@ def schedule(torch, pipe, lib, comm, side, mm, mode, residual, weights, project,
         y1 = project(hi)
         ready1 = record()
         if nz_ar:
-            import v11_dense
+            try:
+                from . import v11_dense
+            except ImportError:
+                import v11_dense
             packed_x = v11_dense.verify_pair(y0, y1)
-        ar(reduced[lo], y0, ready0)
+            if packed_x:
+                if y0.shape[0] != lo_n:
+                    red_lo = torch.empty_like(y0)
+                if y1.shape[0] != hi_n:
+                    red_hi = torch.empty_like(y1)
+        ar(red_lo, y0, ready0)
     else:
         y = project(whole)
-        pipe.reduce_into(lib, comm, reduced[lo], y[lo])
+        pipe.reduce_into(lib, comm, red_lo, y[lo])
         y1, ready1 = y[hi], None
 
-    down0, r0 = mlp(lo)
+    down0, r0 = mlp(lo, red_lo)
     done0 = record()
-    ar(reduced[hi], y1, ready1)
-    down1, r1 = mlp(hi)
+    ar(red_hi, y1, ready1)
+    down1, r1 = mlp(hi, red_hi)
     done1 = record()
     if residual_dense is None:
         r = torch.cat((r0, r1), dim=0)
@@ -281,8 +296,15 @@ def _attach(model, registry, mode):
                     return src
                 attn_gate, weight, scale = tensors[5:8]
                 if eligible and os.getenv('QWEN38_V11_DENSE_NZ_AR') == '1':
-                    import v11_dense
-                    x = dense.full_attn_out_gate_quant(src[span], attn_gate[span], quant_nz=True)
+                    try:
+                        from . import v11_dense
+                    except ImportError:
+                        import v11_dense
+                    m = span.stop - span.start
+                    m_pad = v11_dense.bucket_rows(m)
+                    src_in = v11_dense._pad_nd(torch, src[span], m_pad)
+                    gate_in = v11_dense._pad_nd(torch, attn_gate[span], m_pad)
+                    x = dense.full_attn_out_gate_quant(src_in, gate_in, quant_nz=True)
                     return v11_dense.qbm(torch, x.data, weight, scale, x.scale)
                 x = dense.full_attn_out_gate_quant(src[span], attn_gate[span])
                 return mm(x.data, weight, scale, x.scale)
@@ -290,7 +312,7 @@ def _attach(model, registry, mode):
                 src[span], z[span], gn, ow, oscale, geps, act, 2)
 
         eligible = False
-        if rows in (4096, 3584) and not torch.npu.is_current_stream_capturing():
+        if 512 <= rows <= 4096 and not torch.npu.is_current_stream_capturing():
             meta = get_forward_context().attn_metadata
             eligible = isinstance(meta, dict) and pipe.eligible(rows, 2, meta.get(prefix or prefix0))
         if eligible:
@@ -304,8 +326,12 @@ def _attach(model, registry, mode):
             def next_input(out, residual, span):
                 if route == 'B':
                     return None
+                span_m = span.stop - span.start
                 if c_ba and route == 'C':
-                    import v11_dense
+                    try:
+                        from . import v11_dense
+                    except ImportError:
+                        import v11_dense
                     # Use the original internal FP16 workspace ABI. Only the first
                     # M*32 halfs are live, consumed by _inputs on the next GDN.
                     carrier = v11_dense.ba_workspace(fp16)
@@ -316,7 +342,8 @@ def _attach(model, registry, mode):
                         logger.warning('[V11-C-BA] fused rows=%d', rows)
                 else:
                     q, xs = norm_into(torch, dense, out, residual, nw, span, next_r, fp16, neps)
-                return mm(q, iw, iscale, xs)
+                y = mm(q, iw, iscale, xs)
+                return y[:span_m] if y.shape[0] != span_m else y
 
             weights = post, eps, gate, gs, down, ds
             plan = route

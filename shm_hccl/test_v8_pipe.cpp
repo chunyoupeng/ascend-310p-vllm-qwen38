@@ -48,7 +48,7 @@ Vec x[4], expected;
 
 enum Case { Off, On, MissingD2H, FailedH2D, NoPin, Mismatch, MixedMode, MixedThreshold, Retry, MixedSlots, MixedGather, MixedLocal };
 
-void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool direct, unsigned slots, bool striped) {
+void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool direct, unsigned slots, bool striped, unsigned req_min_rows) {
     Vec pin(N + 1), result(N + 1), bounce(5120 * 8);
     ShmComm c{};
     c.region = reg;
@@ -85,7 +85,7 @@ void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool dir
     pipe_commit(&c);
     const bool enabled = scenario == On || scenario == Retry || (direct && scenario == NoPin);
     const unsigned wanted = enabled ? (tiles | (direct ? kDirect : 0)) : 0;
-    const unsigned min_rows = slots || tiles == 32 || tiles == 10 ? 1024 : 4096;
+    const unsigned min_rows = req_min_rows ? req_min_rows : (slots || tiles == 32 || tiles == 10 ? 1024 : 4096);
     const unsigned active = enabled && !direct ? slots : 0;
     if (shm_v8_lane_gather(&c) != (active == 1 && striped)) abort();
     const bool local = active == 1 && striped && getenv("SHM_HCCL_V11_LOCAL");
@@ -113,7 +113,7 @@ void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool dir
         }
         const auto *src = inplace ? result.data() : x[rank].data();
         const size_t rows = count / 5120;
-        if (local && hit && (rows == 2048 || rows == 1792)) {
+        if (local && hit && rows <= 2048 && (rows % 16) == 0) {
             if (shm_v11_kick(&c, result.data(), src, rows)) abort();
         } else {
             if ((rows == 4096 || !enabled) && !shm_v11_kick(&c, result.data(), src, rows)) abort();
@@ -144,7 +144,10 @@ void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool dir
                 check(2048 * 5120, true, false, true);
                 check(1792 * 5120, false, false, false);
             }
-            if (min_rows == 1024) {
+            if (min_rows == 512) {
+                for (size_t rows : {511, 512, 513, 640, 768, 896, 1023, 1024, 1152, 1235, 1792, 1824, 2387, 3616})
+                    check(rows * 5120, rows % 2, false, rows % 2);
+            } else if (min_rows == 1024) {
                 for (size_t rows : {1023, 1024, 1025, 1328, 1808, 3584, 3616, 4095})
                     check(rows * 5120, rows % 2, false, rows % 2);
             }
@@ -158,7 +161,7 @@ void test_rank(ShmRegion *reg, int rank, unsigned tiles, Case scenario, bool dir
     pipe_stop(&c.dma_worker);
 }
 
-void test(unsigned tiles, Case scenario, bool direct = false, unsigned slots = 0, bool striped = false) {
+void test(unsigned tiles, Case scenario, bool direct = false, unsigned slots = 0, bool striped = false, unsigned req_min_rows = 0) {
     if (scenario == Off) unsetenv("SHM_HCCL_V8_PIPE");
     else setenv("SHM_HCCL_V8_PIPE", direct ? "2" : "1", 1);
     if (striped) setenv("SHM_HCCL_V8_LANE_GATHER", "1", 1);
@@ -168,12 +171,18 @@ void test(unsigned tiles, Case scenario, bool direct = false, unsigned slots = 0
     char buf[16];
     snprintf(buf, sizeof(buf), "%u", tiles);
     setenv("SHM_HCCL_V8_TILES", buf, 1);
-    if (slots || tiles == 32 || tiles == 10) setenv("SHM_HCCL_V8_MIN_ROWS", "1024", 1);
-    else unsetenv("SHM_HCCL_V8_MIN_ROWS");
+    if (req_min_rows) {
+        snprintf(buf, sizeof(buf), "%u", req_min_rows);
+        setenv("SHM_HCCL_V8_MIN_ROWS", buf, 1);
+    } else if (slots || tiles == 32 || tiles == 10) {
+        setenv("SHM_HCCL_V8_MIN_ROWS", "1024", 1);
+    } else {
+        unsetenv("SHM_HCCL_V8_MIN_ROWS");
+    }
     void *mem = mmap(nullptr, sizeof(ShmRegion), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (mem == MAP_FAILED) abort();
     std::thread ranks[4];
-    for (int r = 0; r < 4; ++r) ranks[r] = std::thread(test_rank, (ShmRegion *)mem, r, tiles, scenario, direct, slots, striped);
+    for (int r = 0; r < 4; ++r) ranks[r] = std::thread(test_rank, (ShmRegion *)mem, r, tiles, scenario, direct, slots, striped, req_min_rows);
     for (auto &t : ranks) t.join();
     munmap(mem, sizeof(ShmRegion));
 }
@@ -216,7 +225,15 @@ int main() {
     test(16, MixedLocal, false, 1, true);
     test(16, On, false, 1, false);  // local requires striped gather
     for (unsigned tiles : {4, 16, 32}) test(tiles, On, false, 1, true);
+    // Lowered SHM_HCCL_V8_MIN_ROWS=512 across pinned, direct, slots, lane gather, and V11_LOCAL
+    unsetenv("SHM_HCCL_V11_LOCAL");
+    for (unsigned tiles : {4, 16, 32}) test(tiles, On, false, 0, false, 512);
+    test(16, On, true, 0, false, 512);
+    test(16, On, false, 1, true, 512);
+    test(16, MixedThreshold, false, 1, true, 512);
+    setenv("SHM_HCCL_V11_LOCAL", "1", 1);
+    for (unsigned tiles : {4, 16, 32}) test(tiles, On, false, 1, true, 512);
     test(16, Retry, false, 1, true);
     if (failures != 24) abort();
-    puts("PASS TP4 1024..4096 pinned + direct, scratch slots 0/1/2, lane gather, local + kick: 4/8/10/16/20/24/32 tiles, FP32 SUM, in-place, retry, votes, mixed fallbacks");
+    puts("PASS TP4 512..4096 pinned + direct, scratch slots 0/1/2, lane gather, local + kick: 4/8/10/16/20/24/32 tiles, FP32 SUM, in-place, retry, votes, mixed fallbacks");
 }

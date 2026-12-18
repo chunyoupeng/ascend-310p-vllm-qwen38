@@ -107,7 +107,7 @@ extern "C" int launch_full_attn_qkv_rmsnorm_mrope_fp16(
     void* q, void* k, void* v, void* gate, uint32_t rows, uint32_t nq,
     uint32_t nk, uint32_t d, uint32_t rope, uint32_t maxPos, float qeps, float keps,
     uint32_t hasGate, uint32_t mrope, uint32_t interleaved, uint32_t s0, uint32_t s1, uint32_t s2) {
-    if ((rows!=4096 && rows!=3584) || nq!=6 || nk!=1 || d!=256 || rope!=64 || !hasGate || qeps!=keps)
+    if (rows < 32 || rows > 4096 || (rows % 32) != 0 || nq!=6 || nk!=1 || d!=256 || rope!=64 || !hasGate || qeps!=keps)
         return launch_full_attn_qkv_rmsnorm_mrope_v5(stream,qkv,qw,kw,cs,pos,q,k,v,gate,rows,nq,nk,
                                                     d,rope,maxPos,qeps,keps,hasGate,mrope,interleaved,s0,s1,s2);
     v11_qkv_rope<<<8,nullptr,stream>>>((uint8_t*)qkv,(uint8_t*)qw,(uint8_t*)kw,(uint8_t*)cs,(uint8_t*)pos,

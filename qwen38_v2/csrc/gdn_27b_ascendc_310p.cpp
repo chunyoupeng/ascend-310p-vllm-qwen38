@@ -43,6 +43,9 @@ constexpr uint32_t GDN_CONV_WIDTH = 4;
 constexpr uint32_t GDN_CONV_HIST = 3;    // d_conv - 1
 constexpr uint32_t GDN_MAX_SPEC_Q = 8;
 constexpr uint32_t GDN_MAX_RING = GDN_CONV_HIST + GDN_MAX_SPEC_Q;  // 11
+constexpr uint32_t GDN_TREE_MAX_Q = 16;
+constexpr uint32_t GDN_TREE_MAX_RING = GDN_CONV_HIST + GDN_TREE_MAX_Q;  // 19
+constexpr uint32_t GDN_TREE_MAX_STACK = 3;  // 3 x 32 KB = 96 KB FP32 parent stack in UB
 constexpr uint32_t GDN_MAX_HEAD_DIM = 128;
 
 // Decode RGDR constants (D = 128, vTile = 64 -> 2 tiles/head -> 24*B tasks)
@@ -3339,6 +3342,973 @@ extern "C" int launch_gdn_chunk_fwd_ho_fp16(
         init_state_is_fp32,
         output_final_state,
         scale);
+    return 0;
+}
+
+// ===========================================================================
+// 9. DDTree Q<=16 Tree-Aware CausalConv1d(d_conv=4) + SiLU + Q/K L2Norm +
+//    V Copy + Parallel Burst-DMA GDN Gating (g, beta)
+//    For each tree node t in [0..uLen-1] with parent_idx[t] in [-1..t-1],
+//    accumulates conv1d strictly along t's tree ancestor chain!
+// ===========================================================================
+extern "C" __global__ __aicore__ void gdn_conv1d_prep_tree_fp16_kernel(
+    __gm__ uint8_t* mixedQkvPtr,
+    __gm__ uint8_t* baPtr,
+    __gm__ uint8_t* convWPtr,
+    __gm__ uint8_t* convBiasPtr,
+    __gm__ uint8_t* convStatePtr,
+    __gm__ uint8_t* convRingOutPtr,
+    __gm__ uint8_t* negExpAPtr,
+    __gm__ uint8_t* dtBiasPtr,
+    __gm__ uint8_t* queryStartLocPtr,
+    __gm__ uint8_t* cacheIndicesPtr,
+    __gm__ uint8_t* parentIdxPtr,
+    __gm__ uint8_t* stateTokOffPtr,
+    __gm__ uint8_t* qOutPtr,
+    __gm__ uint8_t* kOutPtr,
+    __gm__ uint8_t* vOutPtr,
+    __gm__ uint8_t* gOutPtr,
+    __gm__ uint8_t* betaOutPtr,
+    uint32_t numTokens,
+    uint32_t numReqs,
+    uint32_t numKHeads,
+    uint32_t numVHeads,
+    uint32_t headDim,
+    uint32_t qkvRowStride,
+    uint32_t baRowStride,
+    uint32_t numCacheLines,
+    uint32_t stateLen,
+    uint32_t gAlignedElems,
+    uint32_t betaAlignedElems,
+    int32_t padSlotId,
+    uint32_t hasBias,
+    uint32_t activationMode,
+    uint32_t saveRing,
+    uint32_t hasStateOff,
+    float eps,
+    float softplusBeta,
+    float invSoftplusBeta,
+    float softplusThreshold) {
+    uint32_t blockIdx = AscendC::GetBlockIdx();
+    uint32_t blockNum = AscendC::GetBlockNum();
+    uint32_t totalHeads = numKHeads * 2U + numVHeads;
+    uint32_t convDim = totalHeads * headDim;
+    uint32_t totalTasks = numReqs * totalHeads;
+
+    AscendC::GlobalTensor<half> mqkvGm, baGm, convWGm, convBiasGm, convStateGm, convRingGm;
+    AscendC::GlobalTensor<float> negExpAGm, dtBiasGm, gOutGm;
+    AscendC::GlobalTensor<int32_t> qslGm, cacheIdxGm, parentGm, stateOffGm;
+    AscendC::GlobalTensor<half> qOutGm, kOutGm, vOutGm, betaOutGm;
+
+    mqkvGm.SetGlobalBuffer((__gm__ half*)mixedQkvPtr, static_cast<uint64_t>(numTokens) * qkvRowStride);
+    baGm.SetGlobalBuffer((__gm__ half*)baPtr, static_cast<uint64_t>(numTokens) * baRowStride);
+    convWGm.SetGlobalBuffer((__gm__ half*)convWPtr, static_cast<uint64_t>(GDN_CONV_WIDTH) * convDim);
+    if (hasBias != 0U) convBiasGm.SetGlobalBuffer((__gm__ half*)convBiasPtr, convDim);
+    convStateGm.SetGlobalBuffer((__gm__ half*)convStatePtr,
+                                static_cast<uint64_t>(numCacheLines) * stateLen * convDim);
+    if (saveRing != 0U) {
+        convRingGm.SetGlobalBuffer((__gm__ half*)convRingOutPtr,
+                                   static_cast<uint64_t>(numReqs) * GDN_TREE_MAX_RING * convDim);
+    }
+    negExpAGm.SetGlobalBuffer((__gm__ float*)negExpAPtr, numVHeads);
+    dtBiasGm.SetGlobalBuffer((__gm__ float*)dtBiasPtr, numVHeads);
+    qslGm.SetGlobalBuffer((__gm__ int32_t*)queryStartLocPtr, numReqs + 1U);
+    cacheIdxGm.SetGlobalBuffer((__gm__ int32_t*)cacheIndicesPtr, numReqs);
+    parentGm.SetGlobalBuffer((__gm__ int32_t*)parentIdxPtr, static_cast<uint64_t>(numReqs) * GDN_TREE_MAX_Q);
+    if (hasStateOff != 0U) stateOffGm.SetGlobalBuffer((__gm__ int32_t*)stateTokOffPtr, numReqs);
+    qOutGm.SetGlobalBuffer((__gm__ half*)qOutPtr, static_cast<uint64_t>(numTokens) * numKHeads * headDim);
+    kOutGm.SetGlobalBuffer((__gm__ half*)kOutPtr, static_cast<uint64_t>(numTokens) * numKHeads * headDim);
+    vOutGm.SetGlobalBuffer((__gm__ half*)vOutPtr, static_cast<uint64_t>(numTokens) * numVHeads * headDim);
+    gOutGm.SetGlobalBuffer((__gm__ float*)gOutPtr, gAlignedElems);
+    betaOutGm.SetGlobalBuffer((__gm__ half*)betaOutPtr, betaAlignedElems);
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ringF16Buf, ringF32Buf, wF16Buf, wF32Buf, biasF32Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> accF32Buf, tmpF32Buf, fold64Buf, brcbBuf, outF16Buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> workBuf, sumBuf, scalarBuf, baBurstBuf;
+    constexpr uint32_t GATE_CHUNK = 128;
+    AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outGQ, outBetaQ;
+
+    // Total UB ~52 KB << 256 KB
+    pipe.InitBuffer(ringF16Buf, GDN_TREE_MAX_RING * headDim * sizeof(half));
+    pipe.InitBuffer(ringF32Buf, GDN_TREE_MAX_RING * headDim * sizeof(float));
+    pipe.InitBuffer(wF16Buf, GDN_CONV_WIDTH * headDim * sizeof(half));
+    pipe.InitBuffer(wF32Buf, GDN_CONV_WIDTH * headDim * sizeof(float));
+    pipe.InitBuffer(biasF32Buf, headDim * sizeof(float));
+    pipe.InitBuffer(accF32Buf, GDN_TREE_MAX_Q * headDim * sizeof(float));
+    pipe.InitBuffer(tmpF32Buf, GDN_TREE_MAX_Q * headDim * sizeof(float));
+    pipe.InitBuffer(fold64Buf, GDN_TREE_MAX_Q * 64U * sizeof(float));
+    pipe.InitBuffer(brcbBuf, GDN_TREE_MAX_Q * 8U * sizeof(float));
+    pipe.InitBuffer(outF16Buf, GDN_TREE_MAX_Q * headDim * sizeof(half));
+    pipe.InitBuffer(workBuf, WORK_FLOATS * sizeof(float));
+    pipe.InitBuffer(sumBuf, GDN_TREE_MAX_Q * sizeof(float));
+    pipe.InitBuffer(scalarBuf, SCALAR_FLOATS * sizeof(float));
+    pipe.InitBuffer(baBurstBuf, 1024U * sizeof(half));
+    pipe.InitBuffer(outGQ, 1, GATE_CHUNK * sizeof(float));
+    pipe.InitBuffer(outBetaQ, 1, GATE_CHUNK * sizeof(half));
+
+    AscendC::LocalTensor<half> ringF16 = ringF16Buf.Get<half>();
+    AscendC::LocalTensor<float> ringF32 = ringF32Buf.Get<float>();
+    AscendC::LocalTensor<half> wF16 = wF16Buf.Get<half>();
+    AscendC::LocalTensor<float> wF32 = wF32Buf.Get<float>();
+    AscendC::LocalTensor<float> biasF32 = biasF32Buf.Get<float>();
+    AscendC::LocalTensor<float> accF32 = accF32Buf.Get<float>();
+    AscendC::LocalTensor<float> tmpF32 = tmpF32Buf.Get<float>();
+    AscendC::LocalTensor<float> fold64 = fold64Buf.Get<float>();
+    AscendC::LocalTensor<float> brcbL = brcbBuf.Get<float>();
+    AscendC::LocalTensor<half> outF16 = outF16Buf.Get<half>();
+    AscendC::LocalTensor<float> workL = workBuf.Get<float>();
+    AscendC::LocalTensor<float> sumL = sumBuf.Get<float>();
+    AscendC::LocalTensor<float> scalarL = scalarBuf.Get<float>();
+    AscendC::LocalTensor<half> baBurstHalf = baBurstBuf.Get<half>();
+    AscendC::Duplicate<float>(scalarL, 1.0f, SCALAR_FLOATS);
+    AscendC::Duplicate<float>(sumL, 0.0f, GDN_TREE_MAX_Q);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    const uint16_t headBlocks = static_cast<uint16_t>(headDim / 16U);
+    const uint16_t convGap = static_cast<uint16_t>((convDim - headDim) / 16U);
+    const uint16_t xGap = static_cast<uint16_t>((qkvRowStride - headDim) / 16U);
+    const uint16_t qkOutGap = static_cast<uint16_t>(((numKHeads - 1U) * headDim) / 16U);
+    const uint16_t vOutGap = static_cast<uint16_t>(((numVHeads - 1U) * headDim) / 16U);
+    const int32_t maxOff = static_cast<int32_t>(stateLen) - static_cast<int32_t>(GDN_CONV_HIST);
+
+    uint32_t cachedHeadIdx = 0xFFFFFFFFU;
+    uint32_t cachedSeqIdx = 0xFFFFFFFFU;
+    int32_t parentArr[GDN_TREE_MAX_Q];
+    for (uint32_t task = blockIdx; task < totalTasks; task += blockNum) {
+        uint32_t headIdx = task / numReqs;
+        uint32_t seqIdx = task % numReqs;
+        uint32_t c0 = headIdx * headDim;
+
+        int32_t start = qslGm.GetValue(seqIdx);
+        int32_t len = qslGm.GetValue(seqIdx + 1U) - start;
+        int32_t cacheIdx = cacheIdxGm.GetValue(seqIdx);
+        int32_t stateTokOff = (hasStateOff != 0U) ? stateOffGm.GetValue(seqIdx) : 0;
+        if (stateTokOff < 0) stateTokOff = 0;
+        if (stateTokOff > maxOff) stateTokOff = maxOff;
+        if (len <= 0 || start < 0 || start + len > static_cast<int32_t>(numTokens) ||
+            len > static_cast<int32_t>(GDN_TREE_MAX_Q)) {
+            continue;
+        }
+        uint32_t uStart = static_cast<uint32_t>(start);
+        uint32_t uLen = static_cast<uint32_t>(len);
+
+        if (cachedSeqIdx != seqIdx) {
+            uint64_t pBase = static_cast<uint64_t>(seqIdx) * GDN_TREE_MAX_Q;
+            for (uint32_t t = 0; t < uLen; ++t) {
+                int32_t p = parentGm.GetValue(pBase + t);
+                if (t == 0U || p < -1 || p >= static_cast<int32_t>(t)) p = -1;
+                parentArr[t] = p;
+            }
+            cachedSeqIdx = seqIdx;
+        }
+
+        bool validCache = (cacheIdx != padSlotId) && (cacheIdx >= 0) &&
+                          (cacheIdx < static_cast<int32_t>(numCacheLines));
+        bool isQ = (headIdx < numKHeads);
+        bool isK = (!isQ) && (headIdx < numKHeads * 2U);
+        uint32_t localH = isQ ? headIdx : (isK ? (headIdx - numKHeads) : (headIdx - numKHeads * 2U));
+
+        if (!validCache) {
+            AscendC::Duplicate<half>(outF16, static_cast<half>(0.0f), uLen * headDim);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            if (isQ) {
+                uint64_t dstOff = (static_cast<uint64_t>(uStart) * numKHeads + localH) * headDim;
+                AscendC::DataCopy(qOutGm[dstOff], outF16, AscendC::DataCopyParams(static_cast<uint16_t>(uLen), headBlocks, 0, qkOutGap));
+            } else if (isK) {
+                uint64_t dstOff = (static_cast<uint64_t>(uStart) * numKHeads + localH) * headDim;
+                AscendC::DataCopy(kOutGm[dstOff], outF16, AscendC::DataCopyParams(static_cast<uint16_t>(uLen), headBlocks, 0, qkOutGap));
+            } else {
+                uint64_t dstOff = (static_cast<uint64_t>(uStart) * numVHeads + localH) * headDim;
+                AscendC::DataCopy(vOutGm[dstOff], outF16, AscendC::DataCopyParams(static_cast<uint16_t>(uLen), headBlocks, 0, vOutGap));
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            continue;
+        }
+
+        if (cachedHeadIdx != headIdx) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::DataCopy(wF16, convWGm[c0], AscendC::DataCopyParams(GDN_CONV_WIDTH, headBlocks, convGap, 0));
+            if (hasBias != 0U) AscendC::DataCopy(outF16, convBiasGm[c0], headDim);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            AscendC::Cast(wF32, wF16, AscendC::RoundMode::CAST_NONE, GDN_CONV_WIDTH * headDim);
+            if (hasBias != 0U) {
+                AscendC::Cast(biasF32, outF16, AscendC::RoundMode::CAST_NONE, headDim);
+            } else {
+                AscendC::Duplicate<float>(biasF32, 0.0f, headDim);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            cachedHeadIdx = headIdx;
+        }
+
+        uint64_t stateBase = static_cast<uint64_t>(cacheIdx) * stateLen * convDim + c0;
+        uint64_t histOff = stateBase + static_cast<uint64_t>(stateTokOff) * convDim;
+        uint64_t xOff = static_cast<uint64_t>(uStart) * qkvRowStride + c0;
+
+        AscendC::DataCopy(ringF16[0], convStateGm[histOff], AscendC::DataCopyParams(GDN_CONV_HIST, headBlocks, convGap, 0));
+        AscendC::DataCopy(ringF16[GDN_CONV_HIST * headDim], mqkvGm[xOff],
+                          AscendC::DataCopyParams(static_cast<uint16_t>(uLen), headBlocks, xGap, 0));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::Cast(ringF32, ringF16, AscendC::RoundMode::CAST_NONE, (GDN_CONV_HIST + uLen) * headDim);
+
+        if (saveRing != 0U) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
+            uint64_t ringOutOff = static_cast<uint64_t>(seqIdx) * GDN_TREE_MAX_RING * convDim + c0;
+            AscendC::DataCopy(convRingGm[ringOutOff], ringF16,
+                              AscendC::DataCopyParams(static_cast<uint16_t>(GDN_CONV_HIST + uLen), headBlocks, 0, convGap));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+
+        // Tree-aware 4-tap conv1d: node t gathers [idx0, idx1, idx2, idx3] along its ancestors.
+        for (uint32_t t = 0; t < uLen; ++t) {
+            int32_t p1 = parentArr[t];
+            int32_t p2 = (p1 >= 0) ? parentArr[p1] : -1;
+            int32_t p3 = (p2 >= 0) ? parentArr[p2] : -1;
+            uint32_t idx3 = GDN_CONV_HIST + t;
+            uint32_t idx2 = (p1 >= 0) ? (GDN_CONV_HIST + static_cast<uint32_t>(p1)) : 2U;
+            uint32_t idx1 = (p2 >= 0) ? (GDN_CONV_HIST + static_cast<uint32_t>(p2)) : ((p1 >= 0) ? 2U : 1U);
+            uint32_t idx0 = (p3 >= 0) ? (GDN_CONV_HIST + static_cast<uint32_t>(p3)) : ((p2 >= 0) ? 2U : ((p1 >= 0) ? 1U : 0U));
+            AscendC::LocalTensor<float> dst = accF32[t * headDim];
+            AscendC::Mul(dst, ringF32[idx0 * headDim], wF32[0U * headDim], headDim);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::MulAddDst(dst, ringF32[idx1 * headDim], wF32[1U * headDim], headDim);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::MulAddDst(dst, ringF32[idx2 * headDim], wF32[2U * headDim], headDim);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::MulAddDst(dst, ringF32[idx3 * headDim], wF32[3U * headDim], headDim);
+            AscendC::PipeBarrier<PIPE_V>();
+            if (hasBias != 0U) {
+                AscendC::Add(dst, dst, biasF32, headDim);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+        }
+
+        uint32_t batchElems = uLen * headDim;
+        AscendC::LocalTensor<float>& curF32 = (activationMode != 0U) ? tmpF32 : accF32;
+        AscendC::LocalTensor<float>& sqF32 = (activationMode != 0U) ? accF32 : tmpF32;
+        if (activationMode != 0U) {
+            AscendC::Silu(tmpF32, accF32, batchElems);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        if (isQ || isK) {
+            uint8_t rep = static_cast<uint8_t>(uLen);
+            uint32_t sumPad8 = ((uLen + 7U) / 8U) * 8U;
+            AscendC::Mul(sqF32, curF32, curF32, batchElems);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(fold64, sqF32[0], sqF32[64], 64, rep,
+                         AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum<float>(sumL, fold64, 64, rep, 1, 1, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Adds(sumL, sumL, eps, sumPad8);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Rsqrt(sumL, sumL, sumPad8);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Brcb(brcbL, sumL, static_cast<uint8_t>(sumPad8 / 8U), AscendC::BrcbRepeatParams(1, 8));
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(curF32[0], curF32[0], brcbL, 64, rep,
+                         AscendC::BinaryRepeatParams(1, 1, 0, 16, 16, 1));
+            AscendC::Mul(curF32[64], curF32[64], brcbL, 64, rep,
+                         AscendC::BinaryRepeatParams(1, 1, 0, 16, 16, 1));
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::Cast(outF16, curF32, AscendC::RoundMode::CAST_NONE, batchElems);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        if (isQ) {
+            uint64_t dstOff = (static_cast<uint64_t>(uStart) * numKHeads + localH) * headDim;
+            AscendC::DataCopy(qOutGm[dstOff], outF16, AscendC::DataCopyParams(static_cast<uint16_t>(uLen), headBlocks, 0, qkOutGap));
+        } else if (isK) {
+            uint64_t dstOff = (static_cast<uint64_t>(uStart) * numKHeads + localH) * headDim;
+            AscendC::DataCopy(kOutGm[dstOff], outF16, AscendC::DataCopyParams(static_cast<uint16_t>(uLen), headBlocks, 0, qkOutGap));
+        } else {
+            uint64_t dstOff = (static_cast<uint64_t>(uStart) * numVHeads + localH) * headDim;
+            AscendC::DataCopy(vOutGm[dstOff], outF16, AscendC::DataCopyParams(static_cast<uint16_t>(uLen), headBlocks, 0, vOutGap));
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        if (saveRing != 0U) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+        }
+    }
+
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID4);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID4);
+    ComputeGdnGatingParallel(
+        baGm, negExpAGm, dtBiasGm, gOutGm, betaOutGm,
+        outGQ, outBetaQ, baBurstHalf, accF32, tmpF32, workL, scalarL,
+        blockIdx, blockNum, numTokens, numVHeads, baRowStride,
+        softplusBeta, invSoftplusBeta, softplusThreshold);
+}
+
+extern "C" int launch_gdn_conv1d_prep_tree_fp16(
+    void* stream,
+    void* mixed_qkv,
+    void* ba,
+    void* conv_w_t,
+    void* conv_bias,
+    void* conv_state,
+    void* conv_ring_out,
+    void* neg_exp_a,
+    void* dt_bias,
+    void* query_start_loc,
+    void* cache_indices,
+    void* parent_idx,
+    void* state_tok_off,
+    void* q_out,
+    void* k_out,
+    void* v_out,
+    void* g_out,
+    void* beta_out,
+    uint32_t num_tokens,
+    uint32_t num_reqs,
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t head_dim,
+    uint32_t qkv_row_stride,
+    uint32_t ba_row_stride,
+    uint32_t num_cache_lines,
+    uint32_t state_len,
+    uint32_t g_aligned_elems,
+    uint32_t beta_aligned_elems,
+    int32_t pad_slot_id,
+    uint32_t has_bias,
+    uint32_t activation_mode,
+    float eps,
+    float softplus_beta,
+    float softplus_threshold) {
+    if (num_tokens == 0U || num_reqs == 0U) return 0;
+    if (head_dim != 128U || num_v_heads == 0U || num_v_heads > 32U ||
+        query_start_loc == nullptr || cache_indices == nullptr || parent_idx == nullptr) {
+        return -1;
+    }
+    uint32_t totalTasks = num_reqs * (num_k_heads * 2U + num_v_heads);
+    uint32_t blockDim = totalTasks < MAX_310P_CORES ? totalTasks : MAX_310P_CORES;
+    if (blockDim == 0U) blockDim = 1U;
+    uint32_t effBaStride = ba_row_stride ? ba_row_stride : (2U * num_v_heads);
+    gdn_conv1d_prep_tree_fp16_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(mixed_qkv),
+        reinterpret_cast<uint8_t*>(ba),
+        reinterpret_cast<uint8_t*>(conv_w_t),
+        reinterpret_cast<uint8_t*>(conv_bias),
+        reinterpret_cast<uint8_t*>(conv_state),
+        reinterpret_cast<uint8_t*>(conv_ring_out),
+        reinterpret_cast<uint8_t*>(neg_exp_a),
+        reinterpret_cast<uint8_t*>(dt_bias),
+        reinterpret_cast<uint8_t*>(query_start_loc),
+        reinterpret_cast<uint8_t*>(cache_indices),
+        reinterpret_cast<uint8_t*>(parent_idx),
+        reinterpret_cast<uint8_t*>(state_tok_off),
+        reinterpret_cast<uint8_t*>(q_out),
+        reinterpret_cast<uint8_t*>(k_out),
+        reinterpret_cast<uint8_t*>(v_out),
+        reinterpret_cast<uint8_t*>(g_out),
+        reinterpret_cast<uint8_t*>(beta_out),
+        num_tokens, num_reqs, num_k_heads, num_v_heads, head_dim,
+        qkv_row_stride, effBaStride, num_cache_lines, state_len,
+        g_aligned_elems, beta_aligned_elems, pad_slot_id,
+        has_bias, activation_mode,
+        conv_ring_out != nullptr ? 1U : 0U,
+        state_tok_off != nullptr ? 1U : 0U,
+        eps, softplus_beta, 1.0f / softplus_beta, softplus_threshold);
+    return 0;
+}
+
+// ===========================================================================
+// 10. DDTree Q<=16 UB-Resident Tree Recurrent GDN with 3-Slot FP32 Parent Stack
+//     - Single GM state read per (req, hv, vTile); zero extra GM state reads
+//       during the 16-node DFS traversal!
+//     - Allocates 3 x 32 KB = 96 KB FP32 parent state stack inside the 107 KB
+//       free UB (total UB = 233 KB <= 256 KB).
+// ===========================================================================
+extern "C" __global__ __aicore__ void gdn_recurrent_decode_tree_fp16_kernel(
+    __gm__ uint8_t* qPtr,
+    __gm__ uint8_t* kPtr,
+    __gm__ uint8_t* vPtr,
+    __gm__ uint8_t* gPtr,
+    __gm__ uint8_t* betaPtr,
+    __gm__ uint8_t* statePtr,
+    __gm__ uint8_t* cuSeqPtr,
+    __gm__ uint8_t* ssmIdxPtr,
+    __gm__ uint8_t* parentIdxPtr,
+    __gm__ uint8_t* initNodeIdxPtr,
+    __gm__ uint8_t* validTokensPtr,
+    __gm__ uint8_t* outPtr,
+    uint32_t numTokens,
+    uint32_t numReqs,
+    uint32_t numKHeads,
+    uint32_t numVHeads,
+    uint32_t numStateSlots,
+    uint32_t stateRowWidth,
+    uint32_t hasInitNode,
+    uint32_t writeInterm,
+    uint32_t useValidMask,
+    float scale) {
+    uint32_t blockIdx = AscendC::GetBlockIdx();
+    uint32_t blockNum = AscendC::GetBlockNum();
+    uint32_t totalTasks = numReqs * numVHeads * RGDR_NUM_VTILES;
+    if (blockIdx >= totalTasks) return;
+
+    uint32_t groupSize = numVHeads / numKHeads;
+    uint64_t totalGbElems = static_cast<uint64_t>(numTokens) * numVHeads;
+    uint64_t ssmIdxElems = stateRowWidth
+        ? static_cast<uint64_t>(numReqs) * stateRowWidth
+        : static_cast<uint64_t>(numTokens);
+
+    AscendC::GlobalTensor<half> qGm, kGm, vGm, betaGm, stateGm, outGm;
+    AscendC::GlobalTensor<float> gGm;
+    AscendC::GlobalTensor<int32_t> cuSeqGm, ssmIdxGm, parentGm, initNodeGm, validTokGm;
+
+    qGm.SetGlobalBuffer((__gm__ half*)qPtr, static_cast<uint64_t>(numTokens) * numKHeads * RGDR_D);
+    kGm.SetGlobalBuffer((__gm__ half*)kPtr, static_cast<uint64_t>(numTokens) * numKHeads * RGDR_D);
+    vGm.SetGlobalBuffer((__gm__ half*)vPtr, static_cast<uint64_t>(numTokens) * numVHeads * RGDR_D);
+    gGm.SetGlobalBuffer((__gm__ float*)gPtr, totalGbElems);
+    betaGm.SetGlobalBuffer((__gm__ half*)betaPtr, totalGbElems);
+    stateGm.SetGlobalBuffer((__gm__ half*)statePtr,
+                            static_cast<uint64_t>(numStateSlots) * numVHeads * RGDR_D * RGDR_D);
+    cuSeqGm.SetGlobalBuffer((__gm__ int32_t*)cuSeqPtr, numReqs + 1U);
+    ssmIdxGm.SetGlobalBuffer((__gm__ int32_t*)ssmIdxPtr, ssmIdxElems);
+    parentGm.SetGlobalBuffer((__gm__ int32_t*)parentIdxPtr,
+                             static_cast<uint64_t>(numReqs) * GDN_TREE_MAX_Q);
+    if (hasInitNode != 0U) initNodeGm.SetGlobalBuffer((__gm__ int32_t*)initNodeIdxPtr, numReqs);
+    outGm.SetGlobalBuffer((__gm__ half*)outPtr, static_cast<uint64_t>(numTokens) * numVHeads * RGDR_D);
+
+    int32_t validTokens = static_cast<int32_t>(numTokens);
+    if (useValidMask != 0U) {
+        validTokGm.SetGlobalBuffer((__gm__ int32_t*)validTokensPtr, 1);
+        validTokens = validTokGm.GetValue(0);
+    }
+
+    // Exact UB budget: 32+32+16+96+16+8+8+4+4+4+2+2+2+2+1 = 233 KB <= 256 KB!
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> stateF32Buf;       // 32 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> tmpF32Buf;         // 32 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> foldF32Buf;        // 16 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> stateStackF32Buf;  // 96 KB (3 x 32 KB!)
+    AscendC::TBuf<AscendC::TPosition::VECCALC> stateIOF16Buf;     // 16 KB (shared in/out)
+    AscendC::TBuf<AscendC::TPosition::VECCALC> qF32Buf;           //  8 KB [16, 128]
+    AscendC::TBuf<AscendC::TPosition::VECCALC> kF32Buf;           //  8 KB [16, 128]
+    AscendC::TBuf<AscendC::TPosition::VECCALC> vF32Buf;           //  4 KB [16, 64]
+    AscendC::TBuf<AscendC::TPosition::VECCALC> qHalfBuf;          //  4 KB [16, 128]
+    AscendC::TBuf<AscendC::TPosition::VECCALC> kHalfBuf;          //  4 KB [16, 128]
+    AscendC::TBuf<AscendC::TPosition::VECCALC> vHalfBuf;          //  2 KB [16, 64]
+    AscendC::TBuf<AscendC::TPosition::VECCALC> attnOutAllBuf;     //  2 KB [16, 64]
+    AscendC::TBuf<AscendC::TPosition::VECCALC> brcbBuf;           //  2 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> gbBurstBuf;        //  2 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> vecSmallBuf;       //  1 KB
+
+    pipe.InitBuffer(stateF32Buf, RGDR_TILE_ELEMS * sizeof(float));
+    pipe.InitBuffer(tmpF32Buf, RGDR_TILE_ELEMS * sizeof(float));
+    pipe.InitBuffer(foldF32Buf, RGDR_FOLD_ELEMS * sizeof(float));
+    pipe.InitBuffer(stateStackF32Buf, GDN_TREE_MAX_STACK * RGDR_TILE_ELEMS * sizeof(float));
+    pipe.InitBuffer(stateIOF16Buf, RGDR_TILE_ELEMS * sizeof(half));
+    pipe.InitBuffer(qF32Buf, GDN_TREE_MAX_Q * RGDR_D * sizeof(float));
+    pipe.InitBuffer(kF32Buf, GDN_TREE_MAX_Q * RGDR_D * sizeof(float));
+    pipe.InitBuffer(vF32Buf, GDN_TREE_MAX_Q * RGDR_VTILE * sizeof(float));
+    pipe.InitBuffer(qHalfBuf, GDN_TREE_MAX_Q * RGDR_D * sizeof(half));
+    pipe.InitBuffer(kHalfBuf, GDN_TREE_MAX_Q * RGDR_D * sizeof(half));
+    pipe.InitBuffer(vHalfBuf, GDN_TREE_MAX_Q * RGDR_VTILE * sizeof(half));
+    pipe.InitBuffer(attnOutAllBuf, GDN_TREE_MAX_Q * RGDR_VTILE * sizeof(half));
+    pipe.InitBuffer(brcbBuf, RGDR_VTILE * 8U * sizeof(float));
+    pipe.InitBuffer(gbBurstBuf, 512U * sizeof(float));
+    pipe.InitBuffer(vecSmallBuf, 256U * sizeof(float));
+
+    AscendC::LocalTensor<float> stateF32 = stateF32Buf.Get<float>();
+    AscendC::LocalTensor<float> tmpF32 = tmpF32Buf.Get<float>();
+    AscendC::LocalTensor<float> foldF32 = foldF32Buf.Get<float>();
+    AscendC::LocalTensor<float> stateStackF32 = stateStackF32Buf.Get<float>();
+    AscendC::LocalTensor<half> stateIOF16 = stateIOF16Buf.Get<half>();
+    AscendC::LocalTensor<float> qF32 = qF32Buf.Get<float>();
+    AscendC::LocalTensor<float> kF32 = kF32Buf.Get<float>();
+    AscendC::LocalTensor<float> vF32 = vF32Buf.Get<float>();
+    AscendC::LocalTensor<half> qHalf = qHalfBuf.Get<half>();
+    AscendC::LocalTensor<half> kHalf = kHalfBuf.Get<half>();
+    AscendC::LocalTensor<half> vHalf = vHalfBuf.Get<half>();
+    AscendC::LocalTensor<half> attnOutAll = attnOutAllBuf.Get<half>();
+    AscendC::LocalTensor<float> brcbDelta = brcbBuf.Get<float>();
+    AscendC::LocalTensor<float> gBurstF32 = gbBurstBuf.Get<float>();
+    AscendC::LocalTensor<half> betaBurstF16 = gbBurstBuf.GetWithOffset<half>(512U, 1024U);
+    AscendC::LocalTensor<float> vecSmall = vecSmallBuf.Get<float>();
+    AscendC::LocalTensor<float> deltaF32 = vecSmall[0];
+    AscendC::LocalTensor<float> attnF32 = vecSmall[64];
+    AscendC::LocalTensor<float> expGF32 = vecSmall[128];
+
+    const uint16_t qkGap = static_cast<uint16_t>(((numKHeads - 1U) * RGDR_D) / 16U);
+    const uint16_t vTileBlocks = static_cast<uint16_t>(RGDR_VTILE / 16U);
+    const uint16_t vTileGap = static_cast<uint16_t>((numVHeads * RGDR_D - RGDR_VTILE) / 16U);
+
+    uint32_t tasksPerCore = (totalTasks + blockNum - 1U) / blockNum;
+    uint32_t taskBegin = blockIdx * tasksPerCore;
+    uint32_t taskEnd = taskBegin + tasksPerCore;
+    if (taskEnd > totalTasks) taskEnd = totalTasks;
+
+    uint32_t cachedReq = 0xFFFFFFFFU;
+    int32_t seqStart = 0, seqEnd = 0, seqLen = 0, initSlot = -1;
+    uint32_t gLead = 0U, bLead = 0U;
+    bool burstG = false, burstB = false;
+    int32_t outSlotArr[GDN_TREE_MAX_Q];
+    int32_t parentArr[GDN_TREE_MAX_Q];
+    uint32_t childCount[GDN_TREE_MAX_Q];
+    int32_t lastChild[GDN_TREE_MAX_Q];
+    float decayArr[GDN_TREE_MAX_Q];
+    float betaArr[GDN_TREE_MAX_Q];
+    bool attnOutInFlight = false;
+    bool inputBufBusy = false;
+
+    for (uint32_t task = taskBegin; task < taskEnd; ++task) {
+        uint32_t vTileIdx = task % RGDR_NUM_VTILES;
+        uint32_t bh = task / RGDR_NUM_VTILES;
+        uint32_t hv = bh % numVHeads;
+        uint32_t reqIdx = bh / numVHeads;
+        uint32_t hk = hv / groupSize;
+        uint32_t v0 = vTileIdx * RGDR_VTILE;
+
+        if (reqIdx != cachedReq) {
+            if (cachedReq != 0xFFFFFFFFU) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+            }
+            cachedReq = reqIdx;
+            seqStart = cuSeqGm.GetValue(reqIdx);
+            seqEnd = cuSeqGm.GetValue(reqIdx + 1U);
+            seqLen = seqEnd - seqStart;
+            initSlot = -1;
+            burstG = false;
+            burstB = false;
+            if (seqLen > 0 && seqStart >= 0 && seqEnd <= static_cast<int32_t>(numTokens) &&
+                seqLen <= static_cast<int32_t>(GDN_TREE_MAX_Q) &&
+                (stateRowWidth == 0U || static_cast<uint32_t>(seqLen) <= stateRowWidth)) {
+                const int32_t rowStart = stateRowWidth ? static_cast<int32_t>(reqIdx * stateRowWidth) : seqStart;
+                const int32_t rowLen = stateRowWidth ? static_cast<int32_t>(stateRowWidth) : seqLen;
+                int32_t initTokIdx = rowStart;
+                if (hasInitNode != 0U) {
+                    int32_t idx = initNodeGm.GetValue(reqIdx);
+                    if (idx < 0) idx = 0;
+                    if (idx >= rowLen) idx = rowLen - 1;
+                    initTokIdx = rowStart + idx;
+                }
+                initSlot = ssmIdxGm.GetValue(initTokIdx);
+                uint64_t pBase = static_cast<uint64_t>(reqIdx) * GDN_TREE_MAX_Q;
+                for (uint32_t s = 0U; s < static_cast<uint32_t>(seqLen); ++s) {
+                    outSlotArr[s] = ssmIdxGm.GetValue(rowStart + static_cast<int32_t>(s));
+                    int32_t p = parentGm.GetValue(pBase + s);
+                    if (s == 0U || p < -1 || p >= static_cast<int32_t>(s)) p = -1;
+                    parentArr[s] = p;
+                    childCount[s] = 0U;
+                    lastChild[s] = -1;
+                }
+                for (uint32_t s = 1U; s < static_cast<uint32_t>(seqLen); ++s) {
+                    int32_t p = parentArr[s];
+                    if (p >= 0) {
+                        ++childCount[p];
+                        lastChild[p] = static_cast<int32_t>(s);
+                    }
+                }
+                uint64_t gbBase = static_cast<uint64_t>(seqStart) * numVHeads;
+                uint32_t gbSpan = static_cast<uint32_t>(seqLen) * numVHeads;
+                uint64_t gAlBase = (gbBase / 8U) * 8U;
+                gLead = static_cast<uint32_t>(gbBase - gAlBase);
+                uint32_t gCp = ((gLead + gbSpan + 7U) / 8U) * 8U;
+                uint64_t bAlBase = (gbBase / 16U) * 16U;
+                bLead = static_cast<uint32_t>(gbBase - bAlBase);
+                uint32_t bCp = ((bLead + gbSpan + 15U) / 16U) * 16U;
+                if (gCp <= 256U && (gAlBase + gCp) <= totalGbElems) {
+                    AscendC::DataCopy(gBurstF32, gGm[gAlBase], gCp);
+                    burstG = true;
+                }
+                if (bCp <= 512U && (bAlBase + bCp) <= totalGbElems) {
+                    AscendC::DataCopy(betaBurstF16, betaGm[bAlBase], bCp);
+                    burstB = true;
+                }
+                if (burstG || burstB) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+                }
+            }
+        }
+
+        if (seqLen <= 0 || seqStart < 0 || seqEnd > static_cast<int32_t>(numTokens) ||
+            seqLen > static_cast<int32_t>(GDN_TREE_MAX_Q)) {
+            continue;
+        }
+        uint32_t uStart = static_cast<uint32_t>(seqStart);
+        uint32_t uLen = static_cast<uint32_t>(seqLen);
+        bool validInitSlot = (initSlot >= 0) && (initSlot < static_cast<int32_t>(numStateSlots));
+
+        if (!validInitSlot) {
+            if (attnOutInFlight) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                attnOutInFlight = false;
+            }
+            AscendC::Duplicate<half>(attnOutAll, static_cast<half>(0.0f), uLen * RGDR_VTILE);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            uint64_t outOff = (static_cast<uint64_t>(uStart) * numVHeads + hv) * RGDR_D + v0;
+            AscendC::DataCopy(outGm[outOff], attnOutAll,
+                              AscendC::DataCopyParams(static_cast<uint16_t>(uLen), vTileBlocks, 0, vTileGap));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            attnOutInFlight = true;
+            continue;
+        }
+
+        if (inputBufBusy) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+            inputBufBusy = false;
+        }
+        uint64_t initStateOff = ((static_cast<uint64_t>(initSlot) * numVHeads + hv) * RGDR_D + v0) * RGDR_D;
+        uint64_t qkOff = (static_cast<uint64_t>(uStart) * numKHeads + hk) * RGDR_D;
+        uint64_t vOff = (static_cast<uint64_t>(uStart) * numVHeads + hv) * RGDR_D + v0;
+        AscendC::DataCopy(stateIOF16, stateGm[initStateOff], RGDR_TILE_ELEMS);
+        AscendC::DataCopy(qHalf, qGm[qkOff],
+                          AscendC::DataCopyParams(static_cast<uint16_t>(uLen), static_cast<uint16_t>(RGDR_D / 16U), qkGap, 0));
+        AscendC::DataCopy(kHalf, kGm[qkOff],
+                          AscendC::DataCopyParams(static_cast<uint16_t>(uLen), static_cast<uint16_t>(RGDR_D / 16U), qkGap, 0));
+        AscendC::DataCopy(vHalf, vGm[vOff],
+                          AscendC::DataCopyParams(static_cast<uint16_t>(uLen), vTileBlocks, vTileGap, 0));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+
+        for (uint32_t s = 0U; s < uLen; ++s) {
+            uint32_t locIdx = s * numVHeads + hv;
+            uint64_t gbOff = static_cast<uint64_t>(uStart + s) * numVHeads + hv;
+            expGF32.SetValue(s, burstG ? gBurstF32.GetValue(gLead + locIdx) : gGm.GetValue(gbOff));
+            betaArr[s] = static_cast<float>(burstB ? betaBurstF16.GetValue(bLead + locIdx) : betaGm.GetValue(gbOff));
+        }
+        for (uint32_t s = uLen; s < GDN_TREE_MAX_Q; ++s) expGF32.SetValue(s, 0.0f);
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::Exp(expGF32, expGF32, GDN_TREE_MAX_Q);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        for (uint32_t s = 0U; s < uLen; ++s) decayArr[s] = expGF32.GetValue(s);
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::Cast(stateF32, stateIOF16, AscendC::RoundMode::CAST_NONE, RGDR_TILE_ELEMS);
+        AscendC::Cast(qF32, qHalf, AscendC::RoundMode::CAST_NONE, uLen * RGDR_D);
+        AscendC::Cast(kF32, kHalf, AscendC::RoundMode::CAST_NONE, uLen * RGDR_D);
+        AscendC::Cast(vF32, vHalf, AscendC::RoundMode::CAST_NONE, uLen * RGDR_VTILE);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(qF32, qF32, scale, uLen * RGDR_D);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        if (attnOutInFlight) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            attnOutInFlight = false;
+        }
+
+        uint32_t stackDepth = 0U;
+        int32_t stackNodes[GDN_TREE_MAX_STACK] = {-1, -1, -1};
+        int32_t curStateNode = -1;
+        bool stateOutInFlight = false;
+
+        for (uint32_t s = 0U; s < uLen; ++s) {
+            if (useValidMask != 0U && (seqStart + static_cast<int32_t>(s)) >= validTokens) {
+                AscendC::Duplicate<half>(attnOutAll[s * RGDR_VTILE], static_cast<half>(0.0f), RGDR_VTILE);
+                AscendC::PipeBarrier<PIPE_V>();
+                continue;
+            }
+
+            if (s > 0U) {
+                int32_t p = parentArr[s];
+                if (p >= 0 && p != curStateNode) {
+                    int32_t foundSlot = -1;
+                    for (int32_t k = static_cast<int32_t>(stackDepth) - 1; k >= 0; --k) {
+                        if (stackNodes[k] == p) {
+                            foundSlot = k;
+                            break;
+                        }
+                    }
+                    if (foundSlot >= 0) {
+                        AscendC::DataCopy(
+                            stateF32,
+                            stateStackF32[static_cast<uint32_t>(foundSlot) * RGDR_TILE_ELEMS],
+                            RGDR_TILE_ELEMS);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        if (static_cast<int32_t>(s) == lastChild[p] &&
+                            static_cast<uint32_t>(foundSlot) + 1U == stackDepth) {
+                            --stackDepth;
+                        }
+                    }
+                }
+            }
+
+            float dec = decayArr[s];
+            float bt = betaArr[s];
+            AscendC::LocalTensor<float> kStep = kF32[s * RGDR_D];
+            AscendC::LocalTensor<float> qStep = qF32[s * RGDR_D];
+            AscendC::LocalTensor<float> vStep = vF32[s * RGDR_VTILE];
+
+            AscendC::Muls(stateF32, stateF32, dec, RGDR_TILE_ELEMS);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            AscendC::Mul(tmpF32[0], stateF32[0], kStep[0], 64, RGDR_VTILE,
+                         AscendC::BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+            AscendC::Mul(tmpF32[64], stateF32[64], kStep[64], 64, RGDR_VTILE,
+                         AscendC::BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(foldF32, tmpF32[0], tmpF32[64], 64, RGDR_VTILE,
+                         AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum<float>(deltaF32, foldF32, 64, RGDR_VTILE, 1, 1, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            AscendC::Sub(deltaF32, vStep, deltaF32, RGDR_VTILE);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(deltaF32, deltaF32, bt, RGDR_VTILE);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            AscendC::Brcb(brcbDelta, deltaF32, 8, AscendC::BrcbRepeatParams(1, 8));
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::MulAddDst(stateF32[0], brcbDelta, kStep[0], 64, RGDR_VTILE,
+                               AscendC::BinaryRepeatParams(1, 0, 1, 16, 1, 0));
+            AscendC::MulAddDst(stateF32[64], brcbDelta, kStep[64], 64, RGDR_VTILE,
+                               AscendC::BinaryRepeatParams(1, 0, 1, 16, 1, 0));
+            AscendC::PipeBarrier<PIPE_V>();
+
+            int32_t outSlot = outSlotArr[s];
+            bool needWrite = (writeInterm != 0U) &&
+                             (outSlot >= 0) && (outSlot < static_cast<int32_t>(numStateSlots));
+            bool hasChild = (childCount[s] > 0U);
+            if (needWrite || hasChild) {
+                if (stateOutInFlight) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+                    stateOutInFlight = false;
+                }
+                AscendC::Cast(stateIOF16, stateF32, AscendC::RoundMode::CAST_NONE, RGDR_TILE_ELEMS);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            if (needWrite) {
+                uint64_t outStateOff = ((static_cast<uint64_t>(outSlot) * numVHeads + hv) * RGDR_D + v0) * RGDR_D;
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+                AscendC::DataCopy(stateGm[outStateOff], stateIOF16, RGDR_TILE_ELEMS);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+                stateOutInFlight = true;
+            }
+
+            AscendC::Mul(tmpF32[0], stateF32[0], qStep[0], 64, RGDR_VTILE,
+                         AscendC::BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+            AscendC::Mul(tmpF32[64], stateF32[64], qStep[64], 64, RGDR_VTILE,
+                         AscendC::BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(foldF32, tmpF32[0], tmpF32[64], 64, RGDR_VTILE,
+                         AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum<float>(attnF32, foldF32, 64, RGDR_VTILE, 1, 1, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(attnOutAll[s * RGDR_VTILE], attnF32, AscendC::RoundMode::CAST_NONE, RGDR_VTILE);
+
+            if (hasChild) {
+                AscendC::Cast(stateF32, stateIOF16, AscendC::RoundMode::CAST_NONE, RGDR_TILE_ELEMS);
+                AscendC::PipeBarrier<PIPE_V>();
+                if (childCount[s] >= 2U && stackDepth < GDN_TREE_MAX_STACK) {
+                    AscendC::DataCopy(
+                        stateStackF32[stackDepth * RGDR_TILE_ELEMS],
+                        stateF32,
+                        RGDR_TILE_ELEMS);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    stackNodes[stackDepth] = static_cast<int32_t>(s);
+                    ++stackDepth;
+                }
+            }
+            curStateNode = static_cast<int32_t>(s);
+        }
+
+        if (stateOutInFlight) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+            stateOutInFlight = false;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+        inputBufBusy = true;
+
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        uint64_t outOff = (static_cast<uint64_t>(uStart) * numVHeads + hv) * RGDR_D + v0;
+        AscendC::DataCopy(outGm[outOff], attnOutAll,
+                          AscendC::DataCopyParams(static_cast<uint16_t>(uLen), vTileBlocks, 0, vTileGap));
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        attnOutInFlight = true;
+    }
+
+    if (attnOutInFlight) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        attnOutInFlight = false;
+    }
+    if (inputBufBusy) {
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+        inputBufBusy = false;
+    }
+    if (useValidMask != 0U && validTokens >= 0 && static_cast<uint32_t>(validTokens) < numTokens) {
+        uint32_t vStart = static_cast<uint32_t>(validTokens);
+        uint32_t tailHeads = (numTokens - vStart) * numVHeads;
+        AscendC::Duplicate<half>(stateIOF16, static_cast<half>(0.0f), RGDR_D);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        for (uint32_t th = blockIdx; th < tailHeads; th += blockNum) {
+            uint64_t off = (static_cast<uint64_t>(vStart + (th / numVHeads)) * numVHeads + (th % numVHeads)) * RGDR_D;
+            AscendC::DataCopy(outGm[off], stateIOF16, RGDR_D);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+    }
+}
+
+extern "C" int launch_gdn_recurrent_decode_tree_fp16(
+    void* stream,
+    void* q,
+    void* k,
+    void* v,
+    void* g,
+    void* beta,
+    void* state,
+    void* cu_seqlens,
+    void* ssm_state_indices,
+    void* parent_idx,
+    void* init_node_idx,
+    void* valid_tokens,
+    void* out,
+    uint32_t num_tokens,
+    uint32_t num_reqs,
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t num_state_slots,
+    uint32_t state_row_width,
+    uint32_t has_init_node,
+    uint32_t write_interm,
+    uint32_t use_valid_mask,
+    float scale) {
+    if (num_tokens == 0U || num_reqs == 0U) return 0;
+    if (num_k_heads == 0U || num_v_heads == 0U || (num_v_heads % num_k_heads) != 0U ||
+        parent_idx == nullptr || cu_seqlens == nullptr || ssm_state_indices == nullptr) {
+        return -1;
+    }
+    uint32_t totalTasks = num_reqs * num_v_heads * RGDR_NUM_VTILES;
+    uint32_t blockDim = totalTasks < MAX_310P_CORES ? totalTasks : MAX_310P_CORES;
+    gdn_recurrent_decode_tree_fp16_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(q),
+        reinterpret_cast<uint8_t*>(k),
+        reinterpret_cast<uint8_t*>(v),
+        reinterpret_cast<uint8_t*>(g),
+        reinterpret_cast<uint8_t*>(beta),
+        reinterpret_cast<uint8_t*>(state),
+        reinterpret_cast<uint8_t*>(cu_seqlens),
+        reinterpret_cast<uint8_t*>(ssm_state_indices),
+        reinterpret_cast<uint8_t*>(parent_idx),
+        reinterpret_cast<uint8_t*>(init_node_idx),
+        reinterpret_cast<uint8_t*>(valid_tokens),
+        reinterpret_cast<uint8_t*>(out),
+        num_tokens, num_reqs, num_k_heads, num_v_heads, num_state_slots,
+        state_row_width, has_init_node, write_interm, use_valid_mask, scale);
+    return 0;
+}
+
+// ===========================================================================
+// 11. DDTree Conv1d Accepted-Leaf Commit
+//     Commits the 3 raw conv history rows along the accepted leaf's tree
+//     ancestor chain from conv_ring_out [B, 19, convDim] into conv_state.
+// ===========================================================================
+extern "C" __global__ __aicore__ void gdn_conv1d_commit_tree_fp16_kernel(
+    __gm__ uint8_t* convRingPtr,
+    __gm__ uint8_t* convStatePtr,
+    __gm__ uint8_t* cacheIndicesPtr,
+    __gm__ uint8_t* parentIdxPtr,
+    __gm__ uint8_t* acceptedLeafPtr,
+    uint32_t numReqs,
+    uint32_t convDim,
+    uint32_t numCacheLines,
+    uint32_t stateLen,
+    int32_t padSlotId) {
+    uint32_t blockIdx = AscendC::GetBlockIdx();
+    uint32_t blockNum = AscendC::GetBlockNum();
+    if (convDim == 0U || (convDim % 128U) != 0U) return;
+    uint32_t chunks = convDim / 128U;
+    uint32_t totalTasks = numReqs * chunks;
+
+    AscendC::GlobalTensor<half> ringGm, stateGm;
+    AscendC::GlobalTensor<int32_t> cacheIdxGm, parentGm, leafGm;
+    ringGm.SetGlobalBuffer((__gm__ half*)convRingPtr,
+                           static_cast<uint64_t>(numReqs) * GDN_TREE_MAX_RING * convDim);
+    stateGm.SetGlobalBuffer((__gm__ half*)convStatePtr,
+                            static_cast<uint64_t>(numCacheLines) * stateLen * convDim);
+    cacheIdxGm.SetGlobalBuffer((__gm__ int32_t*)cacheIndicesPtr, numReqs);
+    parentGm.SetGlobalBuffer((__gm__ int32_t*)parentIdxPtr,
+                             static_cast<uint64_t>(numReqs) * GDN_TREE_MAX_Q);
+    leafGm.SetGlobalBuffer((__gm__ int32_t*)acceptedLeafPtr, numReqs);
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> rowBuf;
+    pipe.InitBuffer(rowBuf, GDN_CONV_HIST * 128U * sizeof(half));
+    AscendC::LocalTensor<half> rowsL = rowBuf.Get<half>();
+
+    for (uint32_t task = blockIdx; task < totalTasks; task += blockNum) {
+        uint32_t req = task / chunks;
+        uint32_t c0 = (task % chunks) * 128U;
+        int32_t cacheIdx = cacheIdxGm.GetValue(req);
+        if (cacheIdx == padSlotId || cacheIdx < 0 || cacheIdx >= static_cast<int32_t>(numCacheLines)) {
+            continue;
+        }
+        int32_t leaf = leafGm.GetValue(req);
+        if (leaf < 0 || leaf >= static_cast<int32_t>(GDN_TREE_MAX_Q)) leaf = 0;
+        uint64_t pBase = static_cast<uint64_t>(req) * GDN_TREE_MAX_Q;
+        int32_t p1 = (leaf > 0) ? parentGm.GetValue(pBase + static_cast<uint32_t>(leaf)) : -1;
+        if (p1 < -1 || p1 >= leaf) p1 = -1;
+        int32_t p2 = (p1 > 0) ? parentGm.GetValue(pBase + static_cast<uint32_t>(p1)) : -1;
+        if (p2 < -1 || p2 >= p1) p2 = -1;
+
+        uint32_t r2 = GDN_CONV_HIST + static_cast<uint32_t>(leaf);
+        uint32_t r1 = (p1 >= 0) ? (GDN_CONV_HIST + static_cast<uint32_t>(p1)) : 2U;
+        uint32_t r0 = (p2 >= 0) ? (GDN_CONV_HIST + static_cast<uint32_t>(p2)) : ((p1 >= 0) ? 2U : 1U);
+
+        uint64_t ringReqBase = static_cast<uint64_t>(req) * GDN_TREE_MAX_RING * convDim + c0;
+        AscendC::DataCopy(rowsL[0], ringGm[ringReqBase + static_cast<uint64_t>(r0) * convDim], 128U);
+        AscendC::DataCopy(rowsL[128U], ringGm[ringReqBase + static_cast<uint64_t>(r1) * convDim], 128U);
+        AscendC::DataCopy(rowsL[256U], ringGm[ringReqBase + static_cast<uint64_t>(r2) * convDim], 128U);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+
+        uint64_t dstBase = static_cast<uint64_t>(cacheIdx) * stateLen * convDim + c0;
+        AscendC::DataCopy(stateGm[dstBase], rowsL[0], 128U);
+        AscendC::DataCopy(stateGm[dstBase + convDim], rowsL[128U], 128U);
+        AscendC::DataCopy(stateGm[dstBase + 2ULL * convDim], rowsL[256U], 128U);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+}
+
+extern "C" int launch_gdn_conv1d_commit_tree_fp16(
+    void* stream,
+    void* conv_ring_out,
+    void* conv_state,
+    void* cache_indices,
+    void* parent_idx,
+    void* accepted_leaf,
+    uint32_t num_reqs,
+    uint32_t conv_dim,
+    uint32_t num_cache_lines,
+    uint32_t state_len,
+    int32_t pad_slot_id) {
+    if (num_reqs == 0U || conv_dim == 0U) return 0;
+    if ((conv_dim % 128U) != 0U || conv_ring_out == nullptr || conv_state == nullptr ||
+        cache_indices == nullptr || parent_idx == nullptr || accepted_leaf == nullptr) {
+        return -1;
+    }
+    uint32_t totalTasks = num_reqs * (conv_dim / 128U);
+    uint32_t blockDim = totalTasks < MAX_310P_CORES ? totalTasks : MAX_310P_CORES;
+    gdn_conv1d_commit_tree_fp16_kernel<<<blockDim, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(conv_ring_out),
+        reinterpret_cast<uint8_t*>(conv_state),
+        reinterpret_cast<uint8_t*>(cache_indices),
+        reinterpret_cast<uint8_t*>(parent_idx),
+        reinterpret_cast<uint8_t*>(accepted_leaf),
+        num_reqs, conv_dim, num_cache_lines, state_len, pad_slot_id);
     return 0;
 }
 

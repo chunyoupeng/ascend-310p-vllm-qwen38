@@ -30,8 +30,9 @@ def main() -> None:
     codes = secrets.SystemRandom().sample(range(100000, 1000000), 4)
     doc = ''.join(f'网点{i:04d}：签收异常先核对订单和物流记录，登记处理进度，不得承诺退款。\n'
                   for i in range(284))
-    # A second salt evicts the single draft snapshot but not A's native KV.
-    for i, (salt, hit, expected) in enumerate([(a, False, 0), (a, True, 4), (b, False, 0), (a, True, 0)]):
+    # With 1-slot v5 pool, a second salt evicts the single draft snapshot (expected=0);
+    # with Track C1's 64-slot LRU pool, salt B misses (0) while salt A stays resident (4).
+    for i, (salt, hit, expected) in enumerate([(a, False, (0,)), (a, True, (4,)), (b, False, (0,)), (a, True, (0, 4))]):
         before = decode.counters(base)
         count = restores(args.container)
         messages = [
@@ -49,7 +50,7 @@ def main() -> None:
         ok = r['choices'][0]['message']['content'].strip() == str(codes[i])
         print(json.dumps(dict(case=i, ok=ok, cached=cached, prompt=r['usage']['prompt_tokens'],
                               restores=delta)), flush=True)
-        if not ok or (cached > 0) != hit or delta != expected:
+        if not ok or (cached > 0) != hit or delta not in expected:
             raise ValueError(f'prefix isolation failed at case {i}')
 
     with decode.suite._post(base, '/tokenize', dict(model=decode.MODEL, prompt=doc)) as response:

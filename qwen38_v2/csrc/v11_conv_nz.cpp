@@ -8,7 +8,7 @@ namespace {
 // straddle a Q/K or K/V boundary. All columns are multiples of 16 halfs.
 __aicore__ inline void StoreQkv(AscendC::GlobalTensor<half>& out,
                                 AscendC::LocalTensor<half>& tile,
-                                uint32_t rows, uint32_t t, uint32_t col) {
+                                uint32_t rows, uint32_t t, uint32_t col, uint32_t n) {
     constexpr uint32_t d = 320;
     for (uint32_t left = col; left < col + d;) {
         const uint32_t base = left < 512 ? 0 : (left < 1024 ? 512 : 1024);
@@ -16,7 +16,8 @@ __aicore__ inline void StoreQkv(AscendC::GlobalTensor<half>& out,
         const uint32_t right = col + d < base + width ? col + d : base + width;
         const uint32_t count = right - left;
         AscendC::DataCopy(out[rows * base + t * width + left - base], tile[left - col],
-                          AscendC::DataCopyParams(32, static_cast<uint16_t>(count / 16),
+                          AscendC::DataCopyParams(static_cast<uint16_t>(n),
+                                                  static_cast<uint16_t>(count / 16),
                                                   static_cast<uint16_t>((d - count) / 16),
                                                   static_cast<uint16_t>((width - count) / 16)));
         left = right;
@@ -37,7 +38,8 @@ constexpr uint32_t E = TILE * D;
 extern "C" __global__ __aicore__ void v11_conv_nz_fp16_kernel(
     __gm__ uint8_t* xPtr, __gm__ uint8_t* wPtr, __gm__ uint8_t* statePtr,
     __gm__ uint8_t* slotPtr, __gm__ uint8_t* initialPtr, __gm__ uint8_t* outPtr,
-    uint32_t rows, uint32_t pitch, uint32_t slots, uint32_t stateLen) {
+    uint32_t rows, uint32_t nzRows, uint32_t pitch, uint32_t slots, uint32_t stateLen,
+    uint32_t ckptRow, __gm__ uint8_t* ckptSlotPtr) {
     // Each core owns disjoint channels for ALL times, including read and
     // writeback of initial state. A time split could race the first tile.
     const uint32_t col = AscendC::GetBlockIdx() * D;
@@ -50,7 +52,7 @@ extern "C" __global__ __aicore__ void v11_conv_nz_fp16_kernel(
     const bool warm = initial.GetValue(0) != 0;
     const uint64_t base = static_cast<uint64_t>(slot) * stateLen * C + col;
     AscendC::GlobalTensor<half> x, w, state, out;
-    x.SetGlobalBuffer((__gm__ half*)xPtr, (rows - 1) * pitch + C);
+    x.SetGlobalBuffer((__gm__ half*)xPtr, static_cast<uint64_t>(nzRows) * pitch);
     w.SetGlobalBuffer((__gm__ half*)wPtr, 4 * C);
     state.SetGlobalBuffer((__gm__ half*)statePtr, static_cast<uint64_t>(slots) * stateLen * C);
     out.SetGlobalBuffer((__gm__ half*)outPtr, rows * C);
@@ -92,8 +94,8 @@ extern "C" __global__ __aicore__ void v11_conv_nz_fp16_kernel(
                                   AscendC::DataCopyParams(D/16, 1, 0, TILE + H - 1));
             }
         }
-        AscendC::DataCopy(tile[t ? 0 : 16*H], x[col*rows + start*16],
-                          AscendC::DataCopyParams(D/16, count, rows - count, TILE + H - count));
+        AscendC::DataCopy(tile[t ? 0 : 16*H], x[col*nzRows + start*16],
+                          AscendC::DataCopyParams(D/16, count, nzRows - count, TILE + H - count));
         input.EnQue(tile);
         auto chunk = input.DeQue<half>();
         const uint32_t skip = t == 0 && !warm ? H * D : 0;
@@ -126,31 +128,61 @@ extern "C" __global__ __aicore__ void v11_conv_nz_fp16_kernel(
         output.EnQue(y16);
         auto result = output.DeQue<half>();
         static_assert(D == 320 && TILE == 32 && C == 2560);
-        StoreQkv(out, result, rows, t, col);
+        StoreQkv(out, result, rows, t, col, n);
         output.FreeTensor(result);
     }
-    // Last three raw input rows; leave all speculative history beyond them alone.
+    // Optional mid-chunk 3-row raw input checkpoint saved to the 512-aligned slot.
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID5);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID5);
+    if (ckptRow >= H && ckptRow <= rows && ckptSlotPtr != nullptr) {
+        AscendC::GlobalTensor<int32_t> ckptIndex;
+        ckptIndex.SetGlobalBuffer((__gm__ int32_t*)ckptSlotPtr, 1);
+        const int32_t ckptSlot = ckptIndex.GetValue(0);
+        if (ckptSlot >= 0 && static_cast<uint32_t>(ckptSlot) < slots) {
+            const uint64_t ckptBase = static_cast<uint64_t>(ckptSlot) * stateLen * C + col;
+            for (uint32_t h = 0; h < H; ++h) {
+                AscendC::DataCopy(w16[h*D], x[col*nzRows + (ckptRow - H + h)*16],
+                                  AscendC::DataCopyParams(D/16, 1, nzRows - 1, 0));
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID5);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID5);
+            AscendC::DataCopy(state[ckptBase], w16, AscendC::DataCopyParams(H, D/16, 0, gap));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+        }
+    }
+    // Last three true raw input rows; never read padding rows [rows..nzRows).
     for (uint32_t h = 0; h < H; ++h) {
-        AscendC::DataCopy(w16[h*D], x[col*rows + (rows - H + h)*16],
-                          AscendC::DataCopyParams(D/16, 1, rows - 1, 0));
+        AscendC::DataCopy(w16[h*D], x[col*nzRows + (rows - H + h)*16],
+                          AscendC::DataCopyParams(D/16, 1, nzRows - 1, 0));
     }
     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID5);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID5);
     AscendC::DataCopy(state[base], w16, AscendC::DataCopyParams(H, D/16, 0, gap));
 }
 
-extern "C" int launch_gdn_v11_conv_nz(void* stream, void* x, void* w, void* state,
-                                   void* slot, void* initial, void* out,
-                                   uint32_t rows, uint32_t pitch, uint32_t slots, uint32_t stateLen) {
-    if (rows != 2048 && rows != 1792) return -1;
-    if (pitch != 4096 || !x || !w || !out || !state || !slot || !initial) return -1;
-    if (rows < 32 || rows > 4096 || (pitch != C && pitch != 4096) || !slots || stateLen < H) return -1;
+extern "C" int launch_gdn_v11_conv_nz_ex(void* stream, void* x, void* w, void* state,
+                                         void* slot, void* initial, void* out,
+                                         uint32_t rows, uint32_t nzRows, uint32_t pitch,
+                                         uint32_t slots, uint32_t stateLen,
+                                         uint32_t ckptRow, void* ckptSlot) {
+    if (!x || !w || !out || !state || !slot || !initial) return -1;
+    if (rows < 32 || rows > 4096 || nzRows < rows || nzRows > 4096 || (nzRows % 16) != 0) return -1;
+    if (pitch != 4096 || !slots || stateLen < H) return -1;
+    if (ckptRow != 0 && (ckptRow < H || ckptRow > rows || !ckptSlot)) return -1;
     v11_conv_nz_fp16_kernel<<<CORES, nullptr, stream>>>(
         reinterpret_cast<uint8_t*>(x), reinterpret_cast<uint8_t*>(w),
         reinterpret_cast<uint8_t*>(state), reinterpret_cast<uint8_t*>(slot),
         reinterpret_cast<uint8_t*>(initial), reinterpret_cast<uint8_t*>(out),
-        rows, pitch, slots, stateLen);
+        rows, nzRows, pitch, slots, stateLen, ckptRow,
+        reinterpret_cast<uint8_t*>(ckptSlot));
     return 0;
+}
+
+extern "C" int launch_gdn_v11_conv_nz(void* stream, void* x, void* w, void* state,
+                                   void* slot, void* initial, void* out,
+                                   uint32_t rows, uint32_t pitch, uint32_t slots, uint32_t stateLen) {
+    return launch_gdn_v11_conv_nz_ex(
+        stream, x, w, state, slot, initial, out,
+        rows, rows, pitch, slots, stateLen, 0U, nullptr);
 }

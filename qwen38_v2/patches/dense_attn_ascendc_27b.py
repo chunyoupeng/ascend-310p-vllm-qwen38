@@ -887,7 +887,7 @@ def _register_custom_ops() -> None:
             else torch.empty((0,), dtype=qkv_c.dtype, device=qkv_c.device)
         )
         if rows > 0:
-            if (_V11_ROPE_LIB is not None and rows in (4096, 3584)
+            if (_V11_ROPE_LIB is not None and 32 <= rows <= 4096 and (rows % 32) == 0
                     and not torch.npu.is_current_stream_capturing()):
                 lib = _V11_ROPE_LIB
             # Fresh stream access flushes TASK_QUEUE_ENABLE=1 just before ctypes.
@@ -972,7 +972,7 @@ def _register_custom_ops() -> None:
         sc_pad = torch.empty(sc_shape, dtype=torch.float32, device=a_c.device)
         if rows > 0:
             op = lib.launch_full_attn_out_gate_quant_fp16
-            if (_V11_GATE is not None and dim == 1536 and rows in (1792, 2048, 3584, 4096)
+            if (_V11_GATE is not None and dim == 1536 and 64 <= rows <= 4096 and (rows % 64) == 0
                     and ss == 1 and not torch.npu.is_current_stream_capturing()):
                 op = _V11_GATE
             rc = op(

@@ -43,7 +43,7 @@ struct Call {
 
 extern "C" int launch_v11_qbm(void *stream, void *x, void *w, void *ws, void *xs,
                                void *y, uint32_t m, uint32_t k, uint32_t n) {
-    if (!x || !w || !ws || !xs || !y || (m != 1792 && m != 2048 && m != 3584 && m != 4096)
+    if (!x || !w || !ws || !xs || !y || m < 64 || m > 4096 || (m % 64) != 0
         || !((k == 5120 && (n == 8704 || n == 4096 || n == 3584)) ||
              ((k == 4352 || k == 1536) && n == 5120))) return -1;
     Call c;

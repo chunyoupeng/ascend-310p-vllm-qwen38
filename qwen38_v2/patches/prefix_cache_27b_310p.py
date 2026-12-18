@@ -353,6 +353,15 @@ def _patch_310p_model_state_prefix_cache(ms310_mod: types.ModuleType) -> None:
         num_computed_tokens: torch.Tensor,
     ) -> None:
         del block_tables, num_computed_tokens
+        try:
+            if __package__:
+                from . import v12_mid_chunk_ckpt as _mid_ckpt
+            else:
+                import v12_mid_chunk_ckpt as _mid_ckpt
+        except ImportError:
+            _mid_ckpt = None
+        if _mid_ckpt is not None:
+            _mid_ckpt.clear_step_plan()
         if not getattr(self, "_align_mode", False):
             return
         num_reqs = int(input_batch.num_reqs)
@@ -397,6 +406,21 @@ def _patch_310p_model_state_prefix_cache(ms310_mod: types.ModuleType) -> None:
                 )
                 self._num_accepted_tokens_cpu[req_idx] = 1
 
+        if _mid_ckpt is not None and _mid_ckpt.is_enabled() and num_reqs == 1:
+            q_len0 = int(input_batch.query_start_loc_np[1] - input_batch.query_start_loc_np[0])
+            num_comp0 = int(input_batch.num_computed_tokens_np[0])
+            plan = _mid_ckpt.build_step_plan_from_mamba_state(
+                num_reqs=num_reqs,
+                num_computed=num_comp0,
+                q_len=q_len0,
+                mamba_block_size=mamba_bs,
+                mamba_group_ids=self._mamba_group_ids,
+                block_tables_np=self._current_mamba_block_tables_np,
+                kv_cache_config=kv_cache_config,
+                null_block_id=int(NULL_BLOCK_ID),
+            )
+            _mid_ckpt.set_step_plan(plan)
+
     @functools.wraps(orig_postprocess)
     def _patched_postprocess_state(
         self,
@@ -404,6 +428,14 @@ def _patch_310p_model_state_prefix_cache(ms310_mod: types.ModuleType) -> None:
         num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
+        try:
+            if __package__:
+                from . import v12_mid_chunk_ckpt as _mid_ckpt
+            else:
+                import v12_mid_chunk_ckpt as _mid_ckpt
+            _mid_ckpt.clear_step_plan()
+        except ImportError:
+            pass
         num_reqs = int(idx_mapping.shape[0])
         idx_mapping_np = _to_cpu_numpy(idx_mapping) if num_reqs else np.empty((0,), dtype=np.int32)
         if num_reqs:

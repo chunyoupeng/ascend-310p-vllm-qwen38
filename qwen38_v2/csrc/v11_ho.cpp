@@ -49,19 +49,24 @@ __aicore__ inline void Prefetch(
 extern "C" __global__ __aicore__ void gdn_v11_ho_fp16_kernel(
     __gm__ uint8_t* qPtr, __gm__ uint8_t* kPtr, __gm__ uint8_t* wPtr,
     __gm__ uint8_t* uPtr, __gm__ uint8_t* gPtr, __gm__ uint8_t* initStatePtr,
-    __gm__ uint8_t* outPtr, __gm__ uint8_t* finalStatePtr, uint32_t numChunks, float scale) {
+    __gm__ uint8_t* outPtr, __gm__ uint8_t* finalStatePtr,
+    __gm__ uint8_t* ckptStatePtr, uint32_t rows, uint32_t numChunks,
+    uint32_t ckptChunk, float scale) {
     constexpr uint32_t numVHeads = 12, numKHeads = 4;
     const uint32_t tPad = numChunks * 64;
     AscendC::GlobalTensor<half> qGm, kGm, wGm, uGm, outGm;
-    AscendC::GlobalTensor<float> gGm, initF32Gm, finalStateGm;
+    AscendC::GlobalTensor<float> gGm, initF32Gm, finalStateGm, ckptStateGm;
     qGm.SetGlobalBuffer((__gm__ half*)qPtr, numKHeads * tPad * 128);
     kGm.SetGlobalBuffer((__gm__ half*)kPtr, numKHeads * tPad * 128);
     wGm.SetGlobalBuffer((__gm__ half*)wPtr, numVHeads * tPad * 128);
     uGm.SetGlobalBuffer((__gm__ half*)uPtr, numVHeads * tPad * 128);
     gGm.SetGlobalBuffer((__gm__ float*)gPtr, numVHeads * tPad);
     initF32Gm.SetGlobalBuffer((__gm__ float*)initStatePtr, numVHeads * GDN_HO_STATE_ELEMS);
-    outGm.SetGlobalBuffer((__gm__ half*)outPtr, numVHeads * tPad * 128);
+    outGm.SetGlobalBuffer((__gm__ half*)outPtr, rows * numVHeads * 128);
     finalStateGm.SetGlobalBuffer((__gm__ float*)finalStatePtr, numVHeads * GDN_HO_STATE_ELEMS);
+    if (ckptChunk != 0U && ckptStatePtr != nullptr) {
+        ckptStateGm.SetGlobalBuffer((__gm__ float*)ckptStatePtr, numVHeads * GDN_HO_STATE_ELEMS);
+    }
 
     // 241 KiB UB: 64 KiB each FP32 state & Cube result, 2 x 32 KiB
     // working buffers, 32 KiB half, 16 KiB mask and 1 KiB decay vectors.
@@ -148,6 +153,7 @@ extern "C" __global__ __aicore__ void gdn_v11_ho_fp16_kernel(
         Prefetch(qGm, kGm, wGm, uGm, gGm, wq, ku, gUb, hv, numChunks, 0);
         for (uint32_t c = 0; c < numChunks; ++c) {
             const uint32_t srcStart = 64 * c;
+            const uint32_t validLen = (rows - srcStart < 64U) ? (rows - srcStart) : 64U;
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID3);
@@ -256,14 +262,15 @@ extern "C" __global__ __aicore__ void gdn_v11_ho_fp16_kernel(
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(ubHalfA, ubStage, AscendC::RoundMode::CAST_NONE, GDN_HO_CHUNK_ELEMS);
             AscendC::PipeBarrier<PIPE_V>();
-            const AscendC::DataCopyParams pNz2Nd(64, 1, 0, 7);
+            const AscendC::DataCopyParams pNz2Nd(static_cast<uint16_t>(validLen), 1, 0, 7);
             for (uint32_t nf = 0; nf < 8U; ++nf) {
                 AscendC::DataCopy(ubHalfB[nf * 16U], ubHalfA[nf * 1024U], pNz2Nd);
             }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID3);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID3);
             const uint32_t outOff = (srcStart * numVHeads + hv) * GDN_HO_DIM;
-            AscendC::DataCopy(outGm[outOff], ubHalfB, AscendC::DataCopyParams(64, 8, 0, 88));
+            AscendC::DataCopy(outGm[outOff], ubHalfB,
+                              AscendC::DataCopyParams(static_cast<uint16_t>(validLen), 8, 0, 88));
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
 
@@ -275,11 +282,24 @@ extern "C" __global__ __aicore__ void gdn_v11_ho_fp16_kernel(
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Add(ubState, ubState, ubStage, GDN_HO_STATE_ELEMS);
             AscendC::PipeBarrier<PIPE_V>();
+            const bool saveCkpt = (ckptChunk != 0U) && ((c + 1U) == ckptChunk) && (ckptStatePtr != nullptr);
+            if (saveCkpt) {
+                for (uint32_t nf = 0; nf < 8; ++nf) {
+                    AscendC::DataCopy(ubStage[nf * 16], ubState[nf * 2048], AscendC::DataCopyParams(128, 2, 0, 14));
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+                AscendC::DataCopy(ckptStateGm[stateBase], ubStage, GDN_HO_STATE_ELEMS);
+            }
             if (c + 1 < numChunks) {
                 AscendC::Cast(ubHalfA, ubState, AscendC::RoundMode::CAST_NONE, GDN_HO_STATE_ELEMS);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
                 AscendC::DataCopy(l1HF16, ubHalfA, GDN_HO_STATE_ELEMS);
+            }
+            if (saveCkpt) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
@@ -295,18 +315,31 @@ extern "C" __global__ __aicore__ void gdn_v11_ho_fp16_kernel(
     }
 }
 
+extern "C" int launch_gdn_v11_ho_ckpt(
+    void* stream, void* q, void* k, void* w, void* u, void* g, void* init,
+    void* seq, void* map, void* out, void* last, void* ckptState,
+    uint32_t rows, uint32_t nseq, uint32_t chunks, uint32_t ckptChunk,
+    uint32_t kh, uint32_t vh, uint32_t hasInit, uint32_t fp32,
+    uint32_t emit, float scale) {
+    if (!q || !k || !w || !u || !g || !init || !out || !last || nseq != 1 ||
+        !rows || rows > 4096 || chunks != (rows + 63U) / 64U ||
+        ckptChunk > chunks || (ckptChunk != 0U && !ckptState) ||
+        kh != 4 || vh != 12 || hasInit != 1 || fp32 != 1 || emit != 1) return -1;
+    gdn_v11_ho_fp16_kernel<<<8, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(q), reinterpret_cast<uint8_t*>(k),
+        reinterpret_cast<uint8_t*>(w), reinterpret_cast<uint8_t*>(u),
+        reinterpret_cast<uint8_t*>(g), reinterpret_cast<uint8_t*>(init),
+        reinterpret_cast<uint8_t*>(out), reinterpret_cast<uint8_t*>(last),
+        reinterpret_cast<uint8_t*>(ckptState), rows, chunks, ckptChunk, scale);
+    return 0;
+}
+
 extern "C" int launch_gdn_v11_ho(
     void* stream, void* q, void* k, void* w, void* u, void* g, void* init,
     void* seq, void* map, void* out, void* last, uint32_t rows, uint32_t nseq,
     uint32_t chunks, uint32_t kh, uint32_t vh, uint32_t hasInit, uint32_t fp32,
     uint32_t emit, float scale) {
-    if (!q || !k || !w || !u || !g || !init || !out || !last || nseq != 1 ||
-        (rows != 2048 && rows != 1792) || chunks != rows / 64 || kh != 4 || vh != 12 ||
-        hasInit != 1 || fp32 != 1 || emit != 1) return -1;
-    gdn_v11_ho_fp16_kernel<<<8, nullptr, stream>>>(
-        reinterpret_cast<uint8_t*>(q), reinterpret_cast<uint8_t*>(k),
-        reinterpret_cast<uint8_t*>(w), reinterpret_cast<uint8_t*>(u),
-        reinterpret_cast<uint8_t*>(g), reinterpret_cast<uint8_t*>(init),
-        reinterpret_cast<uint8_t*>(out), reinterpret_cast<uint8_t*>(last), chunks, scale);
-    return 0;
+    return launch_gdn_v11_ho_ckpt(
+        stream, q, k, w, u, g, init, seq, map, out, last, nullptr,
+        rows, nseq, chunks, 0U, kh, vh, hasInit, fp32, emit, scale);
 }

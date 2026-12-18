@@ -19,14 +19,21 @@ def _load(kind):
     if kind == 'CONV_NZ':
         fn = lib.launch_gdn_v11_conv_nz
         fn.argtypes = [p] * 7 + [u] * 4
+        fn.restype = ct.c_int
+        ex = getattr(lib, 'launch_gdn_v11_conv_nz_ex', None)
+        if ex is not None:
+            ex.argtypes = [p] * 7 + [u] * 6 + [p]
+            ex.restype = ct.c_int
+        logger.warning('[V11-GDN-NZ] %s loaded %s (ex=%d)', kind, path, int(ex is not None))
+        return npu, fn, ex
     elif kind == 'GDN_NORM':
         fn = lib.launch_gdn_v11_norm
         fn.argtypes = [p] * 6 + [u, u, ct.c_float, u, u]
+        fn.restype = ct.c_int
+        logger.warning('[V11-GDN-NZ] %s loaded %s', kind, path)
+        return npu, fn, None
     else:
         raise ValueError(kind)
-    fn.restype = ct.c_int
-    logger.warning('[V11-GDN-NZ] %s loaded %s', kind, path)
-    return npu, fn
 
 
 def _check(torch, npu, x, ref, shape, dtype, nz=False):
@@ -37,10 +44,11 @@ def _check(torch, npu, x, ref, shape, dtype, nz=False):
         raise ValueError(f'invalid GDN tensor: expected {shape} {dtype} packed={nz}')
 
 
-def _guard(torch, x):
-    if (x.device.type != 'npu' or x.shape[0] not in (1792, 2048) or x.device.index != torch.npu.current_device()
+def _guard(torch, x, *, align: int = 64):
+    if (x.device.type != 'npu' or not (align <= x.shape[0] <= 2048 and x.shape[0] % align == 0)
+            or x.device.index != torch.npu.current_device()
             or torch.npu.is_current_stream_capturing() or torch.compiler.is_compiling()):
-        raise ValueError('v11 GDN requires eager, uncaptured large half-steps')
+        raise ValueError(f'v11 GDN requires eager, uncaptured {align}-aligned half-steps <=2048')
 
 
 def quant(torch, core, z, norm_weight, eps, act, *, nz=True):
@@ -48,8 +56,8 @@ def quant(torch, core, z, norm_weight, eps, act, *, nz=True):
 
     z is an ND view [M,12,128] or the **whole** NZ [M,4096] QKVZ.
     """
-    _guard(torch, core)
-    npu, fn = _load('GDN_NORM')
+    _guard(torch, core, align=64)
+    npu, fn, _ = _load('GDN_NORM')
     m = core.shape[0]
     _check(torch, npu, core, core, (m, 12, 128), torch.float16)
     # Same rounding as the v5 binding if the loaded norm parameter is FP32.
@@ -70,19 +78,23 @@ def quant(torch, core, z, norm_weight, eps, act, *, nz=True):
          else torch.empty((m, 1536), **opts))
     _check(torch, npu, q, core, (m, 1536), torch.int8, nz)
     s = torch.empty(m, dtype=torch.float32, device=core.device)
-    rc = fn(torch.npu.current_stream().npu_stream, core.data_ptr(), z.data_ptr(), norm_weight.data_ptr(),
+    rc = fn(int(torch.npu.current_stream().npu_stream), core.data_ptr(), z.data_ptr(), norm_weight.data_ptr(),
             q.data_ptr(), s.data_ptr(), m, pitch, eps, act, int(nz))
     if rc:
         raise RuntimeError(f'v11 GDN norm returned {rc}')
     return q, s
 
 
-def conv(torch, qkvz, w, state, idx, warm):
-    """v10-shaped views; caller has checked single-prefill metadata and state slot."""
-    _guard(torch, qkvz)
-    npu, fn = _load('CONV_NZ')
-    m = qkvz.shape[0]
-    _check(torch, npu, qkvz, qkvz, (m, 4096), torch.float16, True)
+def conv(torch, qkvz, w, state, idx, warm, *, true_rows: int | None = None,
+         ckpt_row: int = 0, ckpt_slot=None):
+    """v10-shaped views; advances conv strictly by true_rows (never reading NZ padding)."""
+    _guard(torch, qkvz, align=64)
+    npu, fn, ex = _load('CONV_NZ')
+    nz_rows = qkvz.shape[0]
+    m = nz_rows if true_rows is None else int(true_rows)
+    if not (32 <= m <= nz_rows):
+        raise ValueError(f'invalid true_rows={m} for nz_rows={nz_rows}')
+    _check(torch, npu, qkvz, qkvz, (nz_rows, 4096), torch.float16, True)
     _check(torch, npu, w, qkvz, (4, 2560), torch.float16)
     if state.ndim != 3 or state.shape[0] < 1 or state.shape[1] < 3:
         raise ValueError('expected 3+ conv history rows')
@@ -90,9 +102,22 @@ def conv(torch, qkvz, w, state, idx, warm):
     _check(torch, npu, state, qkvz, (slots, hist, 2560), torch.float16)
     _check(torch, npu, idx, qkvz, (1,), torch.int32)
     _check(torch, npu, warm, qkvz, (1,), torch.bool)
+    if ckpt_row:
+        if ckpt_row < 3 or ckpt_row > m or ckpt_slot is None:
+            raise ValueError(f'invalid conv ckpt_row={ckpt_row} for true_rows={m}')
+        _check(torch, npu, ckpt_slot, qkvz, (1,), torch.int32)
     out = torch.empty(m * 2560, device=qkvz.device, dtype=torch.float16)
-    rc = fn(torch.npu.current_stream().npu_stream, qkvz.data_ptr(), w.data_ptr(), state.data_ptr(),
-            idx.data_ptr(), warm.data_ptr(), out.data_ptr(), m, 4096, slots, hist)
+    stream = int(torch.npu.current_stream().npu_stream)
+    if m != nz_rows or ckpt_row:
+        if ex is None:
+            raise RuntimeError('v11_conv_nz DSO missing launch_gdn_v11_conv_nz_ex for padded/ckpt conv')
+        rc = ex(stream, qkvz.data_ptr(), w.data_ptr(), state.data_ptr(),
+                idx.data_ptr(), warm.data_ptr(), out.data_ptr(),
+                m, nz_rows, 4096, slots, hist, ckpt_row,
+                ckpt_slot.data_ptr() if ckpt_slot is not None else 0)
+    else:
+        rc = fn(stream, qkvz.data_ptr(), w.data_ptr(), state.data_ptr(),
+                idx.data_ptr(), warm.data_ptr(), out.data_ptr(), m, 4096, slots, hist)
     if rc:
         raise RuntimeError(f'v11 GDN conv NZ returned {rc}')
     size = m * 512

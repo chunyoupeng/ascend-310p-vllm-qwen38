@@ -135,7 +135,7 @@ extern "C" __global__ __aicore__ void gdn_v11_solve_fp16_kernel(
 }
 
 extern "C" int launch_gdn_v11_solve(void* stream, void* kk, void* g, void* a, uint32_t n) {
-    if (!kk || !g || !a || (n != 384 && n != 336)) return -1;
+    if (!kk || !g || !a || !n || n > 4096) return -1;
     gdn_v11_solve_fp16_kernel<<<8, nullptr, stream>>>(
         reinterpret_cast<uint8_t*>(kk), reinterpret_cast<uint8_t*>(g),
         reinterpret_cast<uint8_t*>(a), n);

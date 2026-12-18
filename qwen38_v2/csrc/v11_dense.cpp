@@ -279,7 +279,7 @@ extern "C" __global__ __aicore__ void v11_dense_swiglu(
 }
 
 static bool v11_rows(uint32_t rows) {
-    return rows == 2048 || rows == 1792 || rows == 4096 || rows == 3584;
+    return rows >= 64 && rows <= 4096 && (rows % 64) == 0;
 }
 
 extern "C" int launch_dense_v11_norm(void *stream, uint8_t *x, uint8_t *r, uint8_t *w,
