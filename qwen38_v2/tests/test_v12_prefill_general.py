@@ -775,6 +775,126 @@ class TestSchedulerTailMerge(unittest.TestCase):
         sched3.update_from_output(pref_req, out3)
         self.assertEqual(pref_req.num_in_flight_tokens, 0)
 
+    def test_v7_scheduler_skips_tail_merge_when_mm_encoder_input_overlaps_tail(self):
+        """Prevent Encoder cache miss when multimodal image tokens fall inside merged <=511 tail."""
+        import runpy
+        from pathlib import Path
+
+        patches_dir = Path(__file__).resolve().parents[1] / 'patches'
+
+        class FakeMMBase:
+            def __init__(self, pre_computed, scheduled):
+                self.max_num_scheduled_tokens = 4096
+                self.max_num_active_reqs = 16
+                self.num_waiting_for_streaming_input = 0
+                self.running = []
+                self.waiting = []
+                self.requests = {}
+                self.cache_config = NS(mamba_block_size=512)
+                self.kv_cache_manager = NS(allocate_slots=Mock(return_value=([501], [70])))
+                self._pre = pre_computed
+                self._sched = scheduled
+
+            def schedule(self, throttle_prefills=False):
+                req = self.running[0]
+                req.num_computed_tokens = self._pre + self._sched
+                cached = NS(
+                    req_ids=[req.request_id],
+                    new_block_ids=[([500], [69])],
+                    num_computed_tokens=[self._pre],
+                )
+                return NS(
+                    num_scheduled_tokens={req.request_id: self._sched},
+                    total_num_scheduled_tokens=self._sched,
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=cached,
+                )
+
+        with patch.dict(sys.modules, {
+            'long_prefill_scheduler': NS(LongPrefillScheduler=FakeMMBase),
+            'vllm.v1.core.sched.output': NS(SchedulerOutput=object),
+            'v12_mid_chunk_ckpt': mid_ckpt,
+        }):
+            ns = runpy.run_path(str(patches_dir / 'v7_long_prefill.py'))
+            SchedCls = ns['LongPrefillScheduler']
+
+        # Repro of 2026-12-18 crash: pre=34816, scheduled=512 (aligned=35328), prompt=35742 (tail=414).
+        # Case 1: new image starts inside tail [35328, 35742) -> MUST NOT merge!
+        s1 = SchedCls(pre_computed=34816, scheduled=512)
+        r1 = NS(
+            request_id='mm_in_tail',
+            num_prompt_tokens=35742,
+            num_computed_tokens=34816,
+            num_output_placeholders=0,
+            has_encoder_inputs=True,
+            mm_features=[
+                NS(mm_position=NS(offset=12000, length=256)),
+                NS(mm_position=NS(offset=35350, length=200)),
+            ],
+        )
+        s1.running = [r1]
+        s1.requests = {r1.request_id: r1}
+        with patch.dict(os.environ, QWEN38_V12_MID_CHUNK_CKPT='1'):
+            out1 = s1.schedule()
+        self.assertEqual(out1.num_scheduled_tokens['mm_in_tail'], 512)
+        self.assertEqual(r1.num_computed_tokens, 35328)
+        s1.kv_cache_manager.allocate_slots.assert_not_called()
+
+        # Case 2: image straddles aligned boundary 35328 -> MUST NOT merge!
+        s2 = SchedCls(pre_computed=34816, scheduled=512)
+        r2 = NS(
+            request_id='mm_straddle',
+            num_prompt_tokens=35742,
+            num_computed_tokens=34816,
+            num_output_placeholders=0,
+            has_encoder_inputs=True,
+            mm_features=[NS(mm_position=NS(offset=35200, length=256))],
+        )
+        s2.running = [r2]
+        s2.requests = {r2.request_id: r2}
+        with patch.dict(os.environ, QWEN38_V12_MID_CHUNK_CKPT='1'):
+            out2 = s2.schedule()
+        self.assertEqual(out2.num_scheduled_tokens['mm_straddle'], 512)
+        s2.kv_cache_manager.allocate_slots.assert_not_called()
+
+        # Case 3: all images strictly before tail_start=35328 -> safe to merge tail=414 -> 926!
+        s3 = SchedCls(pre_computed=34816, scheduled=512)
+        r3 = NS(
+            request_id='mm_before_tail',
+            num_prompt_tokens=35742,
+            num_computed_tokens=34816,
+            num_output_placeholders=0,
+            has_encoder_inputs=True,
+            mm_features=[
+                NS(mm_position=NS(offset=12000, length=256)),
+                NS(mm_position=NS(offset=35072, length=256)),  # ends at exact 35328
+            ],
+        )
+        s3.running = [r3]
+        s3.requests = {r3.request_id: r3}
+        with patch.dict(os.environ, QWEN38_V12_MID_CHUNK_CKPT='1'):
+            out3 = s3.schedule()
+        self.assertEqual(out3.num_scheduled_tokens['mm_before_tail'], 926)
+        self.assertEqual(r3.num_computed_tokens, 35742)
+        s3.kv_cache_manager.allocate_slots.assert_called_once_with(r3, 414)
+
+        # Case 4: has_encoder_inputs=True but mm_features missing -> fail-safe skip merge!
+        s4 = SchedCls(pre_computed=34816, scheduled=512)
+        r4 = NS(
+            request_id='mm_unknown',
+            num_prompt_tokens=35742,
+            num_computed_tokens=34816,
+            num_output_placeholders=0,
+            has_encoder_inputs=True,
+            mm_features=None,
+        )
+        s4.running = [r4]
+        s4.requests = {r4.request_id: r4}
+        with patch.dict(os.environ, QWEN38_V12_MID_CHUNK_CKPT='1'):
+            out4 = s4.schedule()
+        self.assertEqual(out4.num_scheduled_tokens['mm_unknown'], 512)
+        s4.kv_cache_manager.allocate_slots.assert_not_called()
+
 
 class TestGeneralizedEdgesSchedule(unittest.TestCase):
     def test_asymmetric_incremental_rows_schedule(self):

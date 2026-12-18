@@ -112,6 +112,44 @@ def _resolve_pre_computed(
     return None
 
 
+def _tail_overlaps_encoder_inputs(
+    scheduler,
+    req,
+    tail_start: int,
+    tail_end: int,
+) -> bool:
+    """Return True if extending the scheduled step to ``tail_end`` can touch any MM encoder input.
+
+    ``super().schedule()`` only ran ``_try_schedule_encoder_inputs`` for
+    ``[pre_computed, tail_start)``. Merging a trailing ``<=511`` tail into the
+    same step without scheduling/pinning encoder inputs whose placeholder tokens
+    overlap ``[tail_start, tail_end + num_prefill_lookahead)`` causes
+    ``EncoderRunner.gather_mm_embeddings`` to raise ``Encoder cache miss``.
+    """
+    if not getattr(req, "has_encoder_inputs", False):
+        return False
+    if getattr(scheduler, "is_encoder_decoder", False):
+        return True
+    mm_features = getattr(req, "mm_features", None)
+    if mm_features is None:
+        return True
+    lookahead = max(0, int(getattr(scheduler, "num_prefill_lookahead", 0) or 0))
+    window_end = tail_end + lookahead
+    for feat in mm_features:
+        pos = getattr(feat, "mm_position", None)
+        if pos is None:
+            return True
+        offset = getattr(pos, "offset", None)
+        length = getattr(pos, "length", None)
+        if offset is None or length is None:
+            return True
+        start_pos = int(offset)
+        end_pos = start_pos + int(length)
+        if start_pos < window_end and end_pos > tail_start:
+            return True
+    return False
+
+
 def _try_merge_tail_into_output(
     scheduler,
     req,
@@ -255,7 +293,16 @@ class LongPrefillScheduler(V5Scheduler):
                         if merge_plan is not None:
                             merged_tokens, ckpt_offset = merge_plan
                             tail = merged_tokens - scheduled
-                            if scheduled == ckpt_offset and tail > 0:
+                            if (
+                                scheduled == ckpt_offset
+                                and tail > 0
+                                and not _tail_overlaps_encoder_inputs(
+                                    self,
+                                    req,
+                                    pre_computed + scheduled,
+                                    pre_computed + scheduled + tail,
+                                )
+                            ):
                                 _try_merge_tail_into_output(
                                     self,
                                     req,
