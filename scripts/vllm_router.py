@@ -85,6 +85,17 @@ _WAITING_METRIC_RE = re.compile(
     r"^vllm:num_requests_waiting(?:\{[^}]*\})?\s+([0-9]+(?:\.[0-9]+)?)",
     re.MULTILINE,
 )
+_MODEL_FIELD_RE = re.compile(rb'"model"\s*:\s*"([^"\\]{1,200})"')
+
+
+def _model_aliases(model_id: str) -> Set[str]:
+    clean = model_id.strip()
+    if not clean:
+        return set()
+    aliases = {clean}
+    if "/" in clean:
+        aliases.add(clean.rsplit("/", 1)[-1])
+    return aliases
 
 
 @dataclass
@@ -102,6 +113,17 @@ class Backend:
     failed_requests: int = 0
     last_error: str = ""
     last_check_ts: float = field(default_factory=time.time)
+    models: Set[str] = field(default_factory=set)
+    model_entries: List[dict] = field(default_factory=list)
+
+    def serves_model(self, model_name: Optional[str]) -> bool:
+        if not model_name or not self.models:
+            return False
+        wanted = _model_aliases(model_name)
+        for m in self.models:
+            if wanted & _model_aliases(m):
+                return True
+        return False
 
     @property
     def effective_max_active(self) -> int:
@@ -397,16 +419,70 @@ def _resolve_warmed_set(prefix_key: Optional[str]) -> Set[str]:
     return set(raw)
 
 
-def select_backend(routing_key: Optional[str], exclude: set, prefix_key: Optional[str] = None) -> Tuple[Backend, str]:
-    global RR_COUNTER
-    candidates = [b for b in BACKENDS if b.healthy and b.name not in exclude]
-    if not candidates:
-        candidates = [b for b in BACKENDS if b.name not in exclude] or list(BACKENDS)
+def extract_request_model(body_bytes: bytes) -> Optional[str]:
+    if not body_bytes:
+        return None
+    # Fast path for small JSON bodies or top-level model field near start/end.
+    if len(body_bytes) <= 65536:
+        try:
+            data = json.loads(body_bytes)
+            if isinstance(data, dict) and isinstance(data.get("model"), str):
+                val = data["model"].strip()
+                if val:
+                    return val
+        except (ValueError, RecursionError):
+            pass
+    for chunk in (body_bytes[:4096], body_bytes[-4096:]):
+        m = _MODEL_FIELD_RE.search(chunk)
+        if m:
+            try:
+                val = m.group(1).decode("utf-8", "ignore").strip()
+                if val:
+                    return val
+            except Exception:
+                pass
+    try:
+        data = json.loads(body_bytes)
+        if isinstance(data, dict) and isinstance(data.get("model"), str):
+            val = data["model"].strip()
+            if val:
+                return val
+    except (ValueError, RecursionError):
+        pass
+    return None
 
-    if routing_key:
+
+def _backends_for_model(req_model: Optional[str]) -> List[Backend]:
+    if not req_model:
+        return list(BACKENDS)
+    matched = [b for b in BACKENDS if b.serves_model(req_model)]
+    return matched if matched else list(BACKENDS)
+
+
+def _is_heterogeneous_cluster() -> bool:
+    model_sets = {frozenset(b.models) for b in BACKENDS if b.models}
+    return len(model_sets) > 1
+
+
+def select_backend(
+    routing_key: Optional[str],
+    exclude: set,
+    prefix_key: Optional[str] = None,
+    req_model: Optional[str] = None,
+) -> Tuple[Backend, str]:
+    global RR_COUNTER
+    pool = _backends_for_model(req_model)
+    pool_names = {b.name for b in pool}
+    candidates = [b for b in pool if b.healthy and b.name not in exclude]
+    if not candidates:
+        candidates = [b for b in pool if b.name not in exclude] or list(pool)
+
+    effective_key = f"{req_model}|{routing_key}" if (routing_key and req_model and _is_heterogeneous_cluster()) else routing_key
+
+    if effective_key:
         overflowed = False
-        cached_name = SESSION_STORE.get(routing_key)
-        if cached_name and cached_name not in exclude:
+        cached_name = SESSION_STORE.get(effective_key)
+        if cached_name and cached_name in pool_names and cached_name not in exclude:
             cached_backend = BACKEND_BY_NAME.get(cached_name)
             if cached_backend and cached_backend.healthy:
                 has_idle_peer = any(
@@ -432,7 +508,7 @@ def select_backend(routing_key: Optional[str], exclude: set, prefix_key: Optiona
                         return cached_backend, "hit"
                     overflowed = True
 
-        warmed = _resolve_warmed_set(prefix_key)
+        warmed = _resolve_warmed_set(prefix_key) & pool_names
         warmed_candidates = [b for b in candidates if b.name in warmed]
         all_warmed_busy = bool(warmed_candidates) and all(
             b.active_requests >= 1 or b.waiting_requests > 0 or b.is_full
@@ -444,8 +520,8 @@ def select_backend(routing_key: Optional[str], exclude: set, prefix_key: Optiona
         )
         expand_idle = all_warmed_busy and has_idle_cold
 
-        n = len(BACKENDS)
-        order = {BACKENDS[(RR_COUNTER + i) % n].name: i for i in range(n)}
+        n = len(pool)
+        order = {pool[(RR_COUNTER + i) % n].name: i for i in range(n)}
         RR_COUNTER = (RR_COUNTER + 1) % n
         if expand_idle:
             chosen = min(
@@ -458,7 +534,7 @@ def select_backend(routing_key: Optional[str], exclude: set, prefix_key: Optiona
                 ),
             )
         else:
-            warmed_ring = [b for b in BACKENDS if b.name in warmed]
+            warmed_ring = [b for b in pool if b.name in warmed]
             if prefix_key and len(warmed_ring) > 1 and hasattr(PREFIX_STORE, "next_rr"):
                 w_idx = PREFIX_STORE.next_rr(prefix_key) % len(warmed_ring)
                 w_order = {warmed_ring[(w_idx + i) % len(warmed_ring)].name: i for i in range(len(warmed_ring))}
@@ -473,35 +549,63 @@ def select_backend(routing_key: Optional[str], exclude: set, prefix_key: Optiona
                     w_order.get(b.name, order[b.name]),
                 ),
             )
-        SESSION_STORE.put(routing_key, chosen.name)
+        SESSION_STORE.put(effective_key, chosen.name)
         if overflowed:
             return chosen, "hit" if (cached_name and chosen.name == cached_name) else "overflow"
         return chosen, "prefix" if chosen.name in warmed else "new"
 
     # No routing key: pick least-loaded backend with round-robin tie-breaking
-    RR_COUNTER = (RR_COUNTER + 1) % len(BACKENDS)
-    n = len(BACKENDS)
-    order = {BACKENDS[(RR_COUNTER + i) % n].name: i for i in range(n)}
+    n = len(pool)
+    RR_COUNTER = (RR_COUNTER + 1) % n
+    order = {pool[(RR_COUNTER + i) % n].name: i for i in range(n)}
     chosen = min(candidates, key=lambda b: (b.is_full, b.load, order[b.name]))
     return chosen, "least-conn"
 
 
+async def refresh_backend_models(session: aiohttp.ClientSession, b: Backend) -> None:
+    try:
+        async with session.get(f"{b.url}/v1/models") as resp:
+            if resp.status != 200:
+                return
+            payload = await resp.json()
+            entries = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(entries, list):
+                names = {
+                    str(item["id"]).strip()
+                    for item in entries
+                    if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+                }
+                if names:
+                    if names != b.models:
+                        logger.info("Backend %s (%s) serves models: %s", b.name, b.url, sorted(names))
+                    b.models = names
+                    b.model_entries = [item for item in entries if isinstance(item, dict) and item.get("id")]
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+
+
 async def health_check_loop(app: web.Application) -> None:
     timeout = aiohttp.ClientTimeout(total=2.0, connect=1.5)
+    tick = 0
     async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
             for b in BACKENDS:
                 try:
+                    was_healthy = b.healthy
                     async with session.get(f"{b.url}/health") as resp:
                         ok = resp.status == 200
-                        if ok and not b.healthy:
+                        if ok and not was_healthy:
                             logger.info("Backend %s (%s) recovered -> HEALTHY", b.name, b.url)
-                        elif not ok and b.healthy:
+                        elif not ok and was_healthy:
                             logger.warning("Backend %s (%s) returned HTTP %d -> UNHEALTHY", b.name, b.url, resp.status)
                         b.healthy = ok
                         b.last_check_ts = time.time()
                         if ok:
                             b.last_error = ""
+                    if ok and (not b.models or not was_healthy or tick % 10 == 0):
+                        await refresh_backend_models(session, b)
                     if ok and b.active_requests > 0 and POLL_BACKEND_METRICS:
                         try:
                             async with session.get(f"{b.url}/metrics") as mresp:
@@ -524,6 +628,7 @@ async def health_check_loop(app: web.Application) -> None:
                     b.waiting_requests = 0
                     b.last_error = str(e)
                     b.last_check_ts = time.time()
+            tick += 1
             await asyncio.sleep(HEALTH_CHECK_INTERVAL)
 
 
@@ -541,6 +646,7 @@ async def handle_router_status(request: web.Request) -> web.Response:
                     "name": b.name,
                     "url": b.url,
                     "healthy": b.healthy,
+                    "models": sorted(b.models),
                     "active_requests": b.active_requests,
                     "active_long": b.active_long,
                     "waiting_requests": b.waiting_requests,
@@ -591,6 +697,25 @@ def is_allowed_proxy_path(path: str) -> bool:
     return any(path.startswith(prefix) and len(path) > len(prefix) for prefix in ALLOWED_PROXY_PREFIXES)
 
 
+async def handle_get_models(request: web.Request) -> Optional[web.Response]:
+    seen: Set[str] = set()
+    merged: List[dict] = []
+    for b in BACKENDS:
+        if not b.healthy or not b.model_entries:
+            continue
+        for item in b.model_entries:
+            mid = item.get("id")
+            if isinstance(mid, str) and mid not in seen:
+                seen.add(mid)
+                merged.append(item)
+    if not merged:
+        return None
+    return web.json_response(
+        {"object": "list", "data": merged},
+        headers={"X-Routed-Backend": "router-aggregated"},
+    )
+
+
 async def handle_proxy(request: web.Request) -> web.StreamResponse:
     path = request.path
     method = request.method.upper()
@@ -602,6 +727,10 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
         return web.json_response({"error": {"message": "Not found", "type": "not_found_error"}}, status=404)
     if path == "/v1/models" and method == "HEAD":
         return await handle_head_models(request)
+    if path == "/v1/models" and method == "GET":
+        agg = await handle_get_models(request)
+        if agg is not None:
+            return agg
     if not is_allowed_proxy_path(path):
         return web.json_response(
             {"error": {"message": f"Not found: {path}", "type": "not_found_error"}},
@@ -609,6 +738,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
         )
 
     body_bytes = await request.read()
+    req_model = extract_request_model(body_bytes) if _is_heterogeneous_cluster() else None
     routing_key, prefix_key = extract_routing_keys(request.headers, body_bytes)
     long_request = (0 < LONG_REQUEST_BYTES <= len(body_bytes)
                     and request.path in ("/v1/chat/completions", "/v1/completions", "/v1/responses"))
@@ -618,11 +748,12 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
     }
 
     client_session: aiohttp.ClientSession = request.app["client_session"]
+    pool_size = len(_backends_for_model(req_model))
     tried = set()
     last_exc: Optional[Exception] = None
 
-    for attempt in range(len(BACKENDS)):
-        backend, affinity = select_backend(routing_key, tried, prefix_key)
+    for attempt in range(pool_size):
+        backend, affinity = select_backend(routing_key, tried, prefix_key, req_model=req_model)
         tried.add(backend.name)
         target_url = f"{backend.url}{request.rel_url}"
 

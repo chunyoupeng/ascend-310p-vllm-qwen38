@@ -47,7 +47,7 @@ def request(port, path, body=None):
             yield response, start, http_s
 
 
-def calibrate(port, target, tokens):
+def calibrate(port, target, tokens, *, model=MODEL, chat_template_kwargs=None):
     rng = random.Random(target)
     sentences = (
         '系统需要按照请求的到达顺序处理任务，等待时间和总延迟分别记录。',
@@ -60,8 +60,9 @@ def calibrate(port, target, tokens):
 
     def tokenize(doc):
         text = '请阅读文档。\n' + doc + '\n读完后只输出英文单词 OK，不要解释。'
-        body = dict(model=MODEL, messages=[dict(role='user', content=text)],
-                    chat_template_kwargs={'enable_thinking': False})
+        kwargs = {'enable_thinking': False} if chat_template_kwargs is None else chat_template_kwargs
+        body = dict(model=model, messages=[dict(role='user', content=text)],
+                    chat_template_kwargs=kwargs)
         with request(port, '/tokenize', body) as (response, _, _):
             result = json.load(response)
         if result.get('max_model_len') and target + tokens > result['max_model_len']:

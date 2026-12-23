@@ -9,6 +9,7 @@
 // SHM_HCCL_V8_LANE_GATHER=1 stripes gather across ranks for PIPE=1, SLOTS=1.
 // Compare with bench_v8_rows.py --slots 1 --lane-gather (same library).
 // SHM_HCCL_V11_LOCAL=1 with both options uses own shard in the DMA buffer.
+// SHM_HCCL_FUSED_TP4=1 fuses publication, pairwise FP32 SUM and gather in V11 local mode.
 // SHM_HCCL_STATS=1 logs exclusive critical-path phases on rank 0, not DMA times.
 // A uses the pipeline, B/C are unchanged. Try SHM_HCCL_V8_TILES=4,8,16,32 or
 // direct-only 10 (1 MiB SUM shards match the first-touch stripes of out_buf).
@@ -173,6 +174,79 @@ static inline void gather_to_pin(uint8_t *dst, const uint8_t *src, size_t n) {
     __asm__ volatile("dmb ishst" ::: "memory");
 }
 
+// Consume 8 half lanes. Round only after the same (0+1)+(2+3) tree as v7.
+static inline float16x8_t sum4_half(const float16_t *a, const float16_t *b,
+                                   const float16_t *c, const float16_t *d) {
+    const auto x = vld1q_f16(a), y = vld1q_f16(b), z = vld1q_f16(c), w = vld1q_f16(d);
+    const auto lo = vaddq_f32(
+        vaddq_f32(vcvt_f32_f16(vget_low_f16(x)), vcvt_f32_f16(vget_low_f16(y))),
+        vaddq_f32(vcvt_f32_f16(vget_low_f16(z)), vcvt_f32_f16(vget_low_f16(w))));
+    const auto hi = vaddq_f32(
+        vaddq_f32(vcvt_high_f32_f16(x), vcvt_high_f32_f16(y)),
+        vaddq_f32(vcvt_high_f32_f16(z), vcvt_high_f32_f16(w)));
+    return vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi));
+}
+
+// V11 local has one shared scratch slot. Keep both inter-rank publications
+// unchanged so a peer can still use the original path or a smaller OMP team.
+// Store our own SUM to the shared shard and pinned H2D buffer from registers;
+// only the three remote shards need gathering after the second publication.
+template<class Lap>
+static void fused_tp4_tile(ShmRegion *reg, int rank, int nt, const uint8_t *input,
+                           uint8_t *output, size_t part, uint64_t seq, Lap &lap) {
+    const float16_t *src[4];
+    for (int r = 0; r < 4; ++r)
+        src[r] = reinterpret_cast<const float16_t *>((r == rank ? input : reg->in_buf[r]) + rank * part);
+    auto *shared = reinterpret_cast<float16_t *>(reg->in_buf[rank] + kPipeBytes);
+    auto *local = reinterpret_cast<float16_t *>(output + rank * part);
+    #pragma omp parallel num_threads(nt)
+    {
+        const size_t tid = omp_get_thread_num(), team = omp_get_num_threads();
+        const size_t stride = ((part + team * 128 - 1) / (team * 128)) * 128;
+        const size_t i = tid * stride;
+        const size_t n = i >= part ? 0 : (part - i < stride ? part - i : stride);
+        if (n) {
+            for (unsigned j = 1; j < 4; ++j) {
+                const size_t at = (rank ^ j) * part + i;
+                memcpy(reg->in_buf[rank] + at, input + at, n);
+            }
+        }
+        #pragma omp barrier
+        #pragma omp master
+        {
+            lap(1);
+            pipe_publish(reg->rank_sync, rank, &RankSync::pipe_input, seq);
+            lap(2);
+        }
+        #pragma omp barrier
+        for (size_t k = i / 2; k < (i + n) / 2; k += 16) {
+            if (k + 128 < (i + n) / 2) {
+                __builtin_prefetch(src[rank ^ 2] + k + 128, 0, 0);
+                __builtin_prefetch(src[rank ^ 3] + k + 128, 0, 0);
+            }
+            const auto x = sum4_half(src[0]+k, src[1]+k, src[2]+k, src[3]+k);
+            const auto y = sum4_half(src[0]+k+8, src[1]+k+8, src[2]+k+8, src[3]+k+8);
+            vst1q_f16(shared + k, x);
+            vst1q_f16(shared + k + 8, y);
+            __asm__ volatile("stnp %q0, %q1, [%2]" :: "w"(x), "w"(y), "r"(local + k) : "memory");
+        }
+        #pragma omp barrier
+        #pragma omp master
+        {
+            lap(3);
+            pipe_publish(reg->rank_sync, rank, &RankSync::pipe_sum, seq);
+            lap(4);
+        }
+        #pragma omp barrier
+        if (n) {
+            for (unsigned j = 0; j < 3; ++j) {
+                const unsigned r = rank ^ (1 + (tid + j) % 3);
+                gather_to_pin(output + r * part + i, reg->in_buf[r] + kPipeBytes + i, n);
+            }
+        }
+    }
+}
+
 static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool callback) {
     const int rank = c->rank;
     const char *threads = getenv("SHM_HCCL_V8_THREADS");
@@ -185,6 +259,8 @@ static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool 
     const unsigned slots = shm_v8_slots(c);
     const bool striped = shm_v8_lane_gather(c);
     const bool bypass = shm_v11_local(c);
+    const char *fuse = getenv("SHM_HCCL_FUSED_TP4");
+    const bool fused = bypass && fuse && !strcmp(fuse, "1");
     // With the Y 16-tile vote, use ~0.85 MiB DMA slices on the two
     // common halves only. All peers have the same bypass vote and size.
     if (bypass && tiles == 16) {
@@ -234,6 +310,17 @@ static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool 
         // finishes all gathers of sum t-1 before SUM t. DMA still uses its
         // original ping-pong buffers, never the recycled shared bytes.
         const size_t scratch = slots ? (t & (slots - 1)) * pitch : off;
+        auto submit = [&]() {
+            lap(5);
+            if (t) pipe_wait(h2d, callback);
+            dma_worker_start(h2d, dst + off, output, bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+            lap(6);
+        };
+        if (fused) {
+            fused_tp4_tile(reg, rank, nt, input, output, part, seq, lap);
+            submit();
+            continue;
+        }
         if (bypass) {
             // Each rank sums only its own shard. Its own contribution can
             // remain in the completed D2H slot through the end of this SUM:
@@ -314,10 +401,7 @@ static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool 
                        part - i < gath_blk ? part - i : gath_blk);
             }
         }
-        lap(5);
-        if (t) pipe_wait(h2d, callback);
-        dma_worker_start(h2d, dst + off, output, bytes, ACL_MEMCPY_HOST_TO_DEVICE);
-        lap(6);
+        submit();
     }
     pipe_wait(h2d, callback);
     lap(6);
@@ -331,6 +415,7 @@ static void pipe_impl(ShmComm *c, void *out, const void *in, size_t total, bool 
                        rank, (unsigned long long)call, total / 10240, slots, (prev - begin) / 1e3,
                        elapsed[0]/1e3, elapsed[1]/1e3, elapsed[2]/1e3, elapsed[3]/1e3,
                        elapsed[4]/1e3, elapsed[5]/1e3, elapsed[6]/1e3, elapsed[7]/1e3, bypass);
+    if (call == 1 && !rank && fused) fprintf(stderr, "[shm_v8] fused TP4 NEON enabled\n");
     if (call == 1 && !rank)
         fprintf(stderr, "[shm_v8] pipeline dispatched, rows=%zu tiles=%u direct=%d requested_threads=%d slots=%u lane_gather=%d local=%d\n",
                 total / 10240, tiles, direct, nt, slots, striped, bypass);

@@ -1,0 +1,187 @@
+{
+  "passed": true,
+  "attempts": [
+    {
+      "layout": "nz",
+      "passed": false,
+      "at": [
+        "validate",
+        1024,
+        "normal"
+      ],
+      "error": "RuntimeError: Current operator npu_swiglu do not support internal format. \n[ERROR] 2026-12-21-14:27:20 (PID:87, Device:0, RankID:-1) ERR00007 PTA feature not supported"
+    },
+    {
+      "layout": "nd",
+      "passed": true,
+      "rows": [
+        {
+          "m": 1024,
+          "calls": 416,
+          "native_ms": 3.65376,
+          "candidate_ms": 3.71534,
+          "abba_saved_ms": [
+            -0.03765,
+            0.00581,
+            -0.06158,
+            0.04701,
+            0.00261
+          ],
+          "formats_ab": [
+            [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ],
+            [
+              29,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          ],
+          "route": "nd"
+        },
+        {
+          "m": 2048,
+          "calls": 208,
+          "native_ms": 9.27688,
+          "candidate_ms": 9.35611,
+          "abba_saved_ms": [
+            -0.07924,
+            -0.05359,
+            -0.01613,
+            -0.32345,
+            -0.0094
+          ],
+          "formats_ab": [
+            [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ],
+            [
+              29,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          ],
+          "route": "nd"
+        },
+        {
+          "m": 1792,
+          "calls": 52,
+          "native_ms": 8.3406,
+          "candidate_ms": 8.34957,
+          "abba_saved_ms": [
+            -0.05166,
+            0.16956,
+            -0.00181,
+            -0.00189,
+            0.07871
+          ],
+          "formats_ab": [
+            [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ],
+            [
+              29,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          ],
+          "route": "nd"
+        },
+        {
+          "m": 4096,
+          "calls": 0,
+          "native_ms": 19.48384,
+          "candidate_ms": 18.60881,
+          "abba_saved_ms": [
+            0.54802,
+            1.28,
+            0.551,
+            0.25984,
+            0.60918
+          ],
+          "formats_ab": [
+            [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ],
+            [
+              29,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          ],
+          "route": "nd"
+        },
+        {
+          "m": 912,
+          "calls": 104,
+          "native_ms": 4.24301,
+          "candidate_ms": 4.24301,
+          "abba_saved_ms": null,
+          "formats_ab": null,
+          "route": "native_only_unaligned"
+        }
+      ],
+      "weighted_ms": {
+        "native": 4324.537,
+        "candidate": 4367.102,
+        "saved": -42.565
+      }
+    }
+  ],
+  "stages": [
+    "input_q",
+    "input_scale",
+    "gate_up",
+    "swiglu",
+    "down_q",
+    "down_scale",
+    "down"
+  ],
+  "seed": 6251,
+  "device": 0,
+  "repeat": 5,
+  "rounds": 5,
+  "warmup": 3,
+  "kernel": "/tmp/tmp.pXWEdQPxGv/libmuse_qbm.so",
+  "scope": "TP4 one rank 20K three/stagger MLP only; hot eager ABBA median x calls; synthetic reused weights/inputs may favor cache; no SHM or TTFT inference"
+}

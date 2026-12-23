@@ -1,0 +1,121 @@
+{
+  "reference": "ljsan1 off W8A8 G5 norm",
+  "candidate": "ljsan2 stagger + rms_fast + overlap_swa W8A8 G5 norm",
+  "context": 172032,
+  "batch_tokens": 4096,
+  "shapes": [
+    1536,
+    2048,
+    3616,
+    4096
+  ],
+  "method": "Prompt teacher forcing, not throughput. Source prompts_muse_parity.jsonl alternating halves repeated 2 or 4 times, extended to aligned /tokenize count with repeated \" data\".",
+  "passed": true,
+  "failures": [],
+  "summary": {
+    "num_prompts": 4,
+    "num_tokens": 11292,
+    "nonfinite_count": 0,
+    "mean_abs_diff": 0,
+    "max_abs_diff": 0,
+    "p95_abs_diff": 0,
+    "p99_abs_diff": 0,
+    "rel_l2": 0,
+    "k1_kl": 0,
+    "k3_kl": 0,
+    "top1_compared": 11292,
+    "top1_exact_rate": 1,
+    "worst_tokens": [
+      {
+        "prompt_id": "a1536",
+        "token_index": 1,
+        "token": "验证",
+        "ref_logp": -15.938358306884766,
+        "cand_logp": -15.938358306884766,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 2,
+        "token": "分",
+        "ref_logp": -6.554558753967285,
+        "cand_logp": -6.554558753967285,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 3,
+        "token": "段",
+        "ref_logp": -3.046492576599121,
+        "cand_logp": -3.046492576599121,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 4,
+        "token": "映射",
+        "ref_logp": -7.721837043762207,
+        "cand_logp": -7.721837043762207,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 5,
+        "token": " ",
+        "ref_logp": -5.241962432861328,
+        "cand_logp": -5.241962432861328,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 6,
+        "token": "153",
+        "ref_logp": -10.721938133239746,
+        "cand_logp": -10.721938133239746,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 7,
+        "token": "6",
+        "ref_logp": -3.1074273586273193,
+        "cand_logp": -3.1074273586273193,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 8,
+        "token": "\n",
+        "ref_logp": -3.7598206996917725,
+        "cand_logp": -3.7598206996917725,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 9,
+        "token": "样本",
+        "ref_logp": -8.505892753601074,
+        "cand_logp": -8.505892753601074,
+        "abs_diff": 0,
+        "k3_kl": 0
+      },
+      {
+        "prompt_id": "a1536",
+        "token_index": 10,
+        "token": "0",
+        "ref_logp": -7.337968826293945,
+        "cand_logp": -7.337968826293945,
+        "abs_diff": 0,
+        "k3_kl": 0
+      }
+    ]
+  }
+}

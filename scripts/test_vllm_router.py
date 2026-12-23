@@ -225,6 +225,37 @@ class SharedPrefixTest(unittest.TestCase):
         client.request.assert_not_called()
         self.assertEqual(self.a.total_requests + self.b.total_requests, 0)
 
+    def test_heterogeneous_model_routing_and_models_aggregation(self):
+        q1 = router.Backend("ljsan1", "http://q1", models={"Qwen/Qwen3.8-27B", "Qwen3.8-27B"},
+                            model_entries=[{"id": "Qwen/Qwen3.8-27B", "object": "model"}, {"id": "Qwen3.8-27B", "object": "model"}])
+        q3 = router.Backend("ljsan3", "http://q3", models={"Qwen/Qwen3.8-27B", "Qwen3.8-27B"},
+                            model_entries=[{"id": "Qwen/Qwen3.8-27B", "object": "model"}, {"id": "Qwen3.8-27B", "object": "model"}])
+        m2 = router.Backend("ljsan2", "http://m2", models={"Muse-Glimmer-1.5-30B", "meta-models/Muse-Glimmer-1.5-30B"},
+                            model_entries=[{"id": "Muse-Glimmer-1.5-30B", "object": "model"}])
+        m4 = router.Backend("ljsan4", "http://m4", models={"Muse-Glimmer-1.5-30B", "meta-models/Muse-Glimmer-1.5-30B"},
+                            model_entries=[{"id": "Muse-Glimmer-1.5-30B", "object": "model"}])
+        with patch.multiple(router, BACKENDS=[q1, q3, m2, m4],
+                            BACKEND_BY_NAME={"ljsan1": q1, "ljsan3": q3, "ljsan2": m2, "ljsan4": m4},
+                            RR_COUNTER=0, SESSION_STORE=router.SessionStore(), PREFIX_STORE=router.PrefixStore()):
+            # Same session switching models must never stick to wrong model backend
+            b_q, _ = router.select_backend("hdr:same", set(), None, req_model="Qwen3.8-27B")
+            self.assertIn(b_q.name, {"ljsan1", "ljsan3"})
+            b_m, _ = router.select_backend("hdr:same", set(), None, req_model="Muse-Glimmer-1.5-30B")
+            self.assertIn(b_m.name, {"ljsan2", "ljsan4"})
+            # Sticky hit stays on same backend for same model
+            b_m2, aff_m2 = router.select_backend("hdr:same", set(), None, req_model="Muse-Glimmer-1.5-30B")
+            self.assertEqual((b_m2.name, aff_m2), (b_m.name, "hit"))
+            # Basename matching works (meta-models/Muse-Glimmer-1.5-30B -> Muse pool)
+            b_alias, _ = router.select_backend("hdr:new", set(), None, req_model="meta-models/Muse-Glimmer-1.5-30B")
+            self.assertIn(b_alias.name, {"ljsan2", "ljsan4"})
+            # Aggregated /v1/models lists both Qwen and Muse deduplicated
+            req = SimpleNamespace(read=AsyncMock(), headers={}, method="GET", path="/v1/models",
+                                  rel_url="/v1/models", app={"client_session": MagicMock()})
+            resp = asyncio.run(router.handle_proxy(req))
+            self.assertEqual(resp.status, 200)
+            ids = [x["id"] for x in json.loads(resp.text)["data"]]
+            self.assertEqual(ids, ["Qwen/Qwen3.8-27B", "Qwen3.8-27B", "Muse-Glimmer-1.5-30B"])
+
 
 if __name__ == "__main__":
     unittest.main()

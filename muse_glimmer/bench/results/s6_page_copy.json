@@ -1,0 +1,202 @@
+{
+  "device": "npu:0",
+  "seed": 6021,
+  "passed": true,
+  "cases": [
+    {
+      "page": 128,
+      "start": 5632,
+      "count": 2048,
+      "wire_bytes": 1048576,
+      "copies": [
+        32,
+        32
+      ],
+      "plan_us": 114.27,
+      "d2h_ms": 7.4117,
+      "h2d_ms": 7.4263,
+      "serial_ms": 14.8544,
+      "p95_ms": 14.971,
+      "under_5ms": false
+    },
+    {
+      "page": 128,
+      "start": 7680,
+      "count": 6656,
+      "wire_bytes": 3407872,
+      "copies": [
+        100,
+        100
+      ],
+      "plan_us": 252.6,
+      "d2h_ms": 22.677,
+      "h2d_ms": 22.6845,
+      "serial_ms": 45.553,
+      "p95_ms": 45.8839,
+      "under_5ms": false
+    },
+    {
+      "page": 128,
+      "start": 0,
+      "count": 7680,
+      "wire_bytes": 3932160,
+      "copies": [
+        120,
+        118
+      ],
+      "plan_us": 237.93,
+      "d2h_ms": 27.2525,
+      "h2d_ms": 26.7111,
+      "serial_ms": 54.1184,
+      "p95_ms": 54.3522,
+      "under_5ms": false
+    },
+    {
+      "page": 128,
+      "start": 0,
+      "count": 14336,
+      "wire_bytes": 7340032,
+      "copies": [
+        224,
+        224
+      ],
+      "plan_us": 373.94,
+      "d2h_ms": 51.0773,
+      "h2d_ms": 50.91,
+      "serial_ms": 102.0173,
+      "p95_ms": 103.178,
+      "under_5ms": false
+    },
+    {
+      "page": 128,
+      "start": 12291,
+      "count": 2048,
+      "wire_bytes": 1048576,
+      "copies": [
+        62,
+        62
+      ],
+      "plan_us": 186.85,
+      "d2h_ms": 7.6757,
+      "h2d_ms": 7.6667,
+      "serial_ms": 15.3856,
+      "p95_ms": 15.6345,
+      "under_5ms": false
+    },
+    {
+      "page": 128,
+      "start": 125,
+      "count": 5,
+      "wire_bytes": 2560,
+      "copies": [
+        32,
+        32
+      ],
+      "plan_us": 85.59,
+      "d2h_ms": 0.9415,
+      "h2d_ms": 0.9296,
+      "serial_ms": 1.869,
+      "p95_ms": 2.0087,
+      "under_5ms": true
+    },
+    {
+      "page": 64,
+      "start": 5632,
+      "count": 2048,
+      "wire_bytes": 1048576,
+      "copies": [
+        64,
+        64
+      ],
+      "plan_us": 143.25,
+      "d2h_ms": 14.5976,
+      "h2d_ms": 14.6974,
+      "serial_ms": 29.2964,
+      "p95_ms": 29.4147,
+      "under_5ms": false
+    },
+    {
+      "page": 64,
+      "start": 7680,
+      "count": 6656,
+      "wire_bytes": 3407872,
+      "copies": [
+        206,
+        206
+      ],
+      "plan_us": 392.51,
+      "d2h_ms": 46.9035,
+      "h2d_ms": 47.2339,
+      "serial_ms": 94.1084,
+      "p95_ms": 95.7514,
+      "under_5ms": false
+    },
+    {
+      "page": 64,
+      "start": 0,
+      "count": 7680,
+      "wire_bytes": 3932160,
+      "copies": [
+        240,
+        240
+      ],
+      "plan_us": 381.51,
+      "d2h_ms": 54.5085,
+      "h2d_ms": 54.3745,
+      "serial_ms": 108.8125,
+      "p95_ms": 109.9417,
+      "under_5ms": false
+    },
+    {
+      "page": 64,
+      "start": 0,
+      "count": 14336,
+      "wire_bytes": 7340032,
+      "copies": [
+        446,
+        446
+      ],
+      "plan_us": 716.44,
+      "d2h_ms": 101.6895,
+      "h2d_ms": 102.1162,
+      "serial_ms": 204.0449,
+      "p95_ms": 204.4679,
+      "under_5ms": false
+    },
+    {
+      "page": 64,
+      "start": 12291,
+      "count": 2048,
+      "wire_bytes": 1048576,
+      "copies": [
+        94,
+        92
+      ],
+      "plan_us": 218.69,
+      "d2h_ms": 14.808,
+      "h2d_ms": 14.4129,
+      "serial_ms": 29.344,
+      "p95_ms": 29.6733,
+      "under_5ms": false
+    },
+    {
+      "page": 64,
+      "start": 61,
+      "count": 5,
+      "wire_bytes": 2560,
+      "copies": [
+        32,
+        32
+      ],
+      "plan_us": 88.18,
+      "d2h_ms": 0.9293,
+      "h2d_ms": 0.9341,
+      "serial_ms": 1.8681,
+      "p95_ms": 1.9741,
+      "under_5ms": true
+    }
+  ],
+  "repeat": 21,
+  "warmup": 3,
+  "storage": "NZ29"
+}

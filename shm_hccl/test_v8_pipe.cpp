@@ -234,6 +234,9 @@ int main() {
     setenv("SHM_HCCL_V11_LOCAL", "1", 1);
     for (unsigned tiles : {4, 16, 32}) test(tiles, On, false, 1, true, 512);
     test(16, Retry, false, 1, true);
+    // Also exercise the opt-in kernel in the standard CPU test invocation.
+    setenv("SHM_HCCL_FUSED_TP4", "1", 1);
+    test(16, On, false, 1, true, 512);
     if (failures != 24) abort();
     puts("PASS TP4 512..4096 pinned + direct, scratch slots 0/1/2, lane gather, local + kick: 4/8/10/16/20/24/32 tiles, FP32 SUM, in-place, retry, votes, mixed fallbacks");
 }

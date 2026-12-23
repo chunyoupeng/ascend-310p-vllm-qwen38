@@ -1,0 +1,85 @@
+{
+  "benchmark": "GPQA Diamond",
+  "timestamp": "2026-12-11T14:10:52.988552+00:00",
+  "model": "Qwen/Qwen3.8-27B",
+  "endpoints": [
+    "http://192.168.1.13:8000",
+    "http://192.168.1.14:8000",
+    "http://192.168.1.15:8000",
+    "http://192.168.1.16:8000"
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "max_tokens": 65536,
+    "enable_thinking": true,
+    "reasoning_effort": "default(xhigh)",
+    "seed": 42
+  },
+  "total": 198,
+  "correct": 169,
+  "errors": 0,
+  "accuracy_pct": 85.35,
+  "wilson_95ci_pct": [
+    79.76,
+    89.6
+  ],
+  "official_reference_pct": 89.2,
+  "delta_vs_official_pct": -3.85,
+  "stopped_only": {
+    "correct": 169,
+    "total": 193,
+    "accuracy_pct": 87.56
+  },
+  "by_domain": {
+    "Biology": {
+      "correct": 12,
+      "total": 19,
+      "accuracy_pct": 63.16
+    },
+    "Chemistry": {
+      "correct": 78,
+      "total": 93,
+      "accuracy_pct": 83.87
+    },
+    "Physics": {
+      "correct": 79,
+      "total": 86,
+      "accuracy_pct": 91.86
+    }
+  },
+  "finish_reasons": {
+    "stop": 193,
+    "length": 5
+  },
+  "extract_rules": {
+    "answer_colon": 186,
+    "reasoning_answer_colon": 2,
+    "empty": 9,
+    "reasoning_last_line_letter": 1
+  },
+  "endpoint_distribution": {
+    "http://192.168.1.13:8000": 38,
+    "http://192.168.1.14:8000": 68,
+    "http://192.168.1.15:8000": 34,
+    "http://192.168.1.16:8000": 58
+  },
+  "tokens": {
+    "total_prompt_tokens": 61974,
+    "total_completion_tokens": 2192824,
+    "mean_completion_tokens": 11074.9,
+    "median_completion_tokens": 6380.0,
+    "p95_completion_tokens": 42745.4,
+    "max_completion_tokens": 65536
+  },
+  "performance": {
+    "wall_time_s": 3719.5,
+    "aggregate_decode_tps": 589.54,
+    "mean_request_latency_s": 489.07,
+    "median_request_latency_s": 271.62
+  }
+}

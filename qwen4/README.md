@@ -1,77 +1,57 @@
-# Qwen4-35B-A3B on Ascend 310P3 (4x Atlas 300I Pro, TP=4)
+# Qwen4-35B-A3B (`qwen4_exp`) on Ascend 310P3 (4× Atlas 300I Pro, TP=4)
 
-完整的 `Qwen/Qwen4-35B-A3B`（`Qwen4MoeForConditionalGeneration` / `qwen4_exp` 混合架构）在 4 张昇腾 310P3（Kunpeng-920 ARM64，无硬件 BF16、无 FP8、无 Triton、无 PCIe P2P）上的量化、算子移植、`FULL_DECODE_ONLY` ACLGraph、原生 `MTP` 投机解码与全维度防乱码验证套件。
+Production Sprint v4 ALL-IN inference stack for **`Qwen/Qwen4-35B-A3B`** (`Qwen4MoeForConditionalGeneration` / `qwen4_exp`: 30 GDN + 10 QSA + 256-expert top-8 MoE + Hyper-Connections + 20.5B 3-gram PLE + MTP=3) on **4× Ascend 310P3** (Kunpeng-920 ARM64, no hardware BF16/FP8/Triton/PCIe P2P) running `quay.io/ascend/vllm-ascend:v0.34.0rc1-310p` (CANN `9.3.0`).
 
-## 目录结构
+## Verified Sprint v4 ALL-IN Benchmarks (4× 310P3, 128K Context, `T=0.6`)
 
-- `infra/`
-  - `pull_image_310p.sh`：拉取并校验 `quay.io/ascend/vllm-ascend:v0.34.0rc1-310p` 镜像。
-  - `fast_dl_qwen4.py`：断点续传拉取 `Qwen/Qwen4-35B-A3B-FP8` 源权重。
-  - `quantize_qwen4_w8a8.py`：离线转换为 310P3 专用选择性 `W8A8_DYNAMIC` 权重（路由与 MTP 专家 INT8 对称逐通道 `W8A8_DYNAMIC`，稠密/视觉/GDN/QSA/HC 保持 FP16，128 分片 20.5B `PLE` 词表保持 FP16 主机内存卸载）。
-- `patches/`
-  - `sitecustomize.py` / `register_qwen4_310p.py`：对 `multiprocessing.spawn` 安全的 `sys.meta_path` 延迟补丁加载器（含 GDN 连续状态分配、QSA 多视图块清零、Triton 桩替换）。
-  - `shm_hccl_v034_patch.py`：适配 `v0.34.0rc1` `NPUCommunicator` 的共享内存 `libshm_hccl_v4.so` 通信补丁。
-  - `hc_310p.py`：4 分支超连接（Hyper-Connection）算子组，采用硬件 `torch_npu.npu_rms_norm`（预缓存 `1 + weight`）与编译期自定义算子透传。
-  - `ple_310p.py`：第 1 层 20.5B 3-gram 主机异步查表（`aclrtLaunchHostFunc` 固定内存 + 纯 NumPy `np.take` `0.021 ms` 零拷贝提取，规避后台回调线程 `InferenceMode` TLS 异常）及一维 DMA `index_select` 短卷积。
-  - `qsa_310p.py`：Qwen 稀疏注意力（QSA）与压缩块索引器，含 **单遍 8,192 压缩块快速选块** 与 **全路径一维 `as_strided + index_select/index_copy_` MTE 硬件 DMA**（10 层总耗时从 `51.8 ms/step` 降至 **`13.7 ms/step`**，MTP 验证从 `61.8 ms/step` 降至 **`19.9 ms/step`**，逐位零误差）。
-  - `qwen4_frontend_310p.py`：`Qwen4Tokenizer`（248K `tiktoken` + 944 个不完整 UTF-8 字节词元缓冲解码）、`Qwen4Renderer`（`TokenizerPool` 参数透传修复）及支持 `<function=...>` / `<invoke name=...>` / 裸 `<function_call>` 的流式与非流式工具调用解析器。
-  - `mtp_qwen4_310p.py`：310P3 原生 `MTP`（`AscendQwen4ExpMTP`）全套补丁，打通目标模型、草稿 `prefill` 与草稿 `per-step decode` 三阶段 `ACLGraph` 重放。
-- `csrc/`
-  - `hc_ascendc_310p.cpp` / `build_hc_310p.sh`：针对 310P3（`dav-m200`，256 KB 片上 UB）编写的 `Hyper-Connection` 片上 UB 融合 Ascend C++ 核函数源码与 `bisheng` 直编 `.so` 脚本（待在家上机编译接入测速）。
-- `scripts/`
-  - `run_qwen4_35b_a3b_310p.sh`：`ljsan2:8004` 标准启动脚本（支持 `ENFORCE_EAGER=1`、`ENFORCE_EAGER=0`、`ENABLE_MTP=1 NUM_SPEC=2/3`）。
-  - `run_qwen4_mtp_ljsan1.sh`：`ljsan1:8005` 独立端口 `MTP` 实验启动脚本。
-  - `smoke_test_qwen4.py`：8 项端到端快速冒烟验收（基础对话、`thinking=False`、流式 TPS、普通与中文生僻字/Emoji 流式及非流式工具调用、3.3K QSA 大海捞针）。
-- `tests/`
-  - `test_hc_ple_310p.py` / `test_qsa_310p.py`：HC/PLE 与 QSA 单算子真卡精度（`cos >= 0.99999`）+ `NPUGraph` 微基准。
-  - `audit_tokenizer_utf8_310p.py`：离线全词表 944 个拆分字节词元 UTF-8 流式边界严苛审计。
-  - `verify_qwen4_quality_and_encoding.py`、`slice1_determinism_multiturn.py`、`slice2_longctx_and_longgen.py`、`slice4_math_code_tools_bench.py`、`bench_mtp_ljsan1.py`：多轮状态、8.2K 长上下文、2,300 词连续长生成、精确数学、Python 代码 `exec`、工具调用与多模态视觉全套质检套件。
+Default production configuration in `scripts/run_qwen4_35b_a3b_310p.sh`: `MAX_MODEL_LEN=131072`, `GPU_MEMORY_UTILIZATION=0.90`, `KV_CACHE_MEMORY=5376M` (`~145K` KV capacity in `~19.2 / 21.5 GB` peak HBM per card), `ENABLE_MTP=1 NUM_SPEC=3`, `ENABLE_PREFIX_CACHING=1`, `libshm_hccl_v7.so`, and all **5 native `dav-m200` Ascend C++ libraries** (`15,841` LOC total).
 
-## 集群节点上已就绪的产物
+| Stage / Workload (`TP=4`) | Sampling | Single-Stream (`B=1`) | Aggregate / Latency | Quality & Parity |
+|---|---|---:|---:|---|
+| Stage 1: Eager baseline (`MTP=0`) | `T=0` | `1.46 tok/s` | `6.0 tok/s` (`B=4`) | 6/6 smoke PASS |
+| Stage 2: `FULL_DECODE_ONLY` ACLGraph | `T=0` | `5.25 -> 7.30 tok/s` | `22.2` (`B=4`) / `39.6` (`B=9`) | Zero `\ufffd`, 8.2K needle 8/8 |
+| **Sprint v4 ALL-IN (1204 MTP)** | **`T=0.6, p=0.95, k=20`** | **`45.37–45.97 tok/s`** (`54.4 ms/step`) | **`106.2–107.3 tok/s`** (`B=4`, `73.4 ms/step`) | Parity with greedy (`45.6 tok/s`); plain `T=0.6`: `44.93 tok/s` |
+| **Sprint v4 + `1207` MTP Refresh** | **`T=0.6, p=0.95, k=20`** | **`41.8–59.4 tok/s`** (`code_py 59.43`, `acc 76.1%`) | **`90.4–107.3 tok/s`** (`B=4`) | 10/10 `bench_mtp_ljsan1.py` PASS; 4-node seed=42 bit-identical `acc=77.1%` (`56.1–60.4 tok/s`) |
+| **Long-Context `B=1` (`32K`) / `B=4` (`9.3K`)** | `T=0.6` | **`39.8–46.6 tok/s`** (`32K`) | **`99.47 tok/s`** (`9.3K B=4`) | 4/4 needle hits, zero CoW cross-request contamination |
+| **Cold Prefill (`37K` / `74K`)** | — | `983 / 963 pf tok/s` | **`37.60 s`** (`-13.6%`) / **`76.64 s`** (`-15.7%`) | `QWEN4_PREFILL_QSA_CUBE4=1` + `GDN_FWD_ASCENDC=1` |
+| **Warm Multi-Turn Prefix Cache (`8K / 32K / 110.5K`)** | — | — | **`0.80 s` (`11.0×`) / `1.48 s` (`22.8×`) / `2.28 s` (`87.9×`)** | `110.5K` `200.4 s -> 2.28 s` at `99.6%` hit (`PR #24705` CoW fix) |
 
-- 镜像：`quay.io/ascend/vllm-ascend:v0.34.0rc1-310p`（`ljsan2` 与 `ljsan1` 均已拉取）
-- 转换后权重：`/home/models/Qwen4-35B-A3B-w8a8`（`80.89 GB`，33 分片，`ljsan2` 与 `ljsan1` 均已就绪；每卡显存占用约 `16.0 GiB / 21.5 GiB`，主机内存占用约 `76~80 GiB / 250 GiB`）
-- 共享内存通信库：`/home/models/shm_hccl/libshm_hccl_v4.so`
-- 补丁挂载路径：`/home/models/qwen4_work/`
+## Five Native Ascend C++ Libraries (`qwen4/csrc/`, 15,841 LOC)
 
-## 快速启动与验证命令
+Built via `bash qwen4/csrc/build_all_310p.sh` (`bisheng -xcce --cce-aicore-arch=dav-m200`):
 
-同步本地最新 `qwen4/` 到 `ljsan2:/home/models/qwen4_work/`（禁传 macOS `._*` 文件）：
+- **`qsa_ascendc_310p.cpp` (4,742 LOC)**: UB-resident QSA Sparse Attention, Cube grouped-K compressed block indexer (`QWEN4_QSA_IDX_GROUPED_K=1`), fused QSA metadata/RoPE, single-node ACLGraph dispatch.
+- **`prefill_ascendc_310p.cpp` (4,731 LOC)**: Prefill QSA Cube4 (`QWEN4_PREFILL_QSA_CUBE4=1`), 8-core `ReLU + sum + RpSort16/MrgSort4` Top-512 indexer, GDN `wy_prep`, 4×16×16 FP32 `solve_tril`, and fused GDN FwdHO.
+- **`hc_ascendc_310p.cpp` (2,636 LOC)**: Single-launch UB-resident Hyper-Connection fusion (`hc_combine_norm`, `hc_gate_mix`, `hc_silu`) with FP32 accumulation, MTE2/MTE3 double buffering, and W8A8 input fusion (`QWEN4_HC_W8A8_FUSE=1`).
+- **`moe_gdn_ascendc_310p.cpp` (2,620 LOC)**: Fused MoE top-8 routing + counting sort + scatter + cumsum, hybrid shared-expert Cube/overlap (`QWEN4_MOE_SHARED_CUBE=1`, `QWEN4_MOE_SHARED_OVERLAP=1`), GDN post-conv/gated-RMSNorm, and PLE gating.
+- **`sampling_ascendc_310p.cpp` (1,112 LOC)**: Zero-D2H-sync TP-sharded non-greedy sampling (`T=0.6, top_p=0.95, top_k=20`) + exact Leviathan probabilistic MTP rejection + async MTP step-0 input update (`<= 1.4e-7` parity).
 
-```bash
-COPYFILE_DISABLE=1 tar -C qwen4 -czf - csrc infra patches scripts tests README.md | \
-  ssh ljsan 'ssh -p 9221 hw@192.168.1.14 "mkdir -p /home/models/qwen4_work && tar -C /home/models/qwen4_work -xzf -"'
-```
+## Directory Structure
 
-在 `ljsan2:8004` 启动 `FULL_DECODE_ONLY` ACLGraph + `MTP=2`（包含最新 `29657fc` 单步减 `38~42ms` 的 `qsa_310p.py`）：
+- `infra/`: `pull_image_310p.sh`, `fast_dl_qwen4.py`, `quantize_qwen4_w8a8.py` (selective `W8A8_DYNAMIC` for routed/MTP experts + online W8A8 for `shared_expert,gdn,qsa`, keeping `in_proj_ba`, HC, vision, KV, and 20.5B host-offloaded PLE in FP16; `80.89 GB` across 33 shards).
+- `patches/`: `sitecustomize.py` / `register_qwen4_310p.py`, `shm_hccl_v034_patch.py`, `hc_310p.py`, `ple_310p.py` (`aclrtLaunchHostFunc` + `np.take` `21 us` host PLE lookup), `qsa_310p.py`, `mtp_qwen4_310p.py` (3-stage ACLGraph + Async MTP), `sharded_sampling_310p.py`, `prefix_cache_310p.py`, `runtime_opt_310p.py`, `qwen4_frontend_310p.py` (944-token UTF-8 streaming buffer + tool-call parser).
+- `scripts/`: `run_qwen4_35b_a3b_310p.sh` (Sprint v4 default launcher), `deploy_and_verify_310p.sh`, `rolling_update_model_shards.sh` (zero-loss MTP shard refresh), `smoke_test_qwen4.py`, `tunnel_qwen4_local.sh`.
+- `tests/`: Unit & numerical parity suites (`test_qsa_310p.py`, `test_moe_gdn_310p.py`, `test_hc_w8a8_fuse_310p.py`, `test_async_mtp_sampling_310p.py`, `test_gdn_prefill_fwd_310p.py`), UTF-8 tokenizer audit (`audit_tokenizer_utf8_310p.py`), and E2E quality/long-context suites (`verify_qwen4_quality_and_encoding.py`, `slice1..4`, `bench_long_ctx_128k_310p.py`, `bench_prefix_cache_310p.py`, `bench_mtp_ljsan1.py`).
+
+## Verified 310P3 Redlines & Upstream Bugs Fixed
+
+1. **NEVER INT8-quantize GDN 16-ch `in_proj_ba` (`QWEN4_GDN_MERGE_BA=0`)**: Merging/quantizing `in_proj_ba` into `in_proj_qkvz` passes 64-step synthetic cosine (`0.999985`) yet shifts real 4-card Chinese tool-call token-0 logprobs by **`+2.71 nats`** (`-3.781 -> -1.075`), triggering spurious refusal hallucinations. Keep `in_proj_ba` in FP16.
+2. **`RejectionSampler310V2` 0% MTP acceptance at `T > 0` (`v0.34.0rc1-310p`)**: `_prepare_token_inputs_cpu` zeroes `input_ids_cpu` every step while writing draft IDs only to NPU, causing `0.0%` random-sampling MTP acceptance; additionally `NPU_TOP_K_TOP_P` was omitted from 310P `hardware_profile.py` (`+14.1 ms/step` PyTorch sort). Fixed in `patches/sharded_sampling_310p.py` + `csrc/sampling_ascendc_310p.cpp`.
+3. **Prefix Caching CoW slab dedup & Mamba align-mode bugs (`vllm-ascend#24705`)**: `_copy_kv_cache_blocks_310p` deduplicated on `data_ptr()` without `storage_offset()`, skipping CoW on shared-slab QSA layers and corrupting cyclic swaps; `NPUWorker310` also ignored `--kv-cache-memory-bytes`. Fixed in `patches/prefix_cache_310p.py`.
+4. **`profile_run` uninitialized `torch.empty` NaN (`RmsNorm retCode=0x26`)**: Under online W8A8 + ViT warmup, skipped dummy-run outputs inherit FP16 NaN bit patterns from recycled allocator pages and crash `eagle_head` `RmsNorm`. Fixed in `patches/runtime_opt_310p.py` by zeroing dummy hidden states and registering an opaque `PrivateUse1` W8A8 custom op.
+5. **310P3 hardware traps**: Sub-32B contiguous `.copy_()` overwrites up to 31 trailing bytes; GDN vendor ops ignore `as_strided` `stride(0)`; `aclrtLaunchHostFunc` callbacks lack `InferenceMode` TLS; 2D fancy indexing falls back to AICPU (~10× slower than 1D `as_strided + index_select`). See `../skills/ascend-310p-opt/` for the full reference cards.
+
+## Quick Build & Launch
 
 ```bash
-# 换算子后建议先清理旧的 torch_compile 缓存以重新编译新图
-ssh ljsan 'ssh -p 9221 hw@192.168.1.14 "rm -rf /home/models/.vllm_cache/torch_compile_cache && ENFORCE_EAGER=0 ENABLE_MTP=1 NUM_SPEC=2 PORT=8004 bash /home/models/qwen4_work/scripts/run_qwen4_35b_a3b_310p.sh"'
+# 1. Build all 5 dav-m200 Ascend C++ libraries inside the v0.34.0rc1-310p container
+bash qwen4/csrc/build_all_310p.sh
 
-# 跑 8 项冒烟与 MTP 综合测速验收
-ssh ljsan 'ssh -p 9221 hw@192.168.1.14 "python3 /home/models/qwen4_work/scripts/smoke_test_qwen4.py --base-url http://127.0.0.1:8004 && python3 /home/models/qwen4_work/tests/bench_mtp_ljsan1.py --base-url http://127.0.0.1:8004/v1"'
+# 2. Launch Sprint v4 ALL-IN (128K context, Prefix Caching, Async MTP=3) on isolated port
+ENFORCE_EAGER=0 ENABLE_MTP=1 NUM_SPEC=3 PORT=18004 \
+  bash qwen4/scripts/run_qwen4_35b_a3b_310p.sh
+
+# 3. Verify smoke + production T=0.6 MTP acceptance & throughput
+python3 qwen4/scripts/smoke_test_qwen4.py --base-url http://127.0.0.1:18004
+python3 qwen4/tests/bench_mtp_ljsan1.py --base-url http://127.0.0.1:18004/v1
 ```
-
-## 已验证性能与质量基线
-
-| 阶段 | 模式 | 单路 `B=1` 速度 | 并发总吞吐 | 质量与编码结论 |
-|---|---|---|---|---|
-| Stage 1 | `ENFORCE_EAGER=1` (`MTP=0`) | `1.46 tok/s` | `6.0 tok/s` (`B=4`) | 6/6 冒烟通过，3.3K 捞针准确 |
-| Stage 2 (初版) | `FULL_DECODE_ONLY` ACLGraph | `5.25 tok/s` | `21~31.5 tok/s` | 4 大切片零 `\ufffd`、8.2K 捞针 8/8、2300 词零复读 |
-| Stage 2 (首轮融合) | ACLGraph + HC/PLE/QSA 融合 | `7.18~7.3 tok/s` | `22.2 tok/s` (`B=4`) / `39.6 tok/s` (`B=9`) | **8/8 冒烟 + 17/17 切片 4 + 维度 A/C/G 全绿** |
-| Stage 3 (MTP 初测) | ACLGraph + `MTP=2 / MTP=3`（合入 `29657fc` 前） | `11.1~14.1 tok/s` | `28.5~34.3 tok/s` (`B=4`) | 接受均长 `2.37~3.07`，流式/非流式工具调用与代码实跑全过 |
-| **待重启实测** | **合入 `qsa_310p` `29657fc`（QSA 3.8x 提速，单步减 `38~42ms`）** | **预计显著跃升** | **预计显著跃升** | `test_qsa_310p.py` 8/8 真卡逐位 `0.0` 误差已验过 |
-
-## 已排雷的昇腾 310P3 关键陷阱
-
-1. **连续子切片 `.copy_()` 32 字节向上取整越界覆写**：`torch_npu` 对 `byte_len % 32 != 0` 的连续子切片执行 `aclrtMemcpyAsync` 时会向上取整到 32B，静默踩坏切片末尾最多 31 字节相邻显存；窄切片统一改用 32B 对齐缓冲或 `index_copy_` / `index_put_`。
-2. **GDN 算子忽略 `as_strided` 共享缓存池 `stride(0)`**：`npu_causal_conv1d_310` 与 `npu_recurrent_gated_delta_rule_310` 在混合 `r1/r2` 非连续视图上忽略第 0 维步长导致第 2 步起吐乱码；在 `register_qwen4_310p.py` 中为 30 层 GDN 分配独立连续状态张量（约 `1.74 GiB`）彻底根治。
-3. **`aclrtLaunchHostFunc` 后台 C++ 回调线程无 `InferenceMode` TLS**：捕获期创建的固定内存张量带 `inference` 标记，重放回调线程原地 `.copy_()` 会抛异常；改在 `torch.inference_mode(False)` 下分配缓冲并用纯 NumPy `np.take(..., out=...)` 直写内存视图（`21 µs`）。
-4. **二维花式索引 `tensor[a, b]` 退化 `aclnnIndex`（AICPU）**：310P3 上多维张量索引比一维 `as_strided + index_select(0, flat_idx)`（走 AI Core MTE 硬件 DMA `GatherV2`）慢近一个数量级；已在 `qsa_310p.py`（`29657fc`）和 `ple_310p.py`（`9b4db09`）中全面替换。
-
-## 在家继续推进的下一步（Next Steps）
-
-1. **立即重启兑现 `29657fc` + `9b4db09` + `5bc8282` 组合收益**：把当前 `qwen4/` 同步到 `ljsan2:/home/models/qwen4_work/`，清掉 `/home/models/.vllm_cache/torch_compile_cache` 后以 `ENABLE_MTP=1 NUM_SPEC=2`（及 `NUM_SPEC=3`）重启 `ljsan2:8004`，实测减去 `~40 ms/step` QSA 耗时后的全新单路与并发 TPS。
-2. **编译并接入 `qwen4/csrc/hc_ascendc_310p.cpp`（`dav-m200` 片上 UB 融合 C++ 核）**：在 `v0.34.0rc1-310p` 容器内执行 `bash /home/models/qwen4_work/csrc/build_hc_310p.sh` 生成 `libhc_ascendc_310p.so`，用 `test_hc_ple_310p.py` 对拍 `cos >= 0.99999` 与 `NPUGraph` 100 次重放后挂入 `hc_310p.py`，将每步 80 次超连接的多轮显存读写压成单核片上 `256 KB` UB 一次直通。
-3. **`QSA` 投机验证跨词元共享 Gather 与 Ascend C++ 融合**：`MTP=2/3` 验证阶段同一请求的 `q_len=3..4` 个词元共享同一份分页索引表与前序 KV，可在 `qsa_310p.py`（或 `qwen4/csrc/` C++ 算子）中按请求只做一次 `8,192` 压缩块索引读取并共享 KV 块，把 `MTP` 验证开销再砍一半。

@@ -1,0 +1,181 @@
+{
+  "host": "ljsan3",
+  "device": "4x Ascend 310P3",
+  "date_utc": "2026-12-21",
+  "library_sha256": "89ae088a21ae1e15fb257ae7ad644dbf952a1512234d56629ba56a56687dbea7",
+  "benchmark": "muse_glimmer/tests/bench_muse_comm.py --compare-fused",
+  "notes": [
+    "FP16 [rows,6656], pairwise FP32 SUM, 16 tiles, lane gather, local bypass, one slot. Six alternating paired rounds per size, 5 calls per timed sample.",
+    "All ranks passed bitwise SUM, output guard and dispatch checks. Microbench only; no end-to-end throughput claim."
+  ],
+  "results": [
+    {
+      "threads": 10,
+      "rows": 512,
+      "fused": false,
+      "median_us": 1210.76,
+      "samples_us": [
+        1200.25,
+        1216.22,
+        1205.3,
+        1242.13,
+        1193.6,
+        1260.61
+      ]
+    },
+    {
+      "threads": 10,
+      "rows": 512,
+      "fused": true,
+      "median_us": 1175.94,
+      "samples_us": [
+        1236.53,
+        1148.63,
+        1303.79,
+        1151.24,
+        1196.44,
+        1155.44
+      ]
+    },
+    {
+      "threads": 10,
+      "rows": 2048,
+      "fused": false,
+      "median_us": 4185.48,
+      "samples_us": [
+        4183.66,
+        4280.04,
+        4174.95,
+        4187.29,
+        4212.22,
+        4171.38
+      ]
+    },
+    {
+      "threads": 10,
+      "rows": 2048,
+      "fused": true,
+      "median_us": 4139.15,
+      "samples_us": [
+        4143.37,
+        4112.63,
+        4160.98,
+        4144.89,
+        4134.92,
+        4123.7
+      ]
+    },
+    {
+      "threads": 10,
+      "rows": 4096,
+      "fused": false,
+      "median_us": 8199.6,
+      "samples_us": [
+        8164.96,
+        8234.23,
+        8139.87,
+        8076.67,
+        8278.74,
+        9397.82
+      ]
+    },
+    {
+      "threads": 10,
+      "rows": 4096,
+      "fused": true,
+      "median_us": 8249.76,
+      "samples_us": [
+        8236.1,
+        8412.03,
+        8137.48,
+        8187.93,
+        9777.96,
+        8263.43
+      ]
+    },
+    {
+      "threads": 8,
+      "rows": 512,
+      "fused": false,
+      "median_us": 1159.26,
+      "samples_us": [
+        1237.16,
+        1160.85,
+        1131.51,
+        1157.67,
+        1146.26,
+        1166.64
+      ]
+    },
+    {
+      "threads": 8,
+      "rows": 512,
+      "fused": true,
+      "median_us": 1140.91,
+      "samples_us": [
+        1189.97,
+        1129.34,
+        1152.48,
+        1108.08,
+        1154.83,
+        1108.6
+      ]
+    },
+    {
+      "threads": 8,
+      "rows": 2048,
+      "fused": false,
+      "median_us": 4287.61,
+      "samples_us": [
+        4395.13,
+        4334.41,
+        4324.34,
+        4250.89,
+        4227.83,
+        4190.56
+      ]
+    },
+    {
+      "threads": 8,
+      "rows": 2048,
+      "fused": true,
+      "median_us": 4358.89,
+      "samples_us": [
+        4350.12,
+        4367.65,
+        4324.95,
+        4862.48,
+        4213.37,
+        4423.4
+      ]
+    },
+    {
+      "threads": 8,
+      "rows": 4096,
+      "fused": false,
+      "median_us": 8262.59,
+      "samples_us": [
+        8234.46,
+        8279.22,
+        8265.45,
+        8243.46,
+        8259.72,
+        8527.25
+      ]
+    },
+    {
+      "threads": 8,
+      "rows": 4096,
+      "fused": true,
+      "median_us": 8359.76,
+      "samples_us": [
+        8352.14,
+        8337.77,
+        8357.67,
+        8361.86,
+        8379.23,
+        8407.06
+      ]
+    }
+  ]
+}

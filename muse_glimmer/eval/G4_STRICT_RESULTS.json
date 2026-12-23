@@ -1,0 +1,121 @@
+{
+  "note": "One run each: teacher-forced prompt scores and generated-answer smoke tests. Code format, not algorithm execution. STEM smoke cancelled, GPQA Diamond not evaluated.",
+  "model": "Muse-Glimmer-1.5-30B",
+  "mode": "TP4 W8A8 + FP16 ViT-G/14, G4 full-decode ACLGraph, Vector=decode, max_len=32768, chunk=2048",
+  "commits": {
+    "arch": "876b678",
+    "kernel": "2d5cd9d",
+    "mm": "f4cd229",
+    "evaluator": "d8ec246",
+    "low_evaluator": "d172232"
+  },
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "max_tokens": 2048,
+    "tool_max_tokens": 384
+  },
+  "reference_sha256": "02e8bddf530d8876c9b962290c50134c48ae907776004ff51e97fffb8e9771f6",
+  "raw_artifact_sha256": {
+    "cand.jsonl": "f7c9aa580b994a9b49389b076afb4728752e21d1e26819360206ebffb3c04003",
+    "kl.json": "760081b12265bc7191aaadb79e764ca20cd9132dcded1f5aa721a6fdea5b8825",
+    "native.json": "b1a1a7895b39b6a95bce99a38c3747261e569368f0ce790c9d8577e9a55b41db",
+    "suite.json": "4da68aacb757ff0138424165ce33c06852fc73f4d5a304e80b1c17ab2e7a197c",
+    "suite-low.json": "4c2b2917a7d36c24575ec7a76bc8f4bae13f770f4c7c7245b912476a7a5e07c4"
+  },
+  "fp16_to_g4": {
+    "num_prompts": 12,
+    "num_tokens": 1211,
+    "nonfinite_count": 0,
+    "mean_abs_diff": 0.10526083205104665,
+    "max_abs_diff": 2.662745475769043,
+    "p95_abs_diff": 0.4716794490814209,
+    "p99_abs_diff": 0.9357199668884277,
+    "rel_l2": 0.07697723360821251,
+    "k1_kl": -0.005271626366978224,
+    "k3_kl": 0.029803484399121373,
+    "top1_compared": 1211,
+    "top1_exact_rate": 0.9438480594549958
+  },
+  "native_w8_to_g4": {
+    "num_prompts": 12,
+    "num_tokens": 1211,
+    "nonfinite_count": 0,
+    "mean_abs_diff": 0.0,
+    "max_abs_diff": 0.0,
+    "p95_abs_diff": 0.0,
+    "p99_abs_diff": 0.0,
+    "rel_l2": 0.0,
+    "k1_kl": 0.0,
+    "k3_kl": 0.0,
+    "top1_compared": 1211,
+    "top1_exact_rate": 1.0
+  },
+  "suite_template_default_xhigh": {
+    "passed": false,
+    "checks": {
+      "zh_bilingual_code": {
+        "passed": false,
+        "finish_reason": "length",
+        "completion_tokens": 2048,
+        "rep_ratio": 0.0,
+        "has_reasoning": true,
+        "has_content": false
+      },
+      "en_coding": {
+        "passed": false,
+        "finish_reason": "length",
+        "completion_tokens": 2048,
+        "rep_ratio": 0.0,
+        "has_code": false
+      },
+      "tool_calling": {
+        "passed": true,
+        "finish_reason": "tool_calls",
+        "num_tool_calls": 1,
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Beijing\"}"
+          }
+        ],
+        "has_reasoning": true
+      }
+    }
+  },
+  "suite_effort_low": {
+    "passed": true,
+    "checks": {
+      "zh_bilingual_code": {
+        "passed": true,
+        "finish_reason": "stop",
+        "completion_tokens": 1601,
+        "rep_ratio": 0.0,
+        "has_reasoning": true,
+        "has_content": true,
+        "content_chars": 2914
+      },
+      "en_coding": {
+        "passed": true,
+        "finish_reason": "stop",
+        "completion_tokens": 370,
+        "rep_ratio": 0.0,
+        "has_code": true,
+        "content_chars": 1116
+      },
+      "tool_calling": {
+        "passed": true,
+        "finish_reason": "tool_calls",
+        "num_tool_calls": 1,
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Beijing\"}"
+          }
+        ],
+        "has_reasoning": true
+      }
+    }
+  }
+}
