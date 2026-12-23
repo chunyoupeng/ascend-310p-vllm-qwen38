@@ -1,0 +1,16 @@
+[Muse capacity guard] installed
+[Muse capacity step] {"status": "ready", "total": 8192, "done": 0, "phase": "prefill", "temperatures_c": {"0": 62, "96": 62, "32768": 62, "32896": 62}, "waited_s": 0.0}
+[Muse capacity block] {"total": 8192, "start": 0, "end": 4096}
+[Muse capacity step] {"status": "cooling", "total": 8192, "done": 4096, "phase": "prefill", "temperatures_c": {"0": 69, "96": 69, "32768": 69, "32896": 69}, "waited_s": 0.0}
+verified cancel [0]
+[Muse capacity guard] installed
+[Muse capacity step] {"status": "ready", "total": 8192, "done": 0, "phase": "prefill", "temperatures_c": {"0": 62, "96": 62, "32768": 62, "32896": 62}, "waited_s": 0.0}
+[Muse capacity block] {"total": 8192, "start": 0, "end": 4096}
+[Muse capacity step] {"status": "overheat", "total": 8192, "done": 4096, "phase": "prefill", "temperatures_c": {"0": 80, "96": 80, "32768": 80, "32896": 80}, "waited_s": 0.0}
+verified overheat [0]
+[Muse capacity guard] installed
+[Muse capacity step] {"status": "ready", "total": 8192, "done": 0, "phase": "prefill", "temperatures_c": {"0": 62, "96": 62, "32768": 62, "32896": 62}, "waited_s": 0.0}
+[Muse capacity block] {"total": 8192, "start": 0, "end": 4096}
+[Muse capacity step] {"status": "ready", "total": 8192, "done": 4096, "phase": "prefill", "temperatures_c": {"0": 62, "96": 62, "32768": 62, "32896": 62}, "waited_s": 0.0}
+[Muse capacity block] {"total": 8192, "start": 4096, "end": 8192}
+verified complete [0, 4096]

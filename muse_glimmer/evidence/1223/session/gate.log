@@ -1,0 +1,1 @@
+CooldownResult(ready=True, sampled_at='2026-12-23T04:51:34.762515+00:00', temperatures_c={'local': {0: 56.0, 96: 56.0, 32768: 54.0, 32896: 64.0}}, elapsed_s=1.065, polls=1, error=None, max_c_exclusive=68)

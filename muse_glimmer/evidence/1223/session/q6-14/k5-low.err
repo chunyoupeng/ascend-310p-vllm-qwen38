@@ -1,0 +1,18 @@
+Traceback (most recent call last):
+  File "/usr/lib/python3.10/runpy.py", line 196, in _run_module_as_main
+    return _run_code(code, main_globals, None,
+  File "/usr/lib/python3.10/runpy.py", line 86, in _run_code
+    exec(code, run_globals)
+  File "/home/models/muse-r2-session1223/bench/muse_glimmer/s6/session_ab.py", line 88, in <module>
+    main()
+  File "/home/models/muse-r2-session1223/bench/muse_glimmer/s6/session_ab.py", line 58, in main
+    rows = bench.trial(port, root, answer, prompt, 20080, hot_only=True, emit=emit)
+  File "/home/models/muse-r2-session1223/bench/muse_glimmer/bench_session.py", line 143, in trial
+    row = measure(port, body, answer, len(ids), salt=salt, phase='session')
+  File "/home/models/muse-r2-session1223/bench/muse_glimmer/bench_session.py", line 83, in measure
+    gate = wait_until_cool()
+  File "/home/models/muse-r2-session1223/bench/muse_glimmer/cooldown.py", line 130, in wait_until_cool
+    time.sleep(min(interval, deadline - now))
+  File "/home/models/muse-r2-session1223/bench/muse_glimmer/s6/session_ab.py", line 24, in stop
+    raise InterruptedError('session experiment stopped')
+InterruptedError: session experiment stopped

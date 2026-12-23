@@ -1,0 +1,31 @@
+--- a/muse_glimmer/bench/wave_gateway.py
++++ b/muse_glimmer/bench/wave_gateway.py
+@@ -69,7 +69,8 @@
+                 return None
+     finally:
+         conn.close()
+-    rows = split(len(ids), parts)
++    shift = os.getenv('MUSE_WAVE_SHIFT', '')
++    rows = split(len(ids), parts, shift)
+     budget = payload.get('max_completion_tokens', payload.get('max_tokens'))
+     if (not rows or type(budget) is not int or budget <= 0
+             or len(ids) + budget > (tokenized.get('max_model_len') or 0)):
+@@ -77,6 +78,8 @@
+     prompts = tuple(ids[:sum(rows[:i])] for i in range(1, len(rows)))
+     args = dict(muse_wave=secrets.token_hex(16), wave_total=len(ids), wave_tail=rows[-1])
++    if shift:
++        args['wave_shift'] = shift
+     args.update({k: token_digest(p) for k, p in zip(('wave_a', 'wave_ab'), prompts)})
+     if image is not None and not bind_image(image, ids, rows, args):
+         return None
+     return args, prompts
+@@ -103,7 +106,8 @@
+                 request = json.loads(_read(sock, size, deadline))
+                 ids, opts = request['ids'], request['opts']
+                 visual = cfg.vision and isinstance(opts, dict) and 'wave_image' in opts
+-                if not isinstance(opts, dict) or set(opts) != (fields | {'wave_image'} if visual else fields):
++                expected = fields | {'wave_image'} if visual else fields
++                if not isinstance(opts, dict) or set(opts) - {'wave_shift'} != expected:
+                     raise ValueError('invalid control fields')
+                 rows = packet_rows(opts, cfg.rows)
+                 if (len(ids) != sum(rows[:i + 1]) or not all(type(x) is int and x >= 0 for x in ids)

@@ -1,0 +1,99 @@
+{"ready": true, "sampled_at": "2026-12-23T07:01:44.812270+00:00", "temperatures_c": {"local": {"0": 54.0, "96": 54.0, "32768": 52.0, "32896": 59.0}}, "elapsed_s": 1.076, "polls": 1, "error": null, "max_c_exclusive": 68}
+a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86  libcomm_muse.so
+813fb34a6bbea43e87d81b9ba4ba8dc1fb8cac1485a7503d47a7d835bb74f250  /home/models/muse-r2-lab1223/engine/muse_glimmer/csrc/build/shm/shm_hccl_v7.cpp
+88d1085ef3965c8ddda92934a443ad0ad7897f4f92946ce6e65dc596b0b6cb3f  /home/models/muse-r2-lab1223/engine/muse_glimmer/csrc/build/shm/shm_hccl_v8.cpp
+9fef02efcd8b68b9e8c319ba3fe45c9c6e9852c8b0403d2a3b8569025754978f  muse_glimmer/dflash/bench_shm.py
+[W1223 07:01:52.175397301 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[shm_v8] TP4 tiles=8 direct=0 min_rows=512 votes=917512,917512,917512,917512 large_overlap=1
+[shm_hccl_v7] init name=muse_graph_16384_graph-muse-1 ws=4 small_kb=512 pinned_d2h=1 v11_local_small=1 pair_ov=0 large_ov=1(dma_thr=1,h2d_pin=1) fp16_red=0 part=0 part_min=65536 omp=10(min=16384,max=65536) stats=0
+[shm_v8] TP4 tiles=8 direct=0 min_rows=512 votes=917512,917512,917512,917512 large_overlap=1
+[shm_hccl_v7] init name=muse_graph_65536_graph-muse-1 ws=4 small_kb=512 pinned_d2h=1 v11_local_small=1 pair_ov=0 large_ov=1(dma_thr=1,h2d_pin=1) fp16_red=0 part=0 part_min=65536 omp=10(min=65536,max=65536) stats=0
+[W1223 07:01:59.758820059 NPUCachingAllocator.cpp:204] Warning: The current CANN and HDK(driver) versions require processing for 32 padding size, with memory allocation. (function operator())
+{"width": 4, "omp_min": 16384, "round": 0, "warmup": true, "gate": {"ready": true, "sampled_at": "2026-12-23T07:02:32.877734+00:00", "temperatures_c": {"local": {"0": 60.0, "96": 60.0, "32768": 58.0, "32896": 66.0}}, "elapsed_s": 1.133, "polls": 1, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 11.116073, "per_call_us": 106.8853173076923, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 4, "omp_min": 65536, "round": 0, "warmup": true, "gate": {"ready": true, "sampled_at": "2026-12-23T07:02:34.028845+00:00", "temperatures_c": {"local": {"0": 60.0, "96": 60.0, "32768": 58.0, "32896": 66.0}}, "elapsed_s": 1.124, "polls": 1, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 11.486848, "per_call_us": 110.45046153846154, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 4, "omp_min": 65536, "round": 1, "warmup": false, "gate": {"ready": true, "sampled_at": "2026-12-23T07:02:35.349979+00:00", "temperatures_c": {"local": {"0": 60.0, "96": 60.0, "32768": 58.0, "32896": 66.0}}, "elapsed_s": 1.1, "polls": 1, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 11.209404, "per_call_us": 107.78273076923075, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 4, "omp_min": 16384, "round": 1, "warmup": false, "gate": {"ready": true, "sampled_at": "2026-12-23T07:02:36.467456+00:00", "temperatures_c": {"local": {"0": 60.0, "96": 61.0, "32768": 58.0, "32896": 67.0}}, "elapsed_s": 1.109, "polls": 1, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 10.496376, "per_call_us": 100.9266923076923, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 4, "omp_min": 16384, "round": 2, "warmup": false, "gate": {"ready": true, "sampled_at": "2026-12-23T07:02:37.772893+00:00", "temperatures_c": {"local": {"0": 60.0, "96": 61.0, "32768": 58.0, "32896": 67.0}}, "elapsed_s": 1.112, "polls": 1, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 10.437975, "per_call_us": 100.36514423076923, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 4, "omp_min": 65536, "round": 2, "warmup": false, "gate": {"ready": true, "sampled_at": "2026-12-23T07:02:38.901866+00:00", "temperatures_c": {"local": {"0": 60.0, "96": 61.0, "32768": 58.0, "32896": 67.0}}, "elapsed_s": 1.112, "polls": 1, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 11.145144, "per_call_us": 107.16484615384616, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 4, "omp_min": 65536, "round": 3, "warmup": false, "gate": {"ready": true, "sampled_at": "2026-12-23T07:02:40.210855+00:00", "temperatures_c": {"local": {"0": 61.0, "96": 61.0, "32768": 58.0, "32896": 67.0}}, "elapsed_s": 1.098, "polls": 1, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 11.294036, "per_call_us": 108.5965, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 4, "omp_min": 16384, "round": 3, "warmup": false, "gate": {"ready": true, "sampled_at": "2026-12-23T07:02:41.326516+00:00", "temperatures_c": {"local": {"0": 61.0, "96": 61.0, "32768": 59.0, "32896": 67.0}}, "elapsed_s": 1.098, "polls": 1, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 10.488416, "per_call_us": 100.85015384615386, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 4, "median_ms": [10.488416, 11.209404]}
+{"width": 6, "omp_min": 16384, "round": 0, "warmup": true, "gate": {"ready": true, "sampled_at": "2026-12-23T07:03:23.355294+00:00", "temperatures_c": {"local": {"0": 62.0, "96": 61.0, "32768": 60.0, "32896": 67.0}}, "elapsed_s": 31.625, "polls": 6, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 12.241729, "per_call_us": 117.70893269230768, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+{"width": 6, "omp_min": 65536, "round": 0, "warmup": true, "gate": {"ready": true, "sampled_at": "2026-12-23T07:04:43.826378+00:00", "temperatures_c": {"local": {"0": 61.0, "96": 61.0, "32768": 59.0, "32896": 67.0}}, "elapsed_s": 80.465, "polls": 14, "error": null, "max_c_exclusive": 68}, "calls": 104, "tp4_bitwise": true, "guard": true, "graph_ms": 13.201226, "per_call_us": 126.93486538461539, "sha256": "a3b3b6e189f4cbe35071262a497aa1797e93617baebb53d65ee303e503246e86"}
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/lab/muse_glimmer/dflash/bench_shm.py", line 116, in <module>
+    main()
+  File "/lab/muse_glimmer/dflash/bench_shm.py", line 87, in main
+    raise RuntimeError(f'cooldown failed: {gate}')
+RuntimeError: cooldown failed: CooldownResult(ready=False, sampled_at='2026-12-23T07:06:10.686520+00:00', temperatures_c={'local': {0: 60.0, 96: 61.0, 32768: 59.0, 32896: 68.0}}, elapsed_s=90.0, polls=15, error='cooldown timeout', max_c_exclusive=68)
+[ERROR] 2026-12-23-07:06:16 (PID:13, Device:0, RankID:-1) ERR99999 UNKNOWN applicaiton exception
+W1223 07:06:23.498000 9 site-packages/torch/distributed/elastic/multiprocessing/api.py:1010] Sending process 14 closing signal SIGTERM
+W1223 07:06:23.501000 9 site-packages/torch/distributed/elastic/multiprocessing/api.py:1010] Sending process 15 closing signal SIGTERM
+W1223 07:06:23.503000 9 site-packages/torch/distributed/elastic/multiprocessing/api.py:1010] Sending process 16 closing signal SIGTERM
+Exception in thread Thread-1:
+Traceback (most recent call last):
+  File "/usr/local/python3.12.13/lib/python3.12/threading.py", line 1075, in _bootstrap_inner
+    self.run()
+  File "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/tbe/common/repository_manager/utils/multiprocess_util.py", line 73, in run
+/usr/local/python3.12.13/lib/python3.12/multiprocessing/resource_tracker.py:279: UserWarning: resource_tracker: There appear to be 30 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+/usr/local/python3.12.13/lib/python3.12/multiprocessing/resource_tracker.py:279: UserWarning: resource_tracker: There appear to be 30 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+/usr/local/python3.12.13/lib/python3.12/multiprocessing/resource_tracker.py:279: UserWarning: resource_tracker: There appear to be 30 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+E1223 07:06:24.515000 9 site-packages/torch/distributed/elastic/multiprocessing/api.py:984] failed (exitcode: 1) local_rank: 0 (pid: 13) of binary: /usr/local/python3.12.13/bin/python3
+Traceback (most recent call last):
+  File "/usr/local/python3.12.13/bin/torchrun", line 6, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 362, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/distributed/run.py", line 991, in main
+    run(args)
+  File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/distributed/run.py", line 982, in run
+    elastic_launch(
+  File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 170, in __call__
+    return launch_agent(self._config, self._entrypoint, list(args))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 317, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+============================================================
+muse_glimmer.dflash.bench_shm FAILED
+------------------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-23_07:06:24
+  host      : localhost
+  rank      : 1 (local_rank: 1)
+  exitcode  : -15 (pid: 14)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 14
+[2]:
+  time      : 2026-12-23_07:06:24
+  host      : localhost
+  rank      : 2 (local_rank: 2)
+  exitcode  : -15 (pid: 15)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 15
+[3]:
+  time      : 2026-12-23_07:06:24
+  host      : localhost
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 16)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 16
+------------------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-23_07:06:23
+  host      : localhost
+  rank      : 0 (local_rank: 0)
+  exitcode  : 1 (pid: 13)
+  error_file: <N/A>
+  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+============================================================
+[ERROR] 2026-12-23-07:06:24 (PID:9, Device:-1, RankID:-1) ERR99999 UNKNOWN applicaiton exception

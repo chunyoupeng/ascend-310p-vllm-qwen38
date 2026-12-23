@@ -1,0 +1,1293 @@
+{
+  "started_utc": "2026-12-23T07:45:48.314651+00:00",
+  "host": "ljsan2",
+  "port": 18004,
+  "model": "Muse-Glimmer-1.5-30B",
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": 6251
+  },
+  "effort": "low",
+  "max_tokens": 256,
+  "group_a": {
+    "salt": "grpA-ccc97c3b07ea934b1f8b96bb",
+    "expected_codes": "933933,564245,942183",
+    "turns": [
+      {
+        "group": "A",
+        "turn": "turn0_cold_open",
+        "salt": "grpA-ccc97c3b07ea934b1f8b96bb",
+        "label": "A_turn0_cold_open",
+        "start_utc": "2026-12-23T07:45:50.832119+00:00",
+        "end_utc": "2026-12-23T07:45:59.807809+00:00",
+        "offset_s": 0.0,
+        "total_s": 8.975671,
+        "first_sse_s": 8.011685,
+        "first_event_s": 8.090423,
+        "first_content_s": 8.885995,
+        "first_tool_s": null,
+        "last_event_s": 8.974717,
+        "stream_decode_span_s": 0.884295,
+        "stream_decode_tps_excl_first": 81.421,
+        "e2e_output_tps": 8.133,
+        "finish_reason": "stop",
+        "prompt_tokens": 13849,
+        "completion_tokens": 73,
+        "usage_cached_tokens": 0,
+        "usage_created_cache_tokens": 13824,
+        "reasoning_tokens": 55,
+        "usage": {
+          "prompt_tokens": 13849,
+          "total_tokens": 13922,
+          "completion_tokens": 73,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "created_cache_tokens": 13824
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 55
+          }
+        },
+        "event_count": 13,
+        "empty_chunks": 1,
+        "text_len": 20,
+        "metrics_cached_tokens": 0,
+        "metrics_new_tokens": 13849,
+        "prefill_s": 7.93795,
+        "queue_s": 0.000117,
+        "server_ttft_s": 7.991192,
+        "decode_s": 0.975895,
+        "decode_tps": 73.778,
+        "preemptions": 0,
+        "spec": {
+          "drafts": 11,
+          "proposed": 77,
+          "accepted": 61,
+          "accept_rate": 0.7922,
+          "tokens_per_step_est": 6.5455,
+          "per_pos": {
+            "pos_0": 10.0,
+            "pos_1": 9.0,
+            "pos_2": 9.0,
+            "pos_3": 9.0,
+            "pos_4": 9.0,
+            "pos_5": 8.0,
+            "pos_6": 7.0
+          }
+        },
+        "cooldown": {
+          "temps": {
+            "0": 58.0,
+            "96": 61.0,
+            "32768": 58.0,
+            "32896": 66.0
+          },
+          "max_c": 66.0,
+          "polls": 1,
+          "elapsed_s": 1.093,
+          "ts": "2026-12-23T07:45:50.805745+00:00"
+        },
+        "thermal": {
+          "count": 4,
+          "peak_c": 76.0,
+          "peak_per_board": {
+            "0": 64.0,
+            "96": 69.0,
+            "32768": 64.0,
+            "32896": 76.0
+          },
+          "min_c": 58.0,
+          "start_temps": {
+            "0": 59.0,
+            "96": 60.0,
+            "32768": 58.0,
+            "32896": 66.0
+          },
+          "end_temps": {
+            "0": 64.0,
+            "96": 68.0,
+            "32768": 64.0,
+            "32896": 75.0
+          }
+        }
+      },
+      {
+        "group": "A",
+        "turn": "turn1_correction",
+        "salt": "grpA-ccc97c3b07ea934b1f8b96bb",
+        "label": "A_turn1_correction",
+        "start_utc": "2026-12-23T07:47:11.559308+00:00",
+        "end_utc": "2026-12-23T07:47:15.607255+00:00",
+        "offset_s": 0.0,
+        "total_s": 4.047929,
+        "first_sse_s": 0.515877,
+        "first_event_s": 0.593647,
+        "first_content_s": 3.958772,
+        "first_tool_s": null,
+        "last_event_s": 4.047154,
+        "stream_decode_span_s": 3.453507,
+        "stream_decode_tps_excl_first": 40.538,
+        "e2e_output_tps": 34.833,
+        "finish_reason": "stop",
+        "prompt_tokens": 13959,
+        "completion_tokens": 141,
+        "usage_cached_tokens": 13824,
+        "usage_created_cache_tokens": 128,
+        "reasoning_tokens": 123,
+        "usage": {
+          "prompt_tokens": 13959,
+          "total_tokens": 14100,
+          "completion_tokens": 141,
+          "prompt_tokens_details": {
+            "cached_tokens": 13824,
+            "created_cache_tokens": 128
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 123
+          }
+        },
+        "event_count": 42,
+        "empty_chunks": 1,
+        "text_len": 20,
+        "metrics_cached_tokens": 13824,
+        "metrics_new_tokens": 135,
+        "prefill_s": 0.446446,
+        "queue_s": 8.4e-05,
+        "server_ttft_s": 0.501047,
+        "decode_s": 3.543285,
+        "decode_tps": 39.511,
+        "preemptions": 0,
+        "spec": {
+          "drafts": 40,
+          "proposed": 280,
+          "accepted": 100,
+          "accept_rate": 0.3571,
+          "tokens_per_step_est": 3.5,
+          "per_pos": {
+            "pos_0": 30.0,
+            "pos_1": 23.0,
+            "pos_2": 16.0,
+            "pos_3": 13.0,
+            "pos_4": 8.0,
+            "pos_5": 6.0,
+            "pos_6": 4.0
+          }
+        },
+        "cooldown": {
+          "temps": {
+            "0": 58.0,
+            "96": 62.0,
+            "32768": 57.0,
+            "32896": 67.0
+          },
+          "max_c": 67.0,
+          "polls": 18,
+          "elapsed_s": 70.676,
+          "ts": "2026-12-23T07:47:11.534379+00:00"
+        },
+        "thermal": {
+          "count": 2,
+          "peak_c": 70.0,
+          "peak_per_board": {
+            "0": 60.0,
+            "96": 64.0,
+            "32768": 59.0,
+            "32896": 70.0
+          },
+          "min_c": 57.0,
+          "start_temps": {
+            "0": 59.0,
+            "96": 62.0,
+            "32768": 57.0,
+            "32896": 69.0
+          },
+          "end_temps": {
+            "0": 60.0,
+            "96": 64.0,
+            "32768": 59.0,
+            "32896": 70.0
+          }
+        }
+      },
+      {
+        "group": "A",
+        "turn": "turn2_branch",
+        "salt": "grpA-ccc97c3b07ea934b1f8b96bb",
+        "label": "A_turn2_branch",
+        "start_utc": "2026-12-23T07:47:16.674797+00:00",
+        "end_utc": "2026-12-23T07:47:18.573607+00:00",
+        "offset_s": 0.0,
+        "total_s": 1.898788,
+        "first_sse_s": 0.496432,
+        "first_event_s": 0.573895,
+        "first_content_s": 1.809558,
+        "first_tool_s": null,
+        "last_event_s": 1.898076,
+        "stream_decode_span_s": 1.324181,
+        "stream_decode_tps_excl_first": 52.863,
+        "e2e_output_tps": 37.392,
+        "finish_reason": "stop",
+        "prompt_tokens": 13952,
+        "completion_tokens": 71,
+        "usage_cached_tokens": 13824,
+        "usage_created_cache_tokens": 0,
+        "reasoning_tokens": 56,
+        "usage": {
+          "prompt_tokens": 13952,
+          "total_tokens": 14023,
+          "completion_tokens": 71,
+          "prompt_tokens_details": {
+            "cached_tokens": 13824,
+            "created_cache_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 56
+          }
+        },
+        "event_count": 18,
+        "empty_chunks": 1,
+        "text_len": 13,
+        "metrics_cached_tokens": 13824,
+        "metrics_new_tokens": 128,
+        "prefill_s": 0.427538,
+        "queue_s": 5.7e-05,
+        "server_ttft_s": 0.481743,
+        "decode_s": 1.413775,
+        "decode_tps": 49.513,
+        "preemptions": 0,
+        "spec": {
+          "drafts": 16,
+          "proposed": 112,
+          "accepted": 58,
+          "accept_rate": 0.5179,
+          "tokens_per_step_est": 4.625,
+          "per_pos": {
+            "pos_0": 13.0,
+            "pos_1": 12.0,
+            "pos_2": 10.0,
+            "pos_3": 8.0,
+            "pos_4": 7.0,
+            "pos_5": 5.0,
+            "pos_6": 3.0
+          }
+        },
+        "cooldown": {
+          "skipped": true,
+          "max_c": 70.0,
+          "ts": "2026-12-23T07:47:16.651214+00:00"
+        },
+        "thermal": {
+          "count": 1,
+          "peak_c": 70.0,
+          "peak_per_board": {
+            "0": 61.0,
+            "96": 64.0,
+            "32768": 59.0,
+            "32896": 70.0
+          },
+          "min_c": 59.0,
+          "start_temps": {
+            "0": 61.0,
+            "96": 64.0,
+            "32768": 59.0,
+            "32896": 70.0
+          },
+          "end_temps": {
+            "0": 61.0,
+            "96": 64.0,
+            "32768": 59.0,
+            "32896": 70.0
+          }
+        }
+      },
+      {
+        "group": "A",
+        "turn": "turn3_followup",
+        "salt": "grpA-ccc97c3b07ea934b1f8b96bb",
+        "label": "A_turn3_followup",
+        "start_utc": "2026-12-23T07:47:19.654410+00:00",
+        "end_utc": "2026-12-23T07:47:23.758583+00:00",
+        "offset_s": 0.0,
+        "total_s": 4.104139,
+        "first_sse_s": 0.490635,
+        "first_event_s": 0.567409,
+        "first_content_s": 3.836336,
+        "first_tool_s": null,
+        "last_event_s": 4.10337,
+        "stream_decode_span_s": 3.535961,
+        "stream_decode_tps_excl_first": 48.077,
+        "e2e_output_tps": 41.665,
+        "finish_reason": "stop",
+        "prompt_tokens": 14051,
+        "completion_tokens": 171,
+        "usage_cached_tokens": 13952,
+        "usage_created_cache_tokens": 0,
+        "reasoning_tokens": 137,
+        "usage": {
+          "prompt_tokens": 14051,
+          "total_tokens": 14222,
+          "completion_tokens": 171,
+          "prompt_tokens_details": {
+            "cached_tokens": 13952,
+            "created_cache_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 137
+          }
+        },
+        "event_count": 43,
+        "empty_chunks": 1,
+        "text_len": 41,
+        "metrics_cached_tokens": 13952,
+        "metrics_new_tokens": 99,
+        "prefill_s": 0.41948,
+        "queue_s": 6.3e-05,
+        "server_ttft_s": 0.473271,
+        "decode_s": 3.624831,
+        "decode_tps": 46.899,
+        "preemptions": 0,
+        "spec": {
+          "drafts": 41,
+          "proposed": 287,
+          "accepted": 130,
+          "accept_rate": 0.453,
+          "tokens_per_step_est": 4.1707,
+          "per_pos": {
+            "pos_0": 36.0,
+            "pos_1": 25.0,
+            "pos_2": 20.0,
+            "pos_3": 16.0,
+            "pos_4": 15.0,
+            "pos_5": 10.0,
+            "pos_6": 8.0
+          }
+        },
+        "cooldown": {
+          "skipped": true,
+          "max_c": 71.0,
+          "ts": "2026-12-23T07:47:19.626326+00:00"
+        },
+        "thermal": {
+          "count": 2,
+          "peak_c": 73.0,
+          "peak_per_board": {
+            "0": 62.0,
+            "96": 66.0,
+            "32768": 61.0,
+            "32896": 73.0
+          },
+          "min_c": 60.0,
+          "start_temps": {
+            "0": 61.0,
+            "96": 65.0,
+            "32768": 60.0,
+            "32896": 71.0
+          },
+          "end_temps": {
+            "0": 62.0,
+            "96": 66.0,
+            "32768": 61.0,
+            "32896": 73.0
+          }
+        }
+      }
+    ],
+    "window_utc": [
+      "2026-12-23T07:45:50.832119+00:00",
+      "2026-12-23T07:47:23.758583+00:00"
+    ]
+  },
+  "group_b": {
+    "salt": "grpB-c47754ff96f5aca230c1fe4b",
+    "warm": {
+      "group": "B",
+      "case": "warm",
+      "concurrency": 1,
+      "salt": "grpB-c47754ff96f5aca230c1fe4b",
+      "label": "B_warm_prefix",
+      "start_utc": "2026-12-23T07:48:50.747481+00:00",
+      "end_utc": "2026-12-23T07:49:00.651255+00:00",
+      "offset_s": 0.0,
+      "total_s": 9.903755,
+      "first_sse_s": 7.966586,
+      "first_event_s": 8.04833,
+      "first_content_s": 9.548393,
+      "first_tool_s": null,
+      "last_event_s": 9.902829,
+      "stream_decode_span_s": 1.854499,
+      "stream_decode_tps_excl_first": 55.541,
+      "e2e_output_tps": 10.501,
+      "finish_reason": "stop",
+      "prompt_tokens": 13849,
+      "completion_tokens": 104,
+      "usage_cached_tokens": 0,
+      "usage_created_cache_tokens": 13824,
+      "reasoning_tokens": 67,
+      "usage": {
+        "prompt_tokens": 13849,
+        "total_tokens": 13953,
+        "completion_tokens": 104,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "created_cache_tokens": 13824
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 67
+        }
+      },
+      "event_count": 24,
+      "empty_chunks": 1,
+      "text_len": 47,
+      "metrics_cached_tokens": 0,
+      "metrics_new_tokens": 13849,
+      "prefill_s": 7.899069,
+      "decode_s": 1.946425,
+      "preemptions": 0,
+      "spec": {
+        "drafts": 22,
+        "proposed": 154,
+        "accepted": 82,
+        "accept_rate": 0.5325,
+        "tokens_per_step_est": 4.7273,
+        "per_pos": {
+          "pos_0": 20.0,
+          "pos_1": 18.0,
+          "pos_2": 12.0,
+          "pos_3": 8.0,
+          "pos_4": 8.0,
+          "pos_5": 8.0,
+          "pos_6": 8.0
+        }
+      },
+      "cooldown": {
+        "temps": {
+          "0": 58.0,
+          "96": 60.0,
+          "32768": 56.0,
+          "32896": 67.0
+        },
+        "max_c": 67.0,
+        "polls": 22,
+        "elapsed_s": 86.843,
+        "ts": "2026-12-23T07:48:50.719200+00:00"
+      },
+      "thermal": {
+        "count": 3,
+        "peak_c": 77.0,
+        "peak_per_board": {
+          "0": 65.0,
+          "96": 68.0,
+          "32768": 63.0,
+          "32896": 77.0
+        },
+        "min_c": 59.0,
+        "start_temps": {
+          "0": 59.0,
+          "96": 59.0,
+          "32768": 61.0,
+          "32896": 74.0
+        },
+        "end_temps": {
+          "0": 65.0,
+          "96": 68.0,
+          "32768": 63.0,
+          "32896": 77.0
+        }
+      }
+    },
+    "levels": {
+      "B1": {
+        "group": "B",
+        "case": "conc_B1",
+        "concurrency": 1,
+        "salt": "grpB-c47754ff96f5aca230c1fe4b",
+        "wall_start_utc": "2026-12-23T07:50:44.109658+00:00",
+        "wall_end_utc": "2026-12-23T07:50:54.208619+00:00",
+        "wall_s": 10.098961,
+        "sum_prompt_tokens": 13936,
+        "sum_completion_tokens": 256,
+        "agg_output_tps": 25.349,
+        "metrics_cached_tokens_total": 13824,
+        "metrics_new_tokens_total": 112,
+        "prefill_time_sum_s": 0.424575,
+        "decode_time_sum_s": 9.61183,
+        "queue_time_sum_s": 7.5e-05,
+        "preemptions": 0,
+        "spec": {
+          "drafts": 109,
+          "proposed": 763,
+          "accepted": 146,
+          "accept_rate": 0.1913,
+          "tokens_per_step_est": 2.3394,
+          "per_pos": {
+            "pos_0": 63.0,
+            "pos_1": 35.0,
+            "pos_2": 22.0,
+            "pos_3": 11.0,
+            "pos_4": 6.0,
+            "pos_5": 5.0,
+            "pos_6": 4.0
+          }
+        },
+        "cooldown": {
+          "temps": {
+            "0": 57.0,
+            "96": 60.0,
+            "32768": 56.0,
+            "32896": 67.0
+          },
+          "max_c": 67.0,
+          "polls": 26,
+          "elapsed_s": 103.412,
+          "ts": "2026-12-23T07:50:44.081115+00:00"
+        },
+        "thermal": {
+          "count": 4,
+          "peak_c": 71.0,
+          "peak_per_board": {
+            "0": 60.0,
+            "96": 64.0,
+            "32768": 58.0,
+            "32896": 71.0
+          },
+          "min_c": 55.0,
+          "start_temps": {
+            "0": 57.0,
+            "96": 60.0,
+            "32768": 55.0,
+            "32896": 67.0
+          },
+          "end_temps": {
+            "0": 60.0,
+            "96": 64.0,
+            "32768": 58.0,
+            "32896": 71.0
+          }
+        },
+        "requests": [
+          {
+            "label": "B_c1_r0",
+            "start_utc": "2026-12-23T07:50:44.113277+00:00",
+            "end_utc": "2026-12-23T07:50:54.208421+00:00",
+            "offset_s": 0.003639,
+            "total_s": 10.095124,
+            "first_sse_s": 0.49272,
+            "first_event_s": 0.57113,
+            "first_content_s": 6.303017,
+            "first_tool_s": null,
+            "last_event_s": 10.094385,
+            "stream_decode_span_s": 9.523255,
+            "stream_decode_tps_excl_first": 26.777,
+            "e2e_output_tps": 25.359,
+            "finish_reason": "length",
+            "prompt_tokens": 13936,
+            "completion_tokens": 256,
+            "usage_cached_tokens": 13824,
+            "usage_created_cache_tokens": 0,
+            "reasoning_tokens": 160,
+            "usage": {
+              "prompt_tokens": 13936,
+              "total_tokens": 14192,
+              "completion_tokens": 256,
+              "prompt_tokens_details": {
+                "cached_tokens": 13824,
+                "created_cache_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 160
+              }
+            },
+            "event_count": 111,
+            "empty_chunks": 1,
+            "text_preview": "结合甲站（871560）、乙站（532349）、丙站（843083）所共同遵循的记录要求，排队时间是指请求到达系统后，到真正开始被推理引擎处理之前等待的时间，是衡量高并发推理服务可用性与公平性的关键指标。\n\n**一、意义**\n1. 反映系统负载：排队时间持续上升，通常意味着到达速率超过处理能力，服务已进入过",
+            "text_len": 154
+          }
+        ]
+      },
+      "B2": {
+        "group": "B",
+        "case": "conc_B2",
+        "concurrency": 2,
+        "salt": "grpB-c47754ff96f5aca230c1fe4b",
+        "wall_start_utc": "2026-12-23T07:52:25.229090+00:00",
+        "wall_end_utc": "2026-12-23T07:52:48.723583+00:00",
+        "wall_s": 23.494493,
+        "sum_prompt_tokens": 27870,
+        "sum_completion_tokens": 512,
+        "agg_output_tps": 21.792,
+        "metrics_cached_tokens_total": 27648,
+        "metrics_new_tokens_total": 222,
+        "prefill_time_sum_s": 10.621308,
+        "decode_time_sum_s": 34.313132,
+        "queue_time_sum_s": 0.393379,
+        "preemptions": 0,
+        "spec": {
+          "drafts": 228,
+          "proposed": 1596,
+          "accepted": 286,
+          "accept_rate": 0.1792,
+          "tokens_per_step_est": 2.2544,
+          "per_pos": {
+            "pos_0": 125.0,
+            "pos_1": 70.0,
+            "pos_2": 40.0,
+            "pos_3": 24.0,
+            "pos_4": 14.0,
+            "pos_5": 9.0,
+            "pos_6": 4.0
+          }
+        },
+        "cooldown": {
+          "temps": {
+            "0": 57.0,
+            "96": 60.0,
+            "32768": 55.0,
+            "32896": 67.0
+          },
+          "max_c": 67.0,
+          "polls": 23,
+          "elapsed_s": 90.975,
+          "ts": "2026-12-23T07:52:25.201027+00:00"
+        },
+        "thermal": {
+          "count": 10,
+          "peak_c": 75.0,
+          "peak_per_board": {
+            "0": 62.0,
+            "96": 66.0,
+            "32768": 61.0,
+            "32896": 75.0
+          },
+          "min_c": 55.0,
+          "start_temps": {
+            "0": 57.0,
+            "96": 59.0,
+            "32768": 55.0,
+            "32896": 67.0
+          },
+          "end_temps": {
+            "0": 62.0,
+            "96": 66.0,
+            "32768": 61.0,
+            "32896": 75.0
+          }
+        },
+        "requests": [
+          {
+            "label": "B_c2_r0",
+            "start_utc": "2026-12-23T07:52:25.231254+00:00",
+            "end_utc": "2026-12-23T07:52:48.723365+00:00",
+            "offset_s": 0.002189,
+            "total_s": 23.492086,
+            "first_sse_s": 0.493234,
+            "first_event_s": 10.693272,
+            "first_content_s": 14.243096,
+            "first_tool_s": null,
+            "last_event_s": 23.491286,
+            "stream_decode_span_s": 12.798014,
+            "stream_decode_tps_excl_first": 19.925,
+            "e2e_output_tps": 10.897,
+            "finish_reason": "length",
+            "prompt_tokens": 13936,
+            "completion_tokens": 256,
+            "usage_cached_tokens": 13824,
+            "usage_created_cache_tokens": 0,
+            "reasoning_tokens": 90,
+            "usage": {
+              "prompt_tokens": 13936,
+              "total_tokens": 14192,
+              "completion_tokens": 256,
+              "prompt_tokens_details": {
+                "cached_tokens": 13824,
+                "created_cache_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 90
+              }
+            },
+            "event_count": 125,
+            "empty_chunks": 1,
+            "text_preview": "在高并发推理服务中，“排队时间”是指请求到达系统后，到真正开始被模型处理之前，在队列中等待的时间。它不属于模型计算本身的耗时，却直接决定用户感知的首字延迟，是衡量服务容量与调度效率的核心指标之一。\n\n**一、意义**\n1. 反映系统过载程度：排队时间持续升高，说明到达速率超过推理吞吐，服务已饱和。\n2. 影响用户体验：即使模型生成很快，长时间排队也会导致首字延迟变大，用户感觉服务卡顿。\n3. 辅助",
+            "text_len": 260
+          },
+          {
+            "label": "B_c2_r1",
+            "start_utc": "2026-12-23T07:52:25.231013+00:00",
+            "end_utc": "2026-12-23T07:52:47.216717+00:00",
+            "offset_s": 0.001954,
+            "total_s": 21.985672,
+            "first_sse_s": 10.693638,
+            "first_event_s": 10.794819,
+            "first_content_s": 17.365857,
+            "first_tool_s": null,
+            "last_event_s": 21.984905,
+            "stream_decode_span_s": 11.190086,
+            "stream_decode_tps_excl_first": 22.788,
+            "e2e_output_tps": 11.644,
+            "finish_reason": "length",
+            "prompt_tokens": 13934,
+            "completion_tokens": 256,
+            "usage_cached_tokens": 13824,
+            "usage_created_cache_tokens": 0,
+            "reasoning_tokens": 159,
+            "usage": {
+              "prompt_tokens": 13934,
+              "total_tokens": 14190,
+              "completion_tokens": 256,
+              "prompt_tokens_details": {
+                "cached_tokens": 13824,
+                "created_cache_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 159
+              }
+            },
+            "event_count": 107,
+            "empty_chunks": 1,
+            "text_preview": "结合上文资料，甲站（871560）、乙站（532349）、丙站（843083）给出的记录要求相同，均未区分不同站点的上下文长度参数，因此以下分析适用于三站共用的系统设计：\n\n* **对KV显存占用的影响：** KV缓存需为每个历史Token保存Key和Value张量，其显存占用与上下文长度呈近似线性关系：长度越",
+            "text_len": 156
+          }
+        ]
+      },
+      "B4": {
+        "group": "B",
+        "case": "conc_B4",
+        "concurrency": 4,
+        "salt": "grpB-c47754ff96f5aca230c1fe4b",
+        "wall_start_utc": "2026-12-23T07:54:40.370675+00:00",
+        "wall_end_utc": "2026-12-23T07:54:56.665810+00:00",
+        "wall_s": 16.295135,
+        "sum_prompt_tokens": 55740,
+        "sum_completion_tokens": 1024,
+        "agg_output_tps": 62.841,
+        "metrics_cached_tokens_total": 55296,
+        "metrics_new_tokens_total": 444,
+        "prefill_time_sum_s": 3.17491,
+        "decode_time_sum_s": 58.433584,
+        "queue_time_sum_s": 1.121294,
+        "preemptions": 0,
+        "spec": {
+          "drafts": 421,
+          "proposed": 2947,
+          "accepted": 604,
+          "accept_rate": 0.205,
+          "tokens_per_step_est": 2.4347,
+          "per_pos": {
+            "pos_0": 255.0,
+            "pos_1": 154.0,
+            "pos_2": 84.0,
+            "pos_3": 48.0,
+            "pos_4": 33.0,
+            "pos_5": 19.0,
+            "pos_6": 11.0
+          }
+        },
+        "cooldown": {
+          "temps": {
+            "0": 56.0,
+            "96": 59.0,
+            "32768": 55.0,
+            "32896": 67.0
+          },
+          "max_c": 67.0,
+          "polls": 28,
+          "elapsed_s": 111.602,
+          "ts": "2026-12-23T07:54:40.343002+00:00"
+        },
+        "thermal": {
+          "count": 6,
+          "peak_c": 74.0,
+          "peak_per_board": {
+            "0": 61.0,
+            "96": 65.0,
+            "32768": 60.0,
+            "32896": 74.0
+          },
+          "min_c": 56.0,
+          "start_temps": {
+            "0": 57.0,
+            "96": 60.0,
+            "32768": 56.0,
+            "32896": 70.0
+          },
+          "end_temps": {
+            "0": 61.0,
+            "96": 65.0,
+            "32768": 60.0,
+            "32896": 74.0
+          }
+        },
+        "requests": [
+          {
+            "label": "B_c4_r0",
+            "start_utc": "2026-12-23T07:54:40.373803+00:00",
+            "end_utc": "2026-12-23T07:54:56.665480+00:00",
+            "offset_s": 0.003153,
+            "total_s": 16.291654,
+            "first_sse_s": 1.460791,
+            "first_event_s": 1.562057,
+            "first_content_s": 9.815547,
+            "first_tool_s": null,
+            "last_event_s": 16.290915,
+            "stream_decode_span_s": 14.728858,
+            "stream_decode_tps_excl_first": 17.313,
+            "e2e_output_tps": 15.714,
+            "finish_reason": "length",
+            "prompt_tokens": 13936,
+            "completion_tokens": 256,
+            "usage_cached_tokens": 13824,
+            "usage_created_cache_tokens": 0,
+            "reasoning_tokens": 151,
+            "usage": {
+              "prompt_tokens": 13936,
+              "total_tokens": 14192,
+              "completion_tokens": 256,
+              "prompt_tokens_details": {
+                "cached_tokens": 13824,
+                "created_cache_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 151
+              }
+            },
+            "event_count": 111,
+            "empty_chunks": 1,
+            "text_preview": "结合甲站（871560）、乙站（532349）、丙站（843083）所记录的统一指标体系来看，“排队时间”是指请求到达系统后，到真正开始推理处理前，在队列中等待的时间，是衡量高并发推理服务可用性与响应延迟的重要指标。\n\n**一、意义**\n1. 反映系统负载与容量瓶颈：排队时间持续升高，说明请求到达速率超过推理服务的处理能力，资源已饱和",
+            "text_len": 168
+          },
+          {
+            "label": "B_c4_r1",
+            "start_utc": "2026-12-23T07:54:40.374147+00:00",
+            "end_utc": "2026-12-23T07:54:56.224502+00:00",
+            "offset_s": 0.003493,
+            "total_s": 15.850334,
+            "first_sse_s": 1.47043,
+            "first_event_s": 1.562086,
+            "first_content_s": 9.951679,
+            "first_tool_s": null,
+            "last_event_s": 15.849575,
+            "stream_decode_span_s": 14.287489,
+            "stream_decode_tps_excl_first": 17.848,
+            "e2e_output_tps": 16.151,
+            "finish_reason": "length",
+            "prompt_tokens": 13934,
+            "completion_tokens": 256,
+            "usage_cached_tokens": 13824,
+            "usage_created_cache_tokens": 0,
+            "reasoning_tokens": 159,
+            "usage": {
+              "prompt_tokens": 13934,
+              "total_tokens": 14190,
+              "completion_tokens": 256,
+              "prompt_tokens_details": {
+                "cached_tokens": 13824,
+                "created_cache_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 159
+              }
+            },
+            "event_count": 107,
+            "empty_chunks": 1,
+            "text_preview": "结合上文资料，甲站（871560）、乙站（532349）、丙站（843083）给出的记录要求相同，均未区分不同站点的上下文长度参数，因此以下分析适用于三站共用的系统设计：\n\n* **对KV显存占用的影响：** KV缓存需为每个历史Token保存Key和Value张量，其显存占用与上下文长度呈近似线性关系：长度越",
+            "text_len": 156
+          },
+          {
+            "label": "B_c4_r2",
+            "start_utc": "2026-12-23T07:54:40.373983+00:00",
+            "end_utc": "2026-12-23T07:54:56.663904+00:00",
+            "offset_s": 0.003326,
+            "total_s": 16.289903,
+            "first_sse_s": 1.450437,
+            "first_event_s": 1.561533,
+            "first_content_s": 7.603708,
+            "first_tool_s": null,
+            "last_event_s": 16.289205,
+            "stream_decode_span_s": 14.727672,
+            "stream_decode_tps_excl_first": 17.314,
+            "e2e_output_tps": 15.715,
+            "finish_reason": "length",
+            "prompt_tokens": 13936,
+            "completion_tokens": 256,
+            "usage_cached_tokens": 13824,
+            "usage_created_cache_tokens": 0,
+            "reasoning_tokens": 117,
+            "usage": {
+              "prompt_tokens": 13936,
+              "total_tokens": 14192,
+              "completion_tokens": 256,
+              "prompt_tokens_details": {
+                "cached_tokens": 13824,
+                "created_cache_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 117
+              }
+            },
+            "event_count": 111,
+            "empty_chunks": 1,
+            "text_preview": "结合甲站（871560）、乙站（532349）、丙站（843083）的统一记录口径——排队时间、上下文长度、缓存命中及输出速度——“缓存命中率”对首字延迟的改善主要体现在以下方面：\n\n**1. 降低首字延迟的核心机制**\n多轮对话中，用户后续请求通常复用前文提示词、系统指令与工具结果。命中缓存后，系统无需重新进行完整的预填充计算，可直接进入解码阶段生成首个 token，从而显著缩短排队后到首字输出",
+            "text_len": 216
+          },
+          {
+            "label": "B_c4_r3",
+            "start_utc": "2026-12-23T07:54:40.373623+00:00",
+            "end_utc": "2026-12-23T07:54:55.136036+00:00",
+            "offset_s": 0.002969,
+            "total_s": 14.762393,
+            "first_sse_s": 0.514817,
+            "first_event_s": 1.450623,
+            "first_content_s": 7.877487,
+            "first_tool_s": null,
+            "last_event_s": 14.761654,
+            "stream_decode_span_s": 13.311031,
+            "stream_decode_tps_excl_first": 19.157,
+            "e2e_output_tps": 17.341,
+            "finish_reason": "length",
+            "prompt_tokens": 13934,
+            "completion_tokens": 256,
+            "usage_cached_tokens": 13824,
+            "usage_created_cache_tokens": 0,
+            "reasoning_tokens": 137,
+            "usage": {
+              "prompt_tokens": 13934,
+              "total_tokens": 14190,
+              "completion_tokens": 256,
+              "prompt_tokens_details": {
+                "cached_tokens": 13824,
+                "created_cache_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 137
+              }
+            },
+            "event_count": 100,
+            "empty_chunks": 1,
+            "text_preview": "结合甲站（871560）、乙站（532349）、丙站（843083）所记录的排队时间、上下文长度、缓存命中及输出速度，分析“输出速度”在不同负载下的口径差异如下：\n\n**1. 单请求口径：侧重延迟与首响体验**\n单请求时无排队干扰，输出速度通常以首 Token 时间（TTFT）和平均生成速度（Tokens/s，即总输出 Token 数除以首 Token 后生成时长）衡量。此口径能真实",
+            "text_len": 193
+          }
+        ]
+      }
+    }
+  },
+  "group_c": {
+    "baseline": {
+      "group": "C",
+      "case": "baseline_2x512",
+      "wall_start_utc": "2026-12-23T07:56:44.322566+00:00",
+      "wall_end_utc": "2026-12-23T07:56:58.821164+00:00",
+      "wall_s": 14.498601,
+      "metrics_cached_tokens_total": 0,
+      "metrics_new_tokens_total": 1024,
+      "preemptions": 0,
+      "spec": {
+        "drafts": 241,
+        "proposed": 1687,
+        "accepted": 269,
+        "accept_rate": 0.1595,
+        "tokens_per_step_est": 2.1162,
+        "per_pos": {
+          "pos_0": 125.0,
+          "pos_1": 54.0,
+          "pos_2": 30.0,
+          "pos_3": 22.0,
+          "pos_4": 17.0,
+          "pos_5": 12.0,
+          "pos_6": 9.0
+        }
+      },
+      "cooldown": {
+        "temps": {
+          "0": 56.0,
+          "96": 59.0,
+          "32768": 55.0,
+          "32896": 67.0
+        },
+        "max_c": 67.0,
+        "polls": 27,
+        "elapsed_s": 107.45,
+        "ts": "2026-12-23T07:56:44.295242+00:00"
+      },
+      "thermal": {
+        "count": 5,
+        "peak_c": 74.0,
+        "peak_per_board": {
+          "0": 61.0,
+          "96": 64.0,
+          "32768": 60.0,
+          "32896": 74.0
+        },
+        "min_c": 57.0,
+        "start_temps": {
+          "0": 57.0,
+          "96": 62.0,
+          "32768": 57.0,
+          "32896": 70.0
+        },
+        "end_temps": {
+          "0": 61.0,
+          "96": 64.0,
+          "32768": 60.0,
+          "32896": 74.0
+        }
+      },
+      "requests": [
+        {
+          "label": "C_base_short0",
+          "start_utc": "2026-12-23T07:56:44.324058+00:00",
+          "end_utc": "2026-12-23T07:56:58.820929+00:00",
+          "offset_s": 0.001531,
+          "total_s": 14.496835,
+          "first_sse_s": 0.524681,
+          "first_event_s": 1.039903,
+          "first_content_s": 2.347053,
+          "first_tool_s": null,
+          "last_event_s": 14.496332,
+          "stream_decode_span_s": 13.456429,
+          "stream_decode_tps_excl_first": 18.95,
+          "e2e_output_tps": 17.659,
+          "finish_reason": "length",
+          "prompt_tokens": 512,
+          "completion_tokens": 256,
+          "usage_cached_tokens": 0,
+          "usage_created_cache_tokens": 384,
+          "reasoning_tokens": 37,
+          "usage": {
+            "prompt_tokens": 512,
+            "total_tokens": 768,
+            "completion_tokens": 256,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "created_cache_tokens": 384
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 37
+            }
+          },
+          "event_count": 142,
+          "empty_chunks": 1,
+          "text_preview": "在推理服务中，一个请求的处理通常分为预填充与解码两个阶段，二者的计算特征截然不同，因此面临的资源瓶颈也完全不同。\n\n预填充阶段负责一次性处理用户输入的全部提示词。模型需要并行计算数千甚至数万个输入 Token 的注意力与前馈网络运算，其计算量随输入长度近似呈平方级增长，表现出高度的计算密集型特征。此时 GPU 的算力单元被充分利用，访存压力相对可控，首字延迟主要取决于提示词长度、模型规模以及批处理",
+          "text_len": 375
+        },
+        {
+          "label": "C_base_short1",
+          "start_utc": "2026-12-23T07:56:44.323773+00:00",
+          "end_utc": "2026-12-23T07:56:55.585445+00:00",
+          "offset_s": 0.00125,
+          "total_s": 11.261631,
+          "first_sse_s": 1.040317,
+          "first_event_s": 1.140453,
+          "first_content_s": 6.519403,
+          "first_tool_s": null,
+          "last_event_s": 11.261115,
+          "stream_decode_span_s": 10.120661,
+          "stream_decode_tps_excl_first": 25.196,
+          "e2e_output_tps": 22.732,
+          "finish_reason": "length",
+          "prompt_tokens": 512,
+          "completion_tokens": 256,
+          "usage_cached_tokens": 0,
+          "usage_created_cache_tokens": 384,
+          "reasoning_tokens": 162,
+          "usage": {
+            "prompt_tokens": 512,
+            "total_tokens": 768,
+            "completion_tokens": 256,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "created_cache_tokens": 384
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 162
+            }
+          },
+          "event_count": 102,
+          "empty_chunks": 1,
+          "text_preview": "在大语言模型推理服务中，预填充与解码是两个计算特征迥异的阶段，其资源瓶颈也截然不同。预填充阶段需要一次性处理用户输入的全部提示词，对每个输入标记并行计算注意力与前馈网络，计算量随提示长度呈平方级增长，且矩阵乘法规模较大，因此主要受计算单元吞吐限制，属于计算密集型过程。此时",
+          "text_len": 136
+        }
+      ]
+    },
+    "mixed": {
+      "group": "C",
+      "case": "mixed_1x14k_plus_2x512_at_0.5s",
+      "wall_start_utc": "2026-12-23T07:58:46.399477+00:00",
+      "wall_end_utc": "2026-12-23T07:59:12.017508+00:00",
+      "wall_s": 25.618032,
+      "metrics_cached_tokens_total": 0,
+      "metrics_new_tokens_total": 14873,
+      "prefill_time_sum_s": 14.415481,
+      "decode_time_sum_s": 48.082393,
+      "queue_time_sum_s": 12.349796,
+      "preemptions": 0,
+      "spec": {
+        "drafts": 359,
+        "proposed": 2513,
+        "accepted": 411,
+        "accept_rate": 0.1635,
+        "tokens_per_step_est": 2.1448,
+        "per_pos": {
+          "pos_0": 169.0,
+          "pos_1": 87.0,
+          "pos_2": 54.0,
+          "pos_3": 34.0,
+          "pos_4": 28.0,
+          "pos_5": 21.0,
+          "pos_6": 18.0
+        }
+      },
+      "cooldown": {
+        "temps": {
+          "0": 56.0,
+          "96": 59.0,
+          "32768": 55.0,
+          "32896": 67.0
+        },
+        "max_c": 67.0,
+        "polls": 27,
+        "elapsed_s": 107.534,
+        "ts": "2026-12-23T07:58:46.372304+00:00"
+      },
+      "thermal": {
+        "count": 10,
+        "peak_c": 78.0,
+        "peak_per_board": {
+          "0": 64.0,
+          "96": 69.0,
+          "32768": 64.0,
+          "32896": 78.0
+        },
+        "min_c": 55.0,
+        "start_temps": {
+          "0": 60.0,
+          "96": 63.0,
+          "32768": 55.0,
+          "32896": 67.0
+        },
+        "end_temps": {
+          "0": 64.0,
+          "96": 69.0,
+          "32768": 64.0,
+          "32896": 78.0
+        }
+      },
+      "requests": [
+        {
+          "label": "C_mix_long14k",
+          "start_utc": "2026-12-23T07:58:46.400508+00:00",
+          "end_utc": "2026-12-23T07:59:11.671905+00:00",
+          "offset_s": 0.001061,
+          "total_s": 25.271369,
+          "first_sse_s": 9.298603,
+          "first_event_s": 9.422609,
+          "first_content_s": 12.481473,
+          "first_tool_s": null,
+          "last_event_s": 25.270572,
+          "stream_decode_span_s": 15.847963,
+          "stream_decode_tps_excl_first": 16.09,
+          "e2e_output_tps": 10.13,
+          "finish_reason": "length",
+          "prompt_tokens": 13849,
+          "completion_tokens": 256,
+          "usage_cached_tokens": 0,
+          "usage_created_cache_tokens": 13824,
+          "reasoning_tokens": 82,
+          "usage": {
+            "prompt_tokens": 13849,
+            "total_tokens": 14105,
+            "completion_tokens": 256,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "created_cache_tokens": 13824
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 82
+            }
+          },
+          "event_count": 121,
+          "empty_chunks": 1,
+          "text_preview": "在长上下文推理服务中，可观测性设计应以请求全生命周期为核心，围绕甲站（639138）、乙站（349009）与丙站（117163）三个部署节点，统一采集排队时间、上下文长度、缓存命中及输出速度等关键指标。排队时间反映网关与推理队列的负载状态，是判断限流、扩容与优先级调度的首要依据；上下文长度则直接关联首 Token 延迟、显存占用与计算成本，需按长度分桶统计，识别长文本请求对吞吐的拖累。缓存命中率，",
+          "text_len": 277
+        },
+        {
+          "label": "C_mix_short0",
+          "start_utc": "2026-12-23T07:58:46.902696+00:00",
+          "end_utc": "2026-12-23T07:59:12.017263+00:00",
+          "offset_s": 0.503248,
+          "total_s": 25.11454,
+          "first_sse_s": 8.807632,
+          "first_event_s": 8.920772,
+          "first_content_s": null,
+          "first_tool_s": null,
+          "last_event_s": 25.114106,
+          "stream_decode_span_s": 16.193333,
+          "stream_decode_tps_excl_first": 15.747,
+          "e2e_output_tps": 10.193,
+          "finish_reason": "length",
+          "prompt_tokens": 512,
+          "completion_tokens": 256,
+          "usage_cached_tokens": 0,
+          "usage_created_cache_tokens": 384,
+          "reasoning_tokens": 253,
+          "usage": {
+            "prompt_tokens": 512,
+            "total_tokens": 768,
+            "completion_tokens": 256,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "created_cache_tokens": 384
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 253
+            }
+          },
+          "event_count": 125,
+          "empty_chunks": 1,
+          "text_preview": "",
+          "text_len": 0
+        },
+        {
+          "label": "C_mix_short1",
+          "start_utc": "2026-12-23T07:58:46.902463+00:00",
+          "end_utc": "2026-12-23T07:59:11.453946+00:00",
+          "offset_s": 0.503022,
+          "total_s": 24.551448,
+          "first_sse_s": 8.808686,
+          "first_event_s": 8.921353,
+          "first_content_s": 11.573181,
+          "first_tool_s": null,
+          "last_event_s": 24.550903,
+          "stream_decode_span_s": 15.629551,
+          "stream_decode_tps_excl_first": 16.315,
+          "e2e_output_tps": 10.427,
+          "finish_reason": "length",
+          "prompt_tokens": 512,
+          "completion_tokens": 256,
+          "usage_cached_tokens": 0,
+          "usage_created_cache_tokens": 384,
+          "reasoning_tokens": 87,
+          "usage": {
+            "prompt_tokens": 512,
+            "total_tokens": 768,
+            "completion_tokens": 256,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "created_cache_tokens": 384
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 87
+            }
+          },
+          "event_count": 119,
+          "empty_chunks": 1,
+          "text_preview": "在推理服务中，生成过程通常分为预填充与解码两个阶段，二者的计算特征截然不同，因而面临的资源瓶颈也不同。预填充阶段需要一次性处理用户提交的全部提示词，对输入序列进行并行计算，以构建键值缓存并生成首个标记。由于参与计算的标记数量多、矩阵运算规模大，该阶段主要受计算能力限制，表现为对算力、浮点运算吞吐和显存带宽的高度需求，提示词越长，计算量增长越明显，首字延迟也随之增加。解码阶段则是在预填充之后逐个生成",
+          "text_len": 251
+        }
+      ]
+    }
+  },
+  "status": "OK",
+  "finished_utc": "2026-12-23T07:59:12.035245+00:00"
+}

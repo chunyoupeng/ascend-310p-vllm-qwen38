@@ -1,0 +1,21 @@
+Wed Dec 23 05:26:51 AM UTC 2026
+5: enp125s0f3    inet 192.168.1.13/24 brd 192.168.1.255 scope global enp125s0f3\       valid_lft forever preferred_lft forever
+99e9689266cc muse-r2-dflash-k5
+LISTEN 0      2048   127.0.0.1:18004 0.0.0.0:*
+MUSE_PREFIX_CACHE_310P=1
+MUSE_GLIMMER_PLUGINS=muse_shm_310p,muse_glimmer.csrc.numa_plugin,muse_glimmer.csrc.plugin,muse_glimmer.csrc.vector_plugin,muse_glimmer.csrc.mm_plugin,dflash2,muse_glimmer.mm.vit_310p,muse_glimmer.csrc.prefill_pipeline,muse_kv_310p,muse_glimmer.s6.session_tokens
+MUSE_DFLASH2_BLOCK_SIZE=6
+MUSE_DFLASH2_PREFIX_HISTORY=1
+MUSE_PREFILL_MODE=stagger
+47ec0ef7cc9e6402ef54445d6c3ecf754897e7cda7236e5719e8ba1ff79e0909  muse_glimmer/bench_session.py
+2738a7541903a68b245b91364c8c9a15e81220f306901f99b2d32e6e62af1b7a  muse_glimmer/bench_prefill.py
+151ec43bb4018cce505221251c37f8d4db9bbcb59cdc753d2a41931a0f45106b  muse_glimmer/cooldown.py
+09ac668bb7ea31ceed0a2c0e350ecdb4b32a02caf0b65b8a530e67e7f542ae58  muse_glimmer/client.py
+1efd9b9d0d1be665e645d089e0cd604b10d5c7794a2cd830b0cbdc778f702966  muse_glimmer/bench_decode.py
+0fda8eba52b665ab3b12a6ce3d405c27f7d86f7e06e26db16efa558824f180e4  muse_glimmer/s6/session_ab.py
+50ca5819f6f5fa082e07950cd0d70cb248ce42578951d8310a3ec15d4d6fb79d  /home/models/muse-r2-lab1223/engine-k5/muse_glimmer/s6/session_tokens.py
+{'spec_decode_num_drafts_total': 14.0, 'spec_decode_num_draft_tokens_total': 70.0, 'spec_decode_num_accepted_tokens_total': 58.0, 'pos_0': 13.0, 'pos_1': 12.0, 'pos_2': 12.0, 'pos_3': 11.0, 'pos_4': 10.0, 'num_requests_running': 0.0, 'num_requests_waiting': 0.0, 'num_preemptions_total': 0.0, 'prompt_tokens_cached_total': 0.0, 'request_success_total': 1.0, 'time_to_first_token_seconds_count': 1.0, 'time_to_first_token_seconds_sum': 12.83971619606018, 'request_queue_time_seconds_sum': 0.0002070832997560501, 'request_prefill_time_seconds_count': 1.0, 'request_prefill_time_seconds_sum': 12.75598381832242, 'request_decode_time_seconds_count': 1.0, 'request_decode_time_seconds_sum': 1.333709898404777, 'request_prefill_kv_computed_tokens_sum': 13849.0}
+| 0       310P3                 | OK              | NA           51                9298  / 9298          |
+| 96      310P3                 | OK              | NA           59                9298  / 9298          |
+| 32768   310P3                 | OK              | NA           50                9298  / 9298          |
+| 32896   310P3                 | OK              | NA           54                9298  / 9298          |

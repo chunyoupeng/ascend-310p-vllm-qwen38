@@ -1,0 +1,12 @@
+Traceback (most recent call last):
+  File "/usr/lib/python3.10/runpy.py", line 196, in _run_module_as_main
+    return _run_code(code, main_globals, None,
+  File "/usr/lib/python3.10/runpy.py", line 86, in _run_code
+    exec(code, run_globals)
+  File "/home/models/muse-r2-lab1223/bench/muse_glimmer/bench_decode.py", line 227, in <module>
+    main()
+  File "/home/models/muse-r2-lab1223/bench/muse_glimmer/bench_decode.py", line 221, in main
+    row = run(args.port, body, case, args.prompt, args.width)
+  File "/home/models/muse-r2-lab1223/bench/muse_glimmer/bench_decode.py", line 134, in run
+    raise RuntimeError(f'cooldown failed: {gate}')
+RuntimeError: cooldown failed: CooldownResult(ready=False, sampled_at='2026-12-23T04:28:02.813158+00:00', temperatures_c={'local': {0: 73.0, 96: 71.0, 32768: 71.0, 32896: 84.0}}, elapsed_s=1.036, polls=1, error='lab temperature 84.0 C requires inspection', max_c_exclusive=75)

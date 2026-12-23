@@ -1,0 +1,131 @@
+--- a/muse_glimmer/patches/dflash2/dflash2_muse_310p.py
++++ b/muse_glimmer/patches/dflash2/dflash2_muse_310p.py
+@@ -63,9 +63,9 @@
+     width = int(
+         width if width is not None else os.getenv("MUSE_DFLASH2_BLOCK_SIZE", "16")
+     )
+-    if width not in (8, 16):
+-        raise ValueError("MUSE_DFLASH2_BLOCK_SIZE must be 8 or 16")
+-    # Width 8 is an explicit short-block experiment, not a different checkpoint.
++    if width not in (4, 6, 8, 16):
++        raise ValueError("unsupported Muse proposal graph width")
++    # Only the inference graph changes; the checkpoint remains native Q16.
+     dc["block_size"] = width
+     return cfg
+ 
+@@ -139,16 +139,15 @@
+     def _init_flat_ring(self):
+         import torch
+ 
+-        # Both widths occupy whole DMA blocks. Context graph input uses one
+-        # slot offset per row, including the anchor row.
++        # Keep each source row DMA-aligned, including nonzero slots at Q4/6.
+         self._slot_bases = (
+             (
+                 torch.arange(self.max_slots, device=self.device, dtype=torch.int32)
+                 * self.W
+             )
+             .view(-1, 1)
+-            .expand(-1, self.block_size)
+-            .contiguous()
++            .expand(-1, max(8, self.block_size))
++            .contiguous()[:, :self.block_size]
+         )
+         heads = self.model.num_layers * self.model.num_kv_heads
+         self._head_bases = (
+--- a/qwen38_v2/patches/dflash2_opt_27b.py
++++ b/qwen38_v2/patches/dflash2_opt_27b.py
+@@ -1235,8 +1235,9 @@
+         shape = (self.max_slots, self.block_size)
+         self._slot_cand_ids = torch.zeros((*shape, self.K), dtype=torch.int32, device=device)
+         self._slot_draft_probs = torch.zeros((*shape, self.K), dtype=torch.float32, device=device)
+-        self._slot_draft_tokens = torch.full(shape, -1, dtype=torch.int32, device=device)
+-        self._slot_is_prob = torch.zeros(shape, dtype=torch.int32, device=device)
++        scalar_shape = (self.max_slots, max(8, self.block_size))
++        self._slot_draft_tokens = torch.full(scalar_shape, -1, dtype=torch.int32, device=device)
++        self._slot_is_prob = torch.zeros(scalar_shape, dtype=torch.int32, device=device)
+ 
+         self._ctx_start_cpu = np.zeros(self.max_slots, dtype=np.int32)
+         self._ring_max_end_cpu = np.zeros(self.max_slots, dtype=np.int32)
+@@ -1797,8 +1798,8 @@
+             return SparseDraftProbs(
+                 cand_ids=c_ids.view(num_rows, K),
+                 cand_probs=c_probs.view(num_rows, K),
+-                draft_tokens=d_toks.view(num_rows),
+-                valid_mask=valid.view(num_rows),
++                draft_tokens=d_toks[:, :width].reshape(num_rows),
++                valid_mask=valid[:, :width].reshape(num_rows),
+             )
+ 
+         # Short or mixed verification: every slot's last row is the invalid
+@@ -1811,11 +1812,14 @@
+                 start = int(cu_np[b])
+                 rows[start : start + n] = slot * width + np.arange(n)
+         take = torch.from_numpy(rows).to(self.device)
++        stride = self._slot_draft_tokens.shape[1]
++        scalar_take = take if stride == width else torch.from_numpy(
++            rows // width * stride + rows % width).to(self.device)
+         return SparseDraftProbs(
+             self._slot_cand_ids.view(-1, K).index_select(0, take),
+             self._slot_draft_probs.view(-1, K).index_select(0, take),
+-            self._slot_draft_tokens.view(-1).index_select(0, take),
+-            self._slot_is_prob.view(-1).index_select(0, take),
++            self._slot_draft_tokens.view(-1).index_select(0, scalar_take),
++            self._slot_is_prob.view(-1).index_select(0, scalar_take),
+         )
+ 
+     def _store_sparse_draft_probs(
+@@ -1827,8 +1831,9 @@
+         valid = is_prob[:, None].expand(-1, self.num_spec_tokens)
+         self._slot_cand_ids.index_copy_(0, indices, pad(cand_ids, (0, 0, 0, 1)))
+         self._slot_draft_probs.index_copy_(0, indices, pad(draft_probs, (0, 0, 0, 1)))
+-        self._slot_draft_tokens.index_copy_(0, indices, pad(draft_tokens, (0, 1), value=-1))
+-        self._slot_is_prob.index_copy_(0, indices, pad(valid, (0, 1)))
++        extra = self._slot_draft_tokens.shape[1] - self.num_spec_tokens
++        self._slot_draft_tokens.index_copy_(0, indices, pad(draft_tokens, (0, extra), value=-1))
++        self._slot_is_prob.index_copy_(0, indices, pad(valid, (0, extra)))
+ 
+     def _walk_selector_path_npu(
+         self,
+--- a/muse_glimmer/scripts/launch_prod_muse.sh
++++ b/muse_glimmer/scripts/launch_prod_muse.sh
+@@ -124,6 +124,14 @@
+ GRAPH=$(printf '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[%d,%d,%d]}' "$WIDTH" "$((WIDTH*2))" "$((WIDTH*4))")
+ SPEC=$(printf '{"method":"dflash","model":"/models/dflash","num_speculative_tokens":%d,"draft_tensor_parallel_size":4}' "$((WIDTH-1))")
+ 
++SPEC_ARGS=(--speculative-config "$SPEC")
++DRAFT_DIR=/models/dflash
++DRAFT_HISTORY=$PREFIX
++if [[ $WIDTH == 1 ]]; then
++  SPEC_ARGS=()
++  DRAFT_DIR=
++  DRAFT_HISTORY=0
++fi
+ mkdir -p "$CACHE"
+ 
+ # Optional host IRQ check (non-fatal if no root)
+@@ -145,7 +153,7 @@
+   -v "$ASSISTANT:/models/dflash:ro" \
+   -v "$CACHE:/root/.cache" \
+   ${WAVE_ARGS[@]+"${WAVE_ARGS[@]}"} \
+-  -e DFLASH2_MODEL_DIR=/models/dflash \
++  -e DFLASH2_MODEL_DIR="$DRAFT_DIR" \
+   -e MUSE_DFLASH2_BLOCK_SIZE="$WIDTH" \
+   -e DFLASH2_PROB_DRAFT=1 \
+   -e DFLASH2_ACLGRAPH=1 \
+@@ -153,7 +161,7 @@
+   -e QWEN38_DFLASH2_CTX_VIEWS=1 \
+   -e QWEN38_DFLASH2_FLAT_RING=1 \
+   -e QWEN38_DFLASH2_CTX_GRAPH=1 \
+-  -e MUSE_DFLASH2_PREFIX_HISTORY="$PREFIX" \
++  -e MUSE_DFLASH2_PREFIX_HISTORY="$DRAFT_HISTORY" \
+   -e MUSE_PREFIX_CACHE_310P="$PREFIX" \
+   -e MUSE_PREFILL_MODE="$PREFILL_MODE" \
+   -e MUSE_RMS_FAST="${MUSE_RMS_FAST:-0}" \
+@@ -198,5 +206,5 @@
+   --no-async-scheduling "$CACHE_FLAG" \
+   --override-generation-config '{"temperature":0.6,"top_p":0.95,"top_k":20}' \
+   --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
+-  --quantization ascend --speculative-config "$SPEC" \
++  --quantization ascend "${SPEC_ARGS[@]}" \
+   "${VISION_ARGS[@]}" "${KV_ARGS[@]}"

@@ -1,0 +1,37 @@
+Wed Dec 23 05:23:15 AM UTC 2026
+192.168.1.15
+running 2026-12-23T05:17:32.572827599Z
+(APIServer pid=1) INFO 12-23 05:18:20 [model.py:2214] Using max model len 150528
+(APIServer pid=1) INFO 12-23 05:18:48 [model.py:2214] Using max model len 1048576
+(EngineCore pid=41) INFO 12-23 05:21:59 [kv_cache_utils.py:1168] NPU KV cache size: 157,355 tokens, Maximum concurrency for 150,528 tokens per request: 1.05x
+(EngineCore pid=41) INFO 12-23 05:21:59 [kv_cache_utils.py:861] kv cache group sizes (128, 128, 128, 128)
+(EngineCore pid=41) INFO 12-23 05:22:05 [core.py:458] init engine (profile, create kv cache, warmup model) took 40.71 s
+INFO:     Application startup complete.
+| 0       310P3                 | OK              | NA           62                8706  / 8706          |
+| 96      310P3                 | OK              | NA           62                8706  / 8706          |
+| 32768   310P3                 | OK              | NA           63                8706  / 8706          |
+| 32896   310P3                 | OK              | NA           72                8706  / 8706          |
+192.168.1.14
+running 2026-12-23T05:17:34.791384879Z
+(APIServer pid=1) INFO 12-23 05:18:21 [model.py:2214] Using max model len 153600
+(APIServer pid=1) INFO 12-23 05:18:49 [model.py:2214] Using max model len 1048576
+(EngineCore pid=41) INFO 12-23 05:21:43 [kv_cache_utils.py:1168] NPU KV cache size: 157,839 tokens, Maximum concurrency for 153,600 tokens per request: 1.03x
+(EngineCore pid=41) INFO 12-23 05:21:43 [kv_cache_utils.py:861] kv cache group sizes (128, 128, 128, 128)
+(EngineCore pid=41) INFO 12-23 05:21:49 [core.py:458] init engine (profile, create kv cache, warmup model) took 40.33 s
+INFO:     Application startup complete.
+| 0       310P3                 | OK              | NA           56                8706  / 8706          |
+| 96      310P3                 | OK              | NA           58                8706  / 8706          |
+| 32768   310P3                 | OK              | NA           54                8706  / 8706          |
+| 32896   310P3                 | OK              | NA           63                8706  / 8706          |
+192.168.1.16
+running 2026-12-23T05:17:37.340966305Z
+(APIServer pid=1) INFO 12-23 05:18:24 [model.py:2214] Using max model len 150528
+(APIServer pid=1) INFO 12-23 05:18:52 [model.py:2214] Using max model len 1048576
+(EngineCore pid=41) INFO 12-23 05:21:44 [kv_cache_utils.py:1168] NPU KV cache size: 157,355 tokens, Maximum concurrency for 150,528 tokens per request: 1.05x
+(EngineCore pid=41) INFO 12-23 05:21:44 [kv_cache_utils.py:861] kv cache group sizes (128, 128, 128, 128)
+(EngineCore pid=41) INFO 12-23 05:21:50 [core.py:458] init engine (profile, create kv cache, warmup model) took 39.92 s
+INFO:     Application startup complete.
+| 0       310P3                 | OK              | NA           53                8706  / 8706          |
+| 96      310P3                 | OK              | NA           60                8706  / 8706          |
+| 32768   310P3                 | OK              | NA           58                8706  / 8706          |
+| 32896   310P3                 | OK              | NA           60                8706  / 8706          |

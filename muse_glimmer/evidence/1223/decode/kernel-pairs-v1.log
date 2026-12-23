@@ -1,0 +1,271 @@
+{"ready": true, "sampled_at": "2026-12-23T04:59:56.953630+00:00", "temperatures_c": {"local": {"0": 55.0, "96": 56.0, "32768": 53.0, "32896": 61.0}}, "elapsed_s": 1.062, "polls": 1, "error": null, "max_c_exclusive": 68}
+[W1223 05:00:05.769866290 NPUCachingAllocator.cpp:204] Warning: The current CANN and HDK(driver) versions require processing for 32 padding size, with memory allocation. (function operator())
+10 kernel pairs passed on npu:0
+F[W1223 05:01:50.397278403 ToKernelNpu.cpp:40] Warning: Device do not support double dtype now, dtype cast replace with float. (function operator())
+FFFF.                                                                   [100%]
+=================================== FAILURES ===================================
+______________________________ test_mm[6656-1280] ______________________________
+
+k = 6656, n = 1280
+
+    @card
+    @pytest.mark.parametrize(
+        "k,n", [(6656, 1280), (6656, 9984), (4992, 6656), (1024, 6656), (6656, 1024)]
+    )
+    def test_mm(k, n):
+        import torch_npu
+    
+        w = torch.randint(-64, 64, (n, k), dtype=torch.int8)
+>       wz = torch_npu.npu_format_cast(w.npu(), 29).T
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+muse_glimmer/tests/test_muse_kernels.py:186: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <OpOverloadPacket(op='npu.npu_format_cast')>
+args = (tensor([[-63, -58, -38,  ..., -20, -37, -33],
+        [39, 43, -39,  ..., 60, -48, -11],
+        [46, -26, 50,  ..., ...       [27, 52, 44,  ..., 38, 21, 26],
+        [2, 19, -64,  ..., -37, 59, 12]], device='npu:0', dtype=torch.int8), 29)
+kwargs = {}
+
+    def __call__(self, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        # overloading __call__ to ensure torch.ops.foo.bar()
+        # is still callable from JIT
+        # We save the function ptr as the `op` attribute on
+        # OpOverloadPacket to access it here.
+    
+        # Directly calling OverloadPacket goes into C++, which will check
+        # the schema and cause an error for torchbind op when inputs consist of FakeScriptObject so we
+        # intercept it here and call TorchBindOpverload instead.
+        if self._has_torchbind_op_overload and _must_dispatch_in_python(args, kwargs):
+            # pyrefly: ignore [bad-argument-type]
+            return _call_overload_packet_from_python(self, *args, **kwargs)
+>       return self._op(*args, **kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       RuntimeError: The Inner error is reported as above. The process exits for this inner error, and the current working operator name is Identity.
+E       Since the operator is called asynchronously, the stacktrace may be inaccurate. If you want to get the accurate stacktrace, please set the environment variable ASCEND_LAUNCH_BLOCKING=1.
+E       Note: ASCEND_LAUNCH_BLOCKING=1 will force ops to run in synchronous mode, resulting in performance degradation. Please unset ASCEND_LAUNCH_BLOCKING in time after debugging.
+E       [ERROR] 2026-12-23-05:01:48 (PID:24, Device:0, RankID:-1) ERR00100 PTA call acl api failed.
+E       [PID: 24] 2026-12-23-05:01:48.675.770 Compilation_Error(E40021): Failed to compile Op trans_TransData_0. oppath is /usr/local/Ascend/cann-9.3.0.P257/opp/built-in/op_impl/ai_core/tbe/impl/ops_legacy/dynamic/trans_data.py Pre-compile failed with errormsg/stack:  and optype is TransData.
+E               Solution: See the host log for details, and then check the Python stack where the error log is reported.
+E       TraceBack (most recent call last):
+E               [SubGraphOpt][Compile][ProcFailedCompTask] Thread[281469087510784] failed to recompile single op[trans_TransData_0][FUNC:ProcessAllFailedCompileTasks][FILE:tbe_op_store_adapter.cc][LINE:1169]
+E               [SubGraphOpt][Compile][ParalCompOp] Thread[281469087510784] failed when processing the task that had failed to compile.[FUNC:ParallelCompileOp][FILE:tbe_op_store_adapter.cc][LINE:1219]
+E               [SubGraphOpt][Compile][CompOpOnly] CompileOp failed.[FUNC:CompileOpOnly][FILE:op_compiler.cc][LINE:1179]
+E               [GraphOpt][FusedGraph][RunCompile] Failed to compile graph with compiler Normal mode Op Compiler[FUNC:SubGraphCompile][FILE:fe_graph_optimizer.cc][LINE:1459]
+E               Call OptimizeFusedGraph failed, ret:4294967295, engine_name:AIcoreEngine, graph_name:partition0_rank1_new_sub_graph1[FUNC:OptimizeSubGraph][FILE:graph_optimize.cc][LINE:125]
+E               subgraph 0 optimize failed[FUNC:OptimizeSubGraphWithMultiThreads][FILE:graph_manager.cc][LINE:1225]
+E               Assert ((DoSubgraphPartitionWithMode(graph_node, compute_graph, session_id, EnginePartitioner::Mode::kAtomicEnginePartitioning, "AtomicEngine")) == ge::SUCCESS) failed[FUNC:OptimizeSubgraph][FILE:graph_manager.cc][LINE:4325]
+E               build graph failed, graph id:0, ret:1343225857[FUNC:BuildModelWithGraphId][FILE:ge_generator.cc][LINE:1884]
+E               [Build][SingleOpModel]call ge interface generator.BuildSingleOpModel failed. ge result = 1343225857[FUNC:ReportCallError][FILE:log_inner.cpp][LINE:138]
+E               [Build][Op]Fail to build op model[FUNC:ReportInnerError][FILE:log_inner.cpp][LINE:123]
+E               build op model failed, result = 500002[FUNC:ReportInnerError][FILE:log_inner.cpp][LINE:123]
+
+/usr/local/python3.12.13/lib/python3.12/site-packages/torch/_ops.py:1209: RuntimeError
+----------------------------- Captured stderr call -----------------------------
+[W1223 05:00:19.760619784 NPUCachingAllocator.cpp:204] Warning: The current CANN and HDK(driver) versions require processing for 32 padding size, with memory allocation. (function operator())
+Process ForkServerProcess-14:
+Traceback (most recent call last):
+  File "/usr/local/python3.12.13/lib/python3.12/multiprocessing/process.py", line 314, in _bootstrap
+    self.run()
+  File "/usr/local/python3.12.13/lib/python3.12/multiprocessing/process.py", line 108, in run
+    self._target(*self._args, **self._kwargs)
+  File "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/te_fusion/parallel_compilation.py", line 296, in exec_compilation_task
+    worker.loop()
+  File "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/te_fusion/parallel_compilation.py", line 1384, in loop
+    _prerun(task, kwargs)
+  File "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/te_fusion/parallel_compilation.py", line 1316, in _prerun
+    _update_options(task, kwargs)
+  File "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/te_fusion/parallel_compilation.py", line 1282, in _update_options
+    set_kernel_meta_parent_dir(kwargs)
+  File "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/te_fusion/fusion_util.py", line 2640, in set_kernel_meta_parent_dir
+    os.makedirs(kernel_meta_dir, stat.S_IRWXU + stat.S_IRGRP + stat.S_IXGRP)
+  File "<frozen os>", line 215, in makedirs
+  File "<frozen os>", line 225, in makedirs
+OSError: [Errno 30] Read-only file system: '/lab/kernel_meta'
+______________________________ test_mm[6656-9984] ______________________________
+
+k = 6656, n = 9984
+
+    @card
+    @pytest.mark.parametrize(
+        "k,n", [(6656, 1280), (6656, 9984), (4992, 6656), (1024, 6656), (6656, 1024)]
+    )
+    def test_mm(k, n):
+        import torch_npu
+    
+        w = torch.randint(-64, 64, (n, k), dtype=torch.int8)
+        wz = torch_npu.npu_format_cast(w.npu(), 29).T
+        ws = torch.rand(n) * 0.01
+        for m in [1, 4, 6, 8, 16, 32]:
+            x = torch.randint(-64, 64, (m, k), dtype=torch.int8)
+            xs = torch.rand(m) * 0.01
+            xz = torch_npu.npu_format_cast(x.npu(), 29)
+            ref = (x.float() @ w.float().T * ws * xs[:, None]).half()
+>           check(ops.mm(xz, wz, ws.npu(), xs.npu()), ref, 0)
+
+muse_glimmer/tests/test_muse_kernels.py:193: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+y = tensor([[ 0.0000e+00,  0.0000e+00,  0.0000e+00,  ...,  0.0000e+00,
+          0.0000e+00,  0.0000e+00]], device='npu:0', dtype=torch.float16)
+ref = tensor([[-17.0312,  -2.1934,   6.0078,  ...,  -3.6699,  -7.9844,   1.9316]],
+       dtype=torch.float16)
+tol = 0
+
+    def check(y, ref, tol):
+        diff = (y.cpu().float() - ref.float()).abs()
+        print(
+            f"max_abs_diff={diff.max():.8g} mean_abs={diff.mean():.8g} equal={(diff == 0).float().mean():.6f}"
+        )
+>       assert diff.max() <= tol
+E       assert tensor(26.4375) <= 0
+E        +  where tensor(26.4375) = <built-in method max of Tensor object at 0xffff228b81e0>()
+E        +    where <built-in method max of Tensor object at 0xffff228b81e0> = tensor([[17.0312,  2.1934,  6.0078,  ...,  3.6699,  7.9844,  1.9316]]).max
+
+muse_glimmer/tests/test_muse_kernels.py:55: AssertionError
+----------------------------- Captured stdout call -----------------------------
+max_abs_diff=26.4375 mean_abs=3.6380773 equal=0.000000
+______________________________ test_mm[4992-6656] ______________________________
+
+k = 4992, n = 6656
+
+    @card
+    @pytest.mark.parametrize(
+        "k,n", [(6656, 1280), (6656, 9984), (4992, 6656), (1024, 6656), (6656, 1024)]
+    )
+    def test_mm(k, n):
+        import torch_npu
+    
+        w = torch.randint(-64, 64, (n, k), dtype=torch.int8)
+        wz = torch_npu.npu_format_cast(w.npu(), 29).T
+        ws = torch.rand(n) * 0.01
+        for m in [1, 4, 6, 8, 16, 32]:
+            x = torch.randint(-64, 64, (m, k), dtype=torch.int8)
+            xs = torch.rand(m) * 0.01
+            xz = torch_npu.npu_format_cast(x.npu(), 29)
+            ref = (x.float() @ w.float().T * ws * xs[:, None]).half()
+>           check(ops.mm(xz, wz, ws.npu(), xs.npu()), ref, 0)
+
+muse_glimmer/tests/test_muse_kernels.py:193: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+y = tensor([[ 0.0000e+00,  0.0000e+00,  0.0000e+00,  ...,  0.0000e+00,
+          0.0000e+00,  0.0000e+00]], device='npu:0', dtype=torch.float16)
+ref = tensor([[-0.0454,  0.0170,  0.0268,  ...,  0.0320,  0.0346,  0.1295]],
+       dtype=torch.float16)
+tol = 0
+
+    def check(y, ref, tol):
+        diff = (y.cpu().float() - ref.float()).abs()
+        print(
+            f"max_abs_diff={diff.max():.8g} mean_abs={diff.mean():.8g} equal={(diff == 0).float().mean():.6f}"
+        )
+>       assert diff.max() <= tol
+E       assert tensor(0.9663) <= 0
+E        +  where tensor(0.9663) = <built-in method max of Tensor object at 0xfffe7c09c550>()
+E        +    where <built-in method max of Tensor object at 0xfffe7c09c550> = tensor([[0.0454, 0.0170, 0.0268,  ..., 0.0320, 0.0346, 0.1295]]).max
+
+muse_glimmer/tests/test_muse_kernels.py:55: AssertionError
+----------------------------- Captured stdout call -----------------------------
+max_abs_diff=0.96630859 mean_abs=0.12411954 equal=0.000000
+______________________________ test_mm[1024-6656] ______________________________
+
+k = 1024, n = 6656
+
+    @card
+    @pytest.mark.parametrize(
+        "k,n", [(6656, 1280), (6656, 9984), (4992, 6656), (1024, 6656), (6656, 1024)]
+    )
+    def test_mm(k, n):
+        import torch_npu
+    
+        w = torch.randint(-64, 64, (n, k), dtype=torch.int8)
+        wz = torch_npu.npu_format_cast(w.npu(), 29).T
+        ws = torch.rand(n) * 0.01
+        for m in [1, 4, 6, 8, 16, 32]:
+            x = torch.randint(-64, 64, (m, k), dtype=torch.int8)
+            xs = torch.rand(m) * 0.01
+            xz = torch_npu.npu_format_cast(x.npu(), 29)
+            ref = (x.float() @ w.float().T * ws * xs[:, None]).half()
+>           check(ops.mm(xz, wz, ws.npu(), xs.npu()), ref, 0)
+
+muse_glimmer/tests/test_muse_kernels.py:193: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+y = tensor([[ 3.8849e-02, -3.6713e-02, -4.0723e-01,  ...,  1.9934e-01,
+         -1.7041e-01,  2.9755e-02]], device='npu:0', dtype=torch.float16)
+ref = tensor([[-0.0825,  0.0096,  0.0003,  ...,  0.2169, -0.2908, -0.0167]],
+       dtype=torch.float16)
+tol = 0
+
+    def check(y, ref, tol):
+        diff = (y.cpu().float() - ref.float()).abs()
+        print(
+            f"max_abs_diff={diff.max():.8g} mean_abs={diff.mean():.8g} equal={(diff == 0).float().mean():.6f}"
+        )
+>       assert diff.max() <= tol
+E       assert tensor(2.2849) <= 0
+E        +  where tensor(2.2849) = <built-in method max of Tensor object at 0xfffe7c09caf0>()
+E        +    where <built-in method max of Tensor object at 0xfffe7c09caf0> = tensor([[0.1214, 0.0463, 0.4076,  ..., 0.0176, 0.1204, 0.0465]]).max
+
+muse_glimmer/tests/test_muse_kernels.py:55: AssertionError
+----------------------------- Captured stdout call -----------------------------
+max_abs_diff=2.2849121 mean_abs=0.30400598 equal=0.000000
+______________________________ test_mm[6656-1024] ______________________________
+
+k = 6656, n = 1024
+
+    @card
+    @pytest.mark.parametrize(
+        "k,n", [(6656, 1280), (6656, 9984), (4992, 6656), (1024, 6656), (6656, 1024)]
+    )
+    def test_mm(k, n):
+        import torch_npu
+    
+        w = torch.randint(-64, 64, (n, k), dtype=torch.int8)
+        wz = torch_npu.npu_format_cast(w.npu(), 29).T
+        ws = torch.rand(n) * 0.01
+        for m in [1, 4, 6, 8, 16, 32]:
+            x = torch.randint(-64, 64, (m, k), dtype=torch.int8)
+            xs = torch.rand(m) * 0.01
+            xz = torch_npu.npu_format_cast(x.npu(), 29)
+            ref = (x.float() @ w.float().T * ws * xs[:, None]).half()
+>           check(ops.mm(xz, wz, ws.npu(), xs.npu()), ref, 0)
+
+muse_glimmer/tests/test_muse_kernels.py:193: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+y = tensor([[-2.3511e-01, -3.8818e-02, -9.3408e-01,  ..., -3.8306e-01,
+          1.1298e-01,  8.5999e-02]], device='npu:0', dtype=torch.float16)
+ref = tensor([[ 0.0538,  0.2612, -0.0150,  ..., -0.4448, -0.3015,  1.4424]],
+       dtype=torch.float16)
+tol = 0
+
+    def check(y, ref, tol):
+        diff = (y.cpu().float() - ref.float()).abs()
+        print(
+            f"max_abs_diff={diff.max():.8g} mean_abs={diff.mean():.8g} equal={(diff == 0).float().mean():.6f}"
+        )
+>       assert diff.max() <= tol
+E       assert tensor(4.2383) <= 0
+E        +  where tensor(4.2383) = <built-in method max of Tensor object at 0xfffe7c09d180>()
+E        +    where <built-in method max of Tensor object at 0xfffe7c09d180> = tensor([[0.2889, 0.3000, 0.9191,  ..., 0.0618, 0.4145, 1.3564]]).max
+
+muse_glimmer/tests/test_muse_kernels.py:55: AssertionError
+----------------------------- Captured stdout call -----------------------------
+max_abs_diff=4.2382812 mean_abs=0.485286 equal=0.000000
+=============================== warnings summary ===============================
+muse_glimmer/tests/test_muse_kernels.py::test_mm[6656-1280]
+  /usr/local/python3.12.13/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=24) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED muse_glimmer/tests/test_muse_kernels.py::test_mm[6656-1280] - RuntimeE...
+FAILED muse_glimmer/tests/test_muse_kernels.py::test_mm[6656-9984] - assert t...
+FAILED muse_glimmer/tests/test_muse_kernels.py::test_mm[4992-6656] - assert t...
+FAILED muse_glimmer/tests/test_muse_kernels.py::test_mm[1024-6656] - assert t...
+FAILED muse_glimmer/tests/test_muse_kernels.py::test_mm[6656-1024] - assert t...
+5 failed, 1 passed, 37 deselected, 1 warning in 98.96s (0:01:38)

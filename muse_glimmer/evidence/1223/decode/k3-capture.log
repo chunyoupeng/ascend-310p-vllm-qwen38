@@ -1,0 +1,17 @@
+(EngineCore pid=41) INFO 12-23 06:24:24 [kv_cache_utils.py:1168] NPU KV cache size: 175,954 tokens, Maximum concurrency for 172,032 tokens per request: 1.02x
+Capturing CUDA graphs (FULL): 100%|██████████| 3/3 [00:02<00:00,  1.40it/s]
+Capturing CUDA graphs (FULL): 100%|██████████| 3/3 [00:02<00:00,  1.32it/s]
+[Muse DFlash graphs] {"rank": 2, "width": 4, "contiguous": [[1, 0], [1, 3], [2, 0], [4, 0]], "indexed": [1, 2, 4], "context": [null]}
+[Muse DFlash graphs] {"rank": 1, "width": 4, "contiguous": [[1, 0], [1, 3], [2, 0], [4, 0]], "indexed": [1, 2, 4], "context": [null]}
+[Muse DFlash graphs] {"rank": 0, "width": 4, "contiguous": [[1, 0], [1, 3], [2, 0], [4, 0]], "indexed": [1, 2, 4], "context": [null]}
+[Muse DFlash graphs] {"rank": 3, "width": 4, "contiguous": [[1, 0], [1, 3], [2, 0], [4, 0]], "indexed": [1, 2, 4], "context": [null]}
+INFO:     Application startup complete.
+(APIServer pid=1) INFO 12-23 06:25:21 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 3.85, Accepted throughput: 2.11 tokens/s, Drafted throughput: 2.22 tokens/s, Accepted: 57 tokens, Drafted: 60 tokens, Per-position acceptance rate: 1.000, 0.950, 0.900, Avg Draft acceptance rate: 95.0%
+5c089481e37090bd5803041d3d3ee9b3cd1bbeebc866df83f822b805051afc30 2026-12-23T06:20:11.369886468Z ["bash","-c","export PYTHONPATH=\"/opt/muse/muse_glimmer/patches:/opt/muse:${PYTHONPATH:-}\"; exec \"$@\"","--","vllm","serve","/models/muse","--served-model-name","Muse-Glimmer-1.5-30B","meta-models/Muse-Glimmer-1.5-30B","--host","127.0.0.1","--port","18004","--tensor-parallel-size","4","--dtype","float16","--max-model-len","172032","--max-num-batched-tokens","4096","--max-num-seqs","4","--gpu-memory-utilization","0.92","--enable-prompt-tokens-details","--compilation-config","{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[4,8,16]}","--no-async-scheduling","--enable-prefix-caching","--override-generation-config","{\"temperature\":0.6,\"top_p\":0.95,\"top_k\":20}","--enable-auto-tool-choice","--tool-call-parser","muse_glimmer","--reasoning-parser","muse_glimmer","--quantization","ascend","--speculative-config","{\"method\":\"dflash\",\"model\":\"/models/dflash\",\"num_speculative_tokens\":3,\"draft_tensor_parallel_size\":4}","--limit-mm-per-prompt","{\"video\":0}","--block-size","128","--kv-cache-memory-bytes","5200000000"]
+1b54253cecdc708f04e63570c4b23dbe551083056839d612776f58457f7aa43e  muse_glimmer/patches/dflash2/dflash2_muse_310p.py
+bbdf30324338b0cd8be962ce9b9e894da41e9be70b5bae0c743fa1786048e0db  muse_glimmer/patches/dflash2/sampling_muse_310p.py
+9ecf795b89da7cdcd1ff7639f2ea0f94b9a2a70670ddf701a3950bb5bf2140b0  muse_glimmer/patches/dflash2/overlap.py
+5c0fc730dd5b22f217d3fe8be313ce250bcff2759582583a94d25e1f6e692781  qwen38_v2/patches/dflash2_opt_27b.py
+6165b36aad655b3dbaf71e40443020654d7fc1a1755050610bc04a804a80663e  muse_glimmer/csrc/build/libmuse_mm.so
+0bd292b1073d68a2dbc9f7722e5e4b32d1a6af99c5716e9843a5c9b8da85f65e  muse_glimmer/csrc/libdflash2_muse_ascendc_310p.so
+93e9a939e603d65a3064a6e8050cc26aceaedd9e597aa9041f5a6feece5fc6a7  muse_glimmer/dflash/phases.py

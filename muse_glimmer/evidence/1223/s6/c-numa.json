@@ -1,0 +1,29 @@
+{
+  "utc": "2026-12-23T04:15:16Z",
+  "host": "ljsan1",
+  "container": "muse-s6-1223a",
+  "cpu_nodes": ["0-31", "32-63"],
+  "sample": "after 14000 low warmup and first measured request",
+  "source": "Inside the TP4 container, group /proc/<pid>/task/*/status Cpus_allowed_list by worker. For each worker read the /dev/shm/vllm_shm_* file mapping in /proc/<pid>/numa_maps. Rank from worker startup PID markers and sched_getaffinity. N0/N1 are mapped pages at sampling, not initial page placement or unique page counts across processes.",
+  "page_kib": 4,
+  "workers": [
+    {"rank": 0, "pid": 73, "main": "2-13", "threads": {"2-13": 91, "0-63": 6}, "N0": 89089, "N1": 70144},
+    {"rank": 1, "pid": 72, "main": "18-29", "threads": {"18-29": 90, "0-63": 6}, "N0": 90001, "N1": 71708},
+    {"rank": 2, "pid": 74, "main": "34-45", "threads": {"34-45": 90, "0-63": 6}, "N0": 71680, "N1": 89792},
+    {"rank": 3, "pid": 75, "main": "50-61", "threads": {"50-61": 90, "0-63": 6}, "N0": 72062, "N1": 89984}
+  ],
+  "markers": [
+    "Muse pre-SHM TP1 CPUs=[18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]",
+    "Muse pre-SHM TP3 CPUs=[50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61]",
+    "Muse pre-SHM TP0 CPUs=[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]",
+    "Muse pre-SHM TP2 CPUs=[34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45]",
+    "[shm_v8] TP4 tiles=16 direct=0 min_rows=512 votes=14549008,14549008,14549008,14549008 large_overlap=1",
+    "[shm_v8] pipeline dispatched, rows=1728 tiles=16 direct=0 requested_threads=10 slots=1 lane_gather=1 local=1"
+  ],
+  "attention_source_dir": "/vllm-workspace/vllm-ascend/vllm_ascend/_310p/attention/",
+  "attention_sha256": {
+    "attention_v1.py": "de82b41f8ee76ffbee3c5e2a2f28b76aab6b0bcfec426a0c4b40d0a1840fec2b",
+    "attention_mask.py": "596578b488d4c89efb55ec287bd7f580ff2abaa3f9160b470c2fc66aa8189f6e",
+    "metadata_builder.py": "64ad26e8eea72f3f44a01b8b6b670ef3b1f7b2ef2c9cf686fbd78904b99659bd"
+  }
+}

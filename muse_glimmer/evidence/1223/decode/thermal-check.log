@@ -1,0 +1,77 @@
+Wed Dec 23 04:26:36 AM UTC 2026
+| 0       310P3                 | OK              | NA           73                9287  / 9287          |
+| 96      310P3                 | OK              | NA           71                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           70                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           82                9287  / 9287          |
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+	Temperature (C)                : 82
+Wed Dec 23 04:27:50 AM UTC 2026
+| 0       310P3                 | OK              | NA           73                9287  / 9287          |
+| 96      310P3                 | OK              | NA           70                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           70                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           84                9287  / 9287          |
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+Wed Dec 23 04:29:53 AM UTC 2026
+| 0       310P3                 | OK              | NA           60                9287  / 9287          |
+| 96      310P3                 | OK              | NA           60                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           59                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           71                9287  / 9287          |
+board=0
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=96
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=32768
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=32896
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+	DDR Usage Rate(%)              : 95
+	DDR Hugepages Usage Rate(%)    : 100
+	Aicore Usage Rate(%)           : 0
+	Aicpu Usage Rate(%)            : 0
+	Ctrlcpu Usage Rate(%)          : 1
+	Vectorcore Usage Rate(%)       : 0
+	DDR Bandwidth Usage Rate(%)    : 51
+	DVPP VDEC Usage Rate(%)        : 0
+/sys/class/hwmon/hwmon0/name acpitz
+Wed Dec 23 04:30:42 AM UTC 2026
+| 0       310P3                 | OK              | NA           58                9287  / 9287          |
+| 96      310P3                 | OK              | NA           59                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           57                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           68                9287  / 9287          |
+Wed Dec 23 04:31:14 AM UTC 2026
+| 0       310P3                 | OK              | NA           57                9287  / 9287          |
+| 96      310P3                 | OK              | NA           57                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           56                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           67                9287  / 9287          |
+Wed Dec 23 04:31:46 AM UTC 2026
+| 0       310P3                 | OK              | NA           57                9287  / 9287          |
+| 96      310P3                 | OK              | NA           57                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           56                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           66                9287  / 9287          |
+Wed Dec 23 04:32:19 AM UTC 2026
+| 0       310P3                 | OK              | NA           56                9287  / 9287          |
+| 96      310P3                 | OK              | NA           57                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           55                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           66                9287  / 9287          |
+Wed Dec 23 04:32:51 AM UTC 2026
+| 0       310P3                 | OK              | NA           56                9287  / 9287          |
+| 96      310P3                 | OK              | NA           56                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           55                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           64                9287  / 9287          |
+Wed Dec 23 04:33:23 AM UTC 2026
+| 0       310P3                 | OK              | NA           55                9287  / 9287          |
+| 96      310P3                 | OK              | NA           56                9287  / 9287          |
+| 32768   310P3                 | OK              | NA           54                9287  / 9287          |
+| 32896   310P3                 | OK              | NA           64                9287  / 9287          |

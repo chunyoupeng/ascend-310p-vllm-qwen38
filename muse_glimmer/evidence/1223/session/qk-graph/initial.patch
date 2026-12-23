@@ -1,0 +1,51 @@
+--- a/muse_glimmer/s6/hot_qk.sh
++++ b/muse_glimmer/s6/hot_qk.sh
+@@ -20,5 +20,5 @@
+   -e MUSE_LAB_MAX_C=68 -e OMP_NUM_THREADS=1 -e TASK_QUEUE_ENABLE=1 \
+   -w /tmp --entrypoint bash quay.io/ascend/vllm-ascend:v0.34.0rc1-310p -ec '
+     export PYTHONPATH="/lab:${PYTHONPATH:-}"
+-    exec timeout -k 5 300 python3 -B -u -m muse_glimmer.s6.bench_hot_qk "$@"
+-  ' -- "$@"
++    exec timeout -k 5 210 python3 -B -u -m muse_glimmer.s6.bench_hot_qk
++  '
+--- a/muse_glimmer/s6/bench_hot_qk.py
++++ b/muse_glimmer/s6/bench_hot_qk.py
+@@ -1,7 +1,6 @@
+ """Isolated NPU microbenchmark: 39 RoPE and 13 NoPE Q/K stages, no model TPS claim."""
+ from __future__ import annotations
+ 
+-import argparse
+ import ast
+ from dataclasses import asdict
+ import hashlib
+@@ -84,9 +83,6 @@
+ 
+ @torch.inference_mode()
+ def main():
+-    parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument('--capture', action='store_true', help='diagnose unsupported eager graph operations')
+-    args = parser.parse_args()
+     initial = gate()
+     torch.npu.set_device(0)
+     torch.set_num_threads(1)
+@@ -102,17 +98,15 @@
+         pos, x = inputs(rows, 0)
+         def pair(fn):
+             return [lambda p, z, layer=layer: fn(layer, p, z) for layer in layers]
+-        variants = {'eager': pair(native), 'joint': pair(joint)}
+-        if args.capture:
+-            variants['graph'] = [capture(native, layer, pos, x) for layer in layers]
++        variants = {'eager': pair(native), 'joint': pair(joint),
++                    'graph': [capture(native, layer, pos, x) for layer in layers]}
+         timings = {k: [] for k in variants}
+         exact = dict.fromkeys(variants, True)
+         for i in range(4):
+             pos, x = inputs(rows, i + 1)
+             baseline = [[y.cpu().contiguous() for y in op(pos, x)] for op in variants['eager']]
+             names = list(variants)
+-            pivot = i % len(names)
+-            for name in names[pivot:] + names[:pivot]:
++            for name in names[i % 3:] + names[:i % 3]:
+                 pair_ops = variants[name]
+                 diffs = []
+                 for expected, op in zip(baseline, pair_ops):

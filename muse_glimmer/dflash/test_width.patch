@@ -1,0 +1,44 @@
+--- a/muse_glimmer/tests/test_dflash2_muse.py
++++ b/muse_glimmer/tests/test_dflash2_muse.py
+@@ -82,7 +82,7 @@
+         d.load_config(checkpoint)
+ 
+ 
+-@pytest.mark.parametrize("width", [8, 16])
++@pytest.mark.parametrize("width", [4, 6, 8, 16])
+ def test_slots_and_sparse_walk(checkpoint, width, monkeypatch):
+     monkeypatch.setenv("MUSE_DFLASH2_BLOCK_SIZE", str(width))
+     n = width - 1
+@@ -112,6 +112,10 @@
+     )
+     torch.testing.assert_close(dp.sum(-1), torch.ones_like(dp[..., 0]))
+     spec._store_sparse_draft_probs(idx, ids, dp, dt, valid)
++    assert spec._slot_is_prob.stride(0) * 4 % 32 == 0
++    assert spec._slot_draft_tokens.stride(0) * 4 % 32 == 0
++    assert not spec._slot_is_prob[[0, 2]].any()
++    assert not spec._slot_is_prob[:, n:].any()
+     batch = NS(
+         num_reqs=2,
+         idx_mapping_np=idx.numpy(),
+@@ -126,6 +130,12 @@
+     mixed = s._extract_sparse_draft_probs(spec, batch, 4)
+     assert mixed.valid_mask.tolist() == [1, 1, 0, 0]
+     assert mixed.draft_tokens[:2].tolist() == dt[0, :2].tolist()
++    batch.idx_mapping = torch.tensor([1, 2])
++    batch.idx_mapping_np = batch.idx_mapping.numpy()
++    batch.cu_num_logits_np = np.array([0, width, 2 * width])
++    adjacent = s._extract_sparse_draft_probs(spec, batch, 2 * width)
++    assert adjacent.draft_tokens.is_contiguous() and adjacent.valid_mask.is_contiguous()
++    assert adjacent.draft_tokens.tolist() == dt[1].tolist() + [-1] * (width + 1)
+     spec._slot_req_id[3] = "reused"
+     spec.add_request(3)
+     assert spec._slot_req_id[3] is None
+@@ -139,7 +149,7 @@
+         d.load_config(checkpoint, 12)
+ 
+ 
+-@pytest.mark.parametrize("width", [8, 16])
++@pytest.mark.parametrize("width", [4, 6, 8, 16])
+ def test_accept_identical(width):
+     x = np.linspace(-4.0, 4.0, 40)
+     params = dict(

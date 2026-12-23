@@ -1,0 +1,4 @@
+2026-12-23T04:12:53.498058908Z [Muse ViT timing] {"rank": 0, "end_ns": 1797999173497825620, "elapsed_s": 0.5983270648866892, "shapes": [[640, 6656]], "video": false}
+2026-12-23T04:16:13.505745718Z [Muse ViT timing] {"rank": 0, "end_ns": 1797999373505492030, "elapsed_s": 0.5838369792327285, "shapes": [[640, 6656]], "video": false}
+2026-12-23T04:19:33.497376298Z [Muse ViT timing] {"rank": 0, "end_ns": 1797999573497108089, "elapsed_s": 0.5840861704200506, "shapes": [[640, 6656]], "video": false}
+2026-12-23T04:22:17.267750306Z [Muse ViT timing] {"rank": 0, "end_ns": 1797999737267479778, "elapsed_s": 0.588904214091599, "shapes": [[640, 6656]], "video": false}

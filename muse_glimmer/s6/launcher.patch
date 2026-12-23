@@ -1,0 +1,10 @@
+--- a/muse_glimmer/scripts/launch_prod_muse.sh
++++ b/muse_glimmer/scripts/launch_prod_muse.sh
+@@ -65,6 +65,7 @@
+     exit 1
+   fi
+   WAVE_ARGS+=(-v "$MUSE_WAVE_KEY:/run/muse-wave-key:ro"
++              -e "MUSE_WAVE_TAIL_ALIGNMENT=${MUSE_WAVE_TAIL_ALIGNMENT:-32}"
+               -e "MUSE_WAVE_ROLE=$MUSE_WAVE_ROLE" -e "MUSE_WAVE_HOSTS=${MUSE_WAVE_HOSTS:?}"
+               -e "MUSE_WAVE_LIMITS=${MUSE_WAVE_LIMITS:?}" -e "MUSE_WAVE_PORT=${MUSE_WAVE_PORT:-18164}")
+   PLUGINS+=",muse_glimmer.csrc.wave_runtime"

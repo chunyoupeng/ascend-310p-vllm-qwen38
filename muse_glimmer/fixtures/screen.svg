@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="896" height="560" viewBox="0 0 896 560">
+  <rect width="896" height="560" fill="#edf2f8"/>
+  <rect width="896" height="62" fill="#152844"/>
+  <rect x="170" y="118" width="556" height="340" rx="16" fill="white"/>
+  <rect x="230" y="251" width="436" height="100" rx="12" fill="#e9f3ff"/>
+  <g font-family="sans-serif" fill="#153350">
+    <text x="32" y="41" font-size="26" fill="white">Sample dashboard</text>
+    <g text-anchor="middle">
+      <text x="448" y="204" font-size="36">Verification code</text>
+      <text x="448" y="324" font-size="64" letter-spacing="6" font-weight="bold">735842</text>
+      <text x="448" y="410" font-size="20" fill="#536880">Synthetic test data</text>
+    </g>
+  </g>
+</svg>

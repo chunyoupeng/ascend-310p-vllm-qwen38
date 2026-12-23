@@ -1,0 +1,29 @@
+Wed Dec 23 07:02:25 AM UTC 2026
+vllm:num_requests_running{engine="0",model_name="Muse-Glimmer-1.5-30B"} 0.0
+vllm:num_requests_waiting{engine="0",model_name="Muse-Glimmer-1.5-30B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="stop",model_name="Muse-Glimmer-1.5-30B"} 3.0
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Muse-Glimmer-1.5-30B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="abort",model_name="Muse-Glimmer-1.5-30B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="error",model_name="Muse-Glimmer-1.5-30B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="repetition",model_name="Muse-Glimmer-1.5-30B"} 0.0
+no_markers
+| 0       310P3                 | OK              | NA           52                9283  / 9283          |
+| 96      310P3                 | OK              | NA           60                9283  / 9283          |
+| 32768   310P3                 | OK              | NA           51                9283  / 9283          |
+| 32896   310P3                 | OK              | NA           56                9283  / 9283          |
+board=0
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=96
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=32768
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=32896
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA

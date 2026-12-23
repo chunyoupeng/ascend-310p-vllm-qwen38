@@ -1,0 +1,67 @@
+--- a/muse_glimmer/bench/wave_gateway.py
++++ b/muse_glimmer/bench/wave_gateway.py
+@@ -178,6 +178,8 @@
+                     payload['vllm_xargs'] = dict(payload['vllm_xargs'], wave_recv_ahead=1)
+                 if wave and os.getenv('MUSE_WAVE_STAGGER_TAIL') == '1':
+                     payload['vllm_xargs'] = dict(payload['vllm_xargs'], wave_stagger_tail=1)
++                if wave and os.getenv('MUSE_WAVE_FENCE_TRACE') == '1':
++                    payload['vllm_xargs'] = dict(payload['vllm_xargs'], wave_fence_trace=1)
+                 body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+                 conn.request(self.command, self.path, body, {'Content-Type': 'application/json'})
+                 with conn.getresponse() as resp:
+--- a/muse_glimmer/csrc/wave_runtime.py
++++ b/muse_glimmer/csrc/wave_runtime.py
+@@ -58,6 +58,7 @@
+         self.layer = 0
+         self.wait = 0.
+         self.stagger_layers = 0
++        self.fences = [] if role == 'C' and req.sampling_params.extra_args.get('wave_fence_trace') == 1 else None
+         self.stagger_tail = role == 'C' and req.sampling_params.extra_args.get('wave_stagger_tail') == 1
+         self.phases = []
+         self.receiver = None
+@@ -246,6 +247,16 @@
+               stagger_tail=wave.stagger_tail, stagger_layers=wave.stagger_layers, profile_us=profile,
+               kv=wave.audit.hexdigest() if wave.audit is not None and role != 'C' else None),
+               separators=(',', ':')), flush=True)
++        if wave.fences is not None:
++            # Diagnostic only. Print after all ACKs, in lines below PIPE_BUF.
++            from time import monotonic_ns, time_ns
++            offset_us = (time_ns() - monotonic_ns()) // 1000
++            for first in range(0, len(wave.fences), 48):
++                record = dict(session=session, rank=rank, first=first,
++                              wall_offset_us=offset_us,
++                              calls=wave.fences[first:first + 48])
++                print('[Muse fence] ' + json.dumps(record, separators=(',', ':')),
++                      flush=True)
+         return result
+ 
+     cls.execute_model = execute
+--- a/muse_glimmer/csrc/prefill_pipeline.py
++++ b/muse_glimmer/csrc/prefill_pipeline.py
+@@ -186,7 +186,25 @@
+                 y = attn.apply_output_gate(attended[span], source[span])
+                 return _local(attn.o_proj, y)
+ 
+-            return _schedule(torch, *transport, self, x, None, rms_add, three=True, project=project)
++            selected = transport
++            if wave is not None and wave.fences is not None:
++                # Synchronous V8 already drains side at entry. Expose that
++                # wait separately; never synchronize the independent main
++                # stream here. Timestamps share the host's monotonic epoch.
++                from time import monotonic_ns
++                side, reduce = transport
++
++                def timed(dst, src):
++                    entered = monotonic_ns()
++                    side.synchronize()
++                    ready = monotonic_ns()
++                    reduce(dst, src)
++                    done = monotonic_ns()
++                    wave.fences.append((wave.layer - 1, len(src), entered // 1000,
++                                        ready // 1000, done // 1000))
++
++                selected = side, timed
++            return _schedule(torch, *selected, self, x, None, rms_add, three=True, project=project)
+         y = attn.before_output_projection(positions, normed)
+         projected = _local(attn.o_proj, y)
+         del normed, y

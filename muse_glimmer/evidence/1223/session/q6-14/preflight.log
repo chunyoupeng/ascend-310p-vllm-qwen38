@@ -1,0 +1,14 @@
+Wed Dec 23 06:51:00 AM UTC 2026
+5: enp125s0f3    inet 192.168.1.14/24 brd 192.168.1.255 scope global enp125s0f3\       valid_lft forever preferred_lft forever
+14bf87b53987
+LISTEN 0      100    0.0.0.0:8000 0.0.0.0:* users:(("python3",pid=2573246,fd=6))
+python3 /tmp/tcp_fwd_8000_8004.py
+| 0       310P3                 | OK              | NA           48                0     / 0             |
+| 96      310P3                 | OK              | NA           50                0     / 0             |
+| 32768   310P3                 | OK              | NA           48                0     / 0             |
+| 32896   310P3                 | OK              | NA           55                0     / 0             |
+| No running processes found in NPU 0                                                                    |
+| No running processes found in NPU 96                                                                   |
+| No running processes found in NPU 32768                                                                |
+| No running processes found in NPU 32896                                                                |
+{"ready": true, "sampled_at": "2026-12-23T06:51:01.466857+00:00", "temperatures_c": {"local": {"0": 49.0, "96": 50.0, "32768": 48.0, "32896": 55.0}}, "elapsed_s": 1.082, "polls": 1, "error": null, "max_c_exclusive": 60}

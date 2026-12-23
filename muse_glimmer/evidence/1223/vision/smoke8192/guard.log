@@ -1,0 +1,11 @@
+2026-12-23T07:02:31.852747114Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 0, "phase": "prefill", "temperatures_c": {"0": 49.0, "96": 56.0, "32768": 54.0, "32896": 56.0}, "waited_s": 1.108}
+2026-12-23T07:02:34.419314430Z [Muse capacity block] {"total": 8192, "start": 0, "end": 4096}
+2026-12-23T07:02:35.524201585Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 4096, "phase": "prefill", "temperatures_c": {"0": 54.0, "96": 62.0, "32768": 57.0, "32896": 60.0}, "waited_s": 2.213}
+2026-12-23T07:02:37.740927432Z [Muse capacity block] {"total": 8192, "start": 4096, "end": 8192}
+2026-12-23T07:02:38.849364823Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 8192, "phase": "decode", "temperatures_c": {"0": 53.0, "96": 62.0, "32768": 61.0, "32896": 63.0}, "waited_s": 3.321}
+2026-12-23T07:02:40.725218156Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 8230, "phase": "decode", "temperatures_c": {"0": 53.0, "96": 61.0, "32768": 59.0, "32896": 60.0}, "waited_s": 4.416}
+2026-12-23T07:02:42.172034034Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 8262, "phase": "decode", "temperatures_c": {"0": 53.0, "96": 61.0, "32768": 59.0, "32896": 60.0}, "waited_s": 5.519}
+2026-12-23T07:02:44.142106904Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 8294, "phase": "decode", "temperatures_c": {"0": 54.0, "96": 61.0, "32768": 59.0, "32896": 61.0}, "waited_s": 6.625}
+2026-12-23T07:02:46.032241124Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 8326, "phase": "decode", "temperatures_c": {"0": 55.0, "96": 61.0, "32768": 59.0, "32896": 61.0}, "waited_s": 7.732}
+2026-12-23T07:02:47.568173637Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 8364, "phase": "decode", "temperatures_c": {"0": 55.0, "96": 62.0, "32768": 60.0, "32896": 61.0}, "waited_s": 8.84}
+2026-12-23T07:02:49.545085384Z [Muse capacity step] {"status": "ready", "total": 8192, "done": 8397, "phase": "decode", "temperatures_c": {"0": 55.0, "96": 63.0, "32768": 60.0, "32896": 61.0}, "waited_s": 9.955}

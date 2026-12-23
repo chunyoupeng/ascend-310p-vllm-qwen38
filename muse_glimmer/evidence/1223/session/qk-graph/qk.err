@@ -1,0 +1,23 @@
+[W1223 06:02:31.293470585 NPUCachingAllocator.cpp:204] Warning: The current CANN and HDK(driver) versions require processing for 32 padding size, with memory allocation. (function operator())
+NPUGraph: ERROR — capture failed: RuntimeError: Cannot run aclop operators during NPU graph capture. Current working aclop is Slice. If you need this call to be captured, please try to set torch.npu.config.allow_internal_format = False. If still fail, the operator needs aclnn implementation and please file an issue. Current npuStreamCaptureStatus: npuStreamCaptureStatusActive
+[ERROR] 2026-12-23-06:04:09 (PID:7, Device:0, RankID:-1) ERR00007 PTA feature not supported, graph_id=281469421226320, stream=<torch_npu.npu.Stream device=npu:0 npu_stream=0xaaab1e719720>, pool=(), device=0
+NPUGRAPH DFX common causes: default stream, CPU ops, multi-device tensors, dynamic control flow on tensor values
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/lab/muse_glimmer/s6/bench_hot_qk.py", line 134, in <module>
+    main()
+  File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/lab/muse_glimmer/s6/bench_hot_qk.py", line 102, in main
+    'graph': [capture(native, layer, pos, x) for layer in layers]}
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/lab/muse_glimmer/s6/bench_hot_qk.py", line 55, in capture
+    q, k, _ = fn(layer, static_pos, static_x)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/overlay.py", line 239, in attend
+    q = q.reshape(-1, self.head_dim)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: Cannot run aclop operators during NPU graph capture. Current working aclop is Slice. If you need this call to be captured, please try to set torch.npu.config.allow_internal_format = False. If still fail, the operator needs aclnn implementation and please file an issue. Current npuStreamCaptureStatus: npuStreamCaptureStatusActive
+[ERROR] 2026-12-23-06:04:09 (PID:7, Device:0, RankID:-1) ERR00007 PTA feature not supported

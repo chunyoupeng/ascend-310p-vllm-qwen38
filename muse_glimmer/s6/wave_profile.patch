@@ -1,0 +1,91 @@
+--- a/muse_glimmer/csrc/prefill_pipeline.py
++++ b/muse_glimmer/csrc/prefill_pipeline.py
+@@ -174,6 +174,9 @@
+                 raise RuntimeError('expected bias-free Muse W8A8 TP4 row projections')
+         if mode == 'stagger':
++            from . import wave_runtime
++            if wave_runtime._active is not None:
++                wave_runtime._active.stagger_layers += 1
+             attended = attn.attend(positions, normed)
+ 
+             def project(span, source=normed):
+                 y = attn.apply_output_gate(attended[span], source[span])
+--- a/muse_glimmer/csrc/wave_runtime.py
++++ b/muse_glimmer/csrc/wave_runtime.py
+@@ -55,6 +55,9 @@
+         self.buffers = []
+         self.layer = 0
+         self.wait = 0.
++        self.stagger_layers = 0
++        self.phases = []
++        self.last = perf_counter()
+ 
+     def buffer(self, count):
+         import torch
+@@ -65,6 +68,7 @@
+         return buf
+ 
+     def process(self, impl, key, value, md):
++        entry = perf_counter()
+         from .wave_tokens import TokenPlan, export_tokens
+         i = self.layer
+         full = i % 4 == 3
+@@ -90,13 +94,15 @@
+         bufs = {src: self.buffer(n) for src, (_, n) in incoming.items()}
+         t = perf_counter()
+         self.wire.exchange(i, send, {src: _view(buf) for src, buf in bufs.items()})
+-        self.wait += perf_counter() - t
++        received = mapped = perf_counter()
++        self.wait += received - t
+         if incoming:
+             # Restrict validation to the live absolute table. Padded columns
+             # after this request may contain recycled physical IDs.
+             width = (self.end + page - 1) // page
+             table = tuple(md.block_tables[0, :width].cpu().tolist())
+             if len(table) != width:
+                 raise RuntimeError('short absolute block table')
++            mapped = perf_counter()
+             for src, (start, n) in incoming.items():
+                 ident = (table, start, n, page, capacity)
+@@ -104,6 +110,10 @@
+                     self.plans[ident] = TokenPlan(table, start=start, count=n, page_size=page,
+                                                   capacity=capacity, owned=self.owned, device=k.device)
+                 self.plans[ident].fill(k, v, bufs[src])
++        done = perf_counter()
++        self.phases.append((entry - self.last, t - entry, received - t,
++                            mapped - received, done - mapped))
++        self.last = done
+         self.layer += 1
+ 
+ 
+@@ -154,6 +164,7 @@
+         t = perf_counter()
+         wire = WaveWire(role, rank, hosts, port, topic, secret, rows, timeout=18)
+         wave = Wave(wire, role, rows, req, opts.get('wave_audit') == 1)
++        setup = wave.last - t
+         _active = wave
+         try:
+             result = original(self, batch, *args, **kwargs)
+@@ -161,11 +172,20 @@
+                 raise RuntimeError(f'incomplete wave execution, layers={wave.layer}')
+         finally:
+             _active = None
++            drained = perf_counter()
+             wire.close()
++        end = perf_counter()
++        # Nonoverlapping host intervals. No extra device synchronization. Keep
++        # the whole rank trace small enough for one line in the shared log.
++        profile = dict(setup=round(setup * 1e6), tail=round((drained - wave.last) * 1e6),
++                       close=round((end - drained) * 1e6),
++                       layers=[[round(x * 1e6) for x in row] for row in wave.phases])
+         print('[Muse wave] ' + json.dumps(dict(session=session, role=role, rank=rank,
+-              start=start, rows=count, layers=wave.layer, wait_s=wave.wait, elapsed_s=perf_counter() - t,
+-              kv=wave.audit.hexdigest() if wave.audit is not None and role != 'C' else None)), flush=True)
++              start=start, rows=count, layers=wave.layer, wait_s=wave.wait, elapsed_s=end - t,
++              stagger_layers=wave.stagger_layers, profile_us=profile,
++              kv=wave.audit.hexdigest() if wave.audit is not None and role != 'C' else None),
++              separators=(',', ':')), flush=True)
+         return result
+ 
+     cls.execute_model = execute
+ 

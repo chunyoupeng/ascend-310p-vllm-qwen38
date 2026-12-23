@@ -1,0 +1,118 @@
+--- a/muse_glimmer/csrc/mm.cpp
++++ b/muse_glimmer/csrc/mm.cpp
+@@ -71,7 +71,8 @@
+     // Last interleaved wave can contain just four stripes.
+     constexpr uint32_t STEP = NT * CORES;
+     const uint32_t tiles = (n - first + STEP - 1) / STEP;
+-    const uint32_t xsWords = xsStride == 8 ? (M * 8) : (((M + 7) / 8) * 8);
++    const uint32_t xsWords = M * xsStride;
++    const bool scalarScales = xsWords < 8;
+     GlobalTensor<int8_t> x, w;
+     GlobalTensor<float> ws, xs;
+     GlobalTensor<half> out;
+@@ -98,7 +99,7 @@
+     pipe.InitBuffer(cBuf, MP * NT * 4);
+     pipe.InitBuffer(dotBuf, MP * NT * 4);
+     pipe.InitBuffer(wsBuf, tiles * NT * 4);
+-    pipe.InitBuffer(xsBuf, xsWords * 4);
++    pipe.InitBuffer(xsBuf, scalarScales ? 32 : xsWords * 4);
+     pipe.InitBuffer(tmpBuf, MP * NT * 4);
+     pipe.InitBuffer(ndBuf, M * NT * 4);
+     pipe.InitBuffer(outBuf, M * NT * 2);
+@@ -109,8 +110,11 @@
+     auto tmp = tmpBuf.Get<float>(), nd = ndBuf.Get<float>();
+     auto y = outBuf.Get<half>();
+ 
+-    DataCopy(rowScales, xs, xsWords);
+-    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
++    // Never read an entire 32-byte transaction from short contiguous scales.
++    if (!scalarScales) {
++        DataCopy(rowScales, xs, xsWords);
++        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
++    }
+     DataCopy(colScales, ws[first], DataCopyParams(tiles, NT / 8, (STEP - NT) / 8, 0));
+     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+     if (packed) {
+@@ -123,9 +127,10 @@
+     }
+     Fetch<NT>(w1, w, first, k, n);
+     SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+-    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
++    if (!scalarScales) WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+     float tokenScale[M];
+-    for (uint32_t i = 0; i < M; ++i) tokenScale[i] = rowScales.GetValue(i * xsStride);
++    for (uint32_t i = 0; i < M; ++i)
++        tokenScale[i] = scalarScales ? xs.GetValue(i) : rowScales.GetValue(i * xsStride);
+     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+     DataCopyEnhancedParams opt;
+     opt.blockMode = BlockMode::BLOCK_MODE_MATRIX;
+@@ -166,7 +171,10 @@
+     __gm__ uint8_t* x, __gm__ uint8_t* w, __gm__ uint8_t* ws,
+     __gm__ uint8_t* xs, __gm__ uint8_t* out,
+     uint32_t m, uint32_t k, uint32_t n, uint32_t stride, uint32_t packed) {
+-    if (m == 8) RunQ8NzMm<8,16,64>(x,w,ws,xs,out,k,n,0,stride,packed);
++    if (m == 1) RunQ8NzMm<1,16,64>(x,w,ws,xs,out,k,n,0,stride,packed);
++    else if (m == 4) RunQ8NzMm<4,16,64>(x,w,ws,xs,out,k,n,0,stride,packed);
++    else if (m == 6) RunQ8NzMm<6,16,64>(x,w,ws,xs,out,k,n,0,stride,packed);
++    else if (m == 8) RunQ8NzMm<8,16,64>(x,w,ws,xs,out,k,n,0,stride,packed);
+     else if (m == 16) RunQ8NzMm<16,16,64>(x,w,ws,xs,out,k,n,0,stride,packed);
+     // 32 x 6656 plus two 64 x 6656 panels would overflow L1 by 16 KiB.
+     else if (k == 6656) RunQ8NzMm<32,32,32>(x,w,ws,xs,out,k,n,0,stride,packed);
+@@ -177,7 +185,7 @@
+     uint8_t* ws, uint8_t* xs, uint8_t* out,
+     uint32_t m, uint32_t k, uint32_t n, uint32_t stride, uint32_t packed) {
+     if (!x || !w || !ws || !xs || !out || (stride != 1 && stride != 8) ||
+-        (m != 8 && m != 16 && m != 32)) return -1;
++        (m != 1 && m != 4 && m != 6 && m != 8 && m != 16 && m != 32)) return -1;
+     if (!((k == 6656 && (n == 9984 || n == 1280 || n == 1024)) ||
+           ((k == 4992 || k == 1024) && n == 6656))) return -2;
+     muse_mm<<<CORES,nullptr,stream>>>(x,w,ws,xs,out,m,k,n,stride,packed);
+--- a/muse_glimmer/csrc/ops.py
++++ b/muse_glimmer/csrc/ops.py
+@@ -184,7 +184,7 @@
+     m, k = x.shape
+     n = w.size(1)
+     if (
+-        m not in (8, 16, 32)
++        m not in (1, 4, 6, 8, 16, 32)
+         or w.shape != (k, n)
+         or x.stride() != (k, 1)
+         or w.stride() != (1, k)
+--- a/muse_glimmer/csrc/dispatcher.py
++++ b/muse_glimmer/csrc/dispatcher.py
+@@ -25,7 +25,7 @@
+     import torch_npu
+ 
+     quantized, xs = torch_npu.npu_dynamic_quant(x)
+-    if x.size(0) in (8, 16, 32) and torch_npu.get_npu_format(weight) == 29:
++    if x.size(0) in (1, 4, 6, 8, 16, 32) and torch_npu.get_npu_format(weight) == 29:
+         return ops.mm(quantized, weight, scale, xs)
+     return torch_npu.npu_quant_matmul(
+         quantized, weight, scale, pertoken_scale=xs, output_dtype=x.dtype
+--- a/muse_glimmer/tests/test_muse_kernels.py
++++ b/muse_glimmer/tests/test_muse_kernels.py
+@@ -185,13 +185,23 @@
+     w = torch.randint(-64, 64, (n, k), dtype=torch.int8)
+     wz = torch_npu.npu_format_cast(w.npu(), 29).T
+     ws = torch.rand(n) * 0.01
+-    for m in [8, 16, 32]:
++    for m in [1, 4, 6, 8, 16, 32]:
+         x = torch.randint(-64, 64, (m, k), dtype=torch.int8)
+         xs = torch.rand(m) * 0.01
+         xz = torch_npu.npu_format_cast(x.npu(), 29)
+         ref = (x.float() @ w.float().T * ws * xs[:, None]).half()
+         check(ops.mm(xz, wz, ws.npu(), xs.npu()), ref, 0)
+         check(ops.mm(x.npu(), wz, ws.npu(), xs.npu()), ref, 0)
++        if m < 8:
++            # Replay with changed per-token FP32 scales, including the short last row.
++            x_nd, ws_npu, xs_npu = x.npu(), ws.npu(), xs.npu()
++            graph = torch.npu.NPUGraph()
++            with torch.npu.graph(graph):
++                y = ops.mm(x_nd, wz, ws_npu, xs_npu)
++            for factor in (.5, 2.):
++                xs_npu.copy_((xs * factor).npu())
++                graph.replay()
++                check(y, (x.float() @ w.float().T * ws * (xs * factor)[:, None]).half(), 0)
+ 
+ 
+ @card

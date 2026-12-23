@@ -1,0 +1,82 @@
+CooldownResult(ready=True, sampled_at='2026-12-23T05:53:45.166618+00:00', temperatures_c={'local': {0: 51.0, 96: 59.0, 32768: 50.0, 32896: 55.0}}, elapsed_s=19.33, polls=4, error=None, max_c_exclusive=60)
+0 {'Health Status': 'OK', 'Error Code': 'NA', 'Error Information': 'NA'}
+96 {'Health Status': 'OK', 'Error Code': 'NA', 'Error Information': 'NA'}
+32768 {'Health Status': 'OK', 'Error Code': 'NA', 'Error Information': 'NA'}
+32896 {'Health Status': 'OK', 'Error Code': 'NA', 'Error Information': 'NA'}
+Wed Dec 23 05:53:49 AM UTC 2026
+| 0       310P3                 | OK              | NA           51                9299  / 9299          |
+| 96      310P3                 | OK              | NA           59                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           50                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           55                9299  / 9299          |
+Wed Dec 23 05:54:00 AM UTC 2026
+| 0       310P3                 | OK              | NA           54                9299  / 9299          |
+| 96      310P3                 | OK              | NA           67                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           56                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           63                9299  / 9299          |
+Wed Dec 23 05:54:11 AM UTC 2026
+| 0       310P3                 | OK              | NA           58                9299  / 9299          |
+| 96      310P3                 | OK              | NA           69                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           58                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           63                9299  / 9299          |
+Wed Dec 23 05:54:22 AM UTC 2026
+| 0       310P3                 | OK              | NA           60                9299  / 9299          |
+| 96      310P3                 | OK              | NA           71                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           60                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           65                9299  / 9299          |
+Wed Dec 23 05:54:33 AM UTC 2026
+| 0       310P3                 | OK              | NA           62                9299  / 9299          |
+| 96      310P3                 | OK              | NA           73                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           62                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           67                9299  / 9299          |
+Wed Dec 23 05:54:44 AM UTC 2026
+| 0       310P3                 | OK              | NA           64                9299  / 9299          |
+| 96      310P3                 | OK              | NA           75                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           64                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           69                9299  / 9299          |
+Wed Dec 23 05:54:55 AM UTC 2026
+| 0       310P3                 | OK              | NA           66                9299  / 9299          |
+| 96      310P3                 | OK              | NA           77                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           66                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           70                9299  / 9299          |
+Wed Dec 23 05:55:06 AM UTC 2026
+| 0       310P3                 | OK              | NA           68                9299  / 9299          |
+| 96      310P3                 | OK              | NA           79                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           67                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           72                9299  / 9299          |
+Wed Dec 23 05:55:18 AM UTC 2026
+| 0       310P3                 | OK              | NA           69                9299  / 9299          |
+| 96      310P3                 | OK              | NA           81                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           69                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           73                9299  / 9299          |
+Wed Dec 23 05:55:29 AM UTC 2026
+| 0       310P3                 | OK              | NA           68                9299  / 9299          |
+| 96      310P3                 | OK              | NA           80                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           68                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           73                9299  / 9299          |
+Wed Dec 23 05:55:40 AM UTC 2026
+| 0       310P3                 | OK              | NA           68                9299  / 9299          |
+| 96      310P3                 | OK              | NA           80                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           68                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           73                9299  / 9299          |
+Wed Dec 23 05:55:51 AM UTC 2026
+| 0       310P3                 | OK              | NA           66                9299  / 9299          |
+| 96      310P3                 | OK              | NA           78                9299  / 9299          |
+| 32768   310P3                 | OK              | NA           68                9299  / 9299          |
+| 32896   310P3                 | OK              | NA           72                9299  / 9299          |
+board=0
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=96
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=32768
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=32896
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+status=0

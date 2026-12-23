@@ -1,0 +1,14 @@
+Traceback (most recent call last):
+  File "/usr/lib/python3.10/runpy.py", line 196, in _run_module_as_main
+    return _run_code(code, main_globals, None,
+  File "/usr/lib/python3.10/runpy.py", line 86, in _run_code
+    exec(code, run_globals)
+  File "/home/models/muse-s6-1223b/measurements/muse_glimmer/bench_routes.py", line 176, in <module>
+    main()
+  File "/home/models/muse-s6-1223b/measurements/muse_glimmer/bench_routes.py", line 172, in main
+    compare(args, total, effort)
+  File "/home/models/muse-s6-1223b/measurements/muse_glimmer/bench_routes.py", line 122, in compare
+    row = measure(args, plan, body, expected)
+  File "/home/models/muse-s6-1223b/measurements/muse_glimmer/bench_routes.py", line 67, in measure
+    raise RuntimeError(f'cooldown failed: {gate}')
+RuntimeError: cooldown failed: CooldownResult(ready=False, sampled_at='2026-12-23T04:43:05.083482+00:00', temperatures_c={'local': {0: 64.0, 96: 81.0, 32768: 66.0, 32896: 70.0}, '192.168.1.14': {0: 62.0, 96: 64.0, 32768: 61.0, 32896: 74.0}, '192.168.1.16': {0: 61.0, 96: 70.0, 32768: 68.0, 32896: 69.0}}, elapsed_s=1.348, polls=1, error='lab temperature 81.0 C requires inspection', max_c_exclusive=75)

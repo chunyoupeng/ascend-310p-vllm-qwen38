@@ -1,0 +1,101 @@
+CooldownResult(ready=True, sampled_at='2026-12-23T04:44:47.830419+00:00', temperatures_c={'local': {0: 55.0, 96: 56.0, 32768: 54.0, 32896: 63.0}}, elapsed_s=1.074, polls=1, error=None, max_c_exclusive=75)
+0 {'Health Status': 'OK', 'Error Code': 'NA', 'Error Information': 'NA'}
+96 {'Health Status': 'OK', 'Error Code': 'NA', 'Error Information': 'NA'}
+32768 {'Health Status': 'OK', 'Error Code': 'NA', 'Error Information': 'NA'}
+32896 {'Health Status': 'OK', 'Error Code': 'NA', 'Error Information': 'NA'}
+Wed Dec 23 04:44:52 AM UTC 2026
+| 0       310P3                 | OK              | NA           55                9288  / 9288          |
+| 96      310P3                 | OK              | NA           56                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           54                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           63                9288  / 9288          |
+Wed Dec 23 04:45:03 AM UTC 2026
+| 0       310P3                 | OK              | NA           63                9288  / 9288          |
+| 96      310P3                 | OK              | NA           62                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           60                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           70                9288  / 9288          |
+Wed Dec 23 04:45:14 AM UTC 2026
+| 0       310P3                 | OK              | NA           66                9288  / 9288          |
+| 96      310P3                 | OK              | NA           65                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           63                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           74                9288  / 9288          |
+Wed Dec 23 04:45:25 AM UTC 2026
+| 0       310P3                 | OK              | NA           68                9288  / 9288          |
+| 96      310P3                 | OK              | NA           67                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           66                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           76                9288  / 9288          |
+Wed Dec 23 04:45:36 AM UTC 2026
+| 0       310P3                 | OK              | NA           71                9288  / 9288          |
+| 96      310P3                 | OK              | NA           70                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           68                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           80                9288  / 9288          |
+Wed Dec 23 04:45:47 AM UTC 2026
+| 0       310P3                 | OK              | NA           73                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           70                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           81                9288  / 9288          |
+Wed Dec 23 04:45:58 AM UTC 2026
+| 0       310P3                 | OK              | NA           73                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           70                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           82                9288  / 9288          |
+Wed Dec 23 04:46:09 AM UTC 2026
+| 0       310P3                 | OK              | NA           73                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           70                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           83                9288  / 9288          |
+Wed Dec 23 04:46:20 AM UTC 2026
+| 0       310P3                 | OK              | NA           74                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           70                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           83                9288  / 9288          |
+Wed Dec 23 04:46:31 AM UTC 2026
+| 0       310P3                 | OK              | NA           73                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           71                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           83                9288  / 9288          |
+Wed Dec 23 04:46:42 AM UTC 2026
+| 0       310P3                 | OK              | NA           74                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           71                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           84                9288  / 9288          |
+Wed Dec 23 04:46:53 AM UTC 2026
+| 0       310P3                 | OK              | NA           74                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           71                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           84                9288  / 9288          |
+Wed Dec 23 04:47:04 AM UTC 2026
+| 0       310P3                 | OK              | NA           74                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           71                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           84                9288  / 9288          |
+Wed Dec 23 04:47:15 AM UTC 2026
+| 0       310P3                 | OK              | NA           73                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           71                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           84                9288  / 9288          |
+Wed Dec 23 04:47:27 AM UTC 2026
+| 0       310P3                 | OK              | NA           73                9288  / 9288          |
+| 96      310P3                 | OK              | NA           71                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           71                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           84                9288  / 9288          |
+Wed Dec 23 04:47:38 AM UTC 2026
+| 0       310P3                 | OK              | NA           71                9288  / 9288          |
+| 96      310P3                 | OK              | NA           70                9288  / 9288          |
+| 32768   310P3                 | OK              | NA           69                9288  / 9288          |
+| 32896   310P3                 | OK              | NA           82                9288  / 9288          |
+board=0
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=96
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=32768
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+board=32896
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA

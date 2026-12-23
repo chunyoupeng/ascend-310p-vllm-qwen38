@@ -1,0 +1,142 @@
+{
+  "case": "b2_recheck_shared_14k",
+  "salt": "grpB-c47754ff96f5aca230c1fe4b",
+  "wall_start_utc": "2026-12-23T08:01:31.587844+00:00",
+  "wall_end_utc": "2026-12-23T08:01:42.772401+00:00",
+  "wall_s": 11.184555,
+  "sum_completion_tokens": 512,
+  "agg_output_tps": 45.777,
+  "metrics_cached_tokens_total": 27648,
+  "metrics_new_tokens_total": 129,
+  "prefill_time_sum_s": 0.900647,
+  "decode_time_sum_s": 20.678809,
+  "queue_time_sum_s": 0.355509,
+  "preemptions": 0,
+  "spec": {
+    "drafts": 188,
+    "proposed": 1316,
+    "accepted": 324,
+    "accept_rate": 0.2462,
+    "tokens_per_step_est": 2.7234,
+    "per_pos": {
+      "pos_0": 119.0,
+      "pos_1": 80.0,
+      "pos_2": 41.0,
+      "pos_3": 33.0,
+      "pos_4": 23.0,
+      "pos_5": 16.0,
+      "pos_6": 12.0
+    }
+  },
+  "cooldown": {
+    "temps": {
+      "0": 56.0,
+      "96": 59.0,
+      "32768": 54.0,
+      "32896": 67.0
+    },
+    "max_c": 67.0,
+    "polls": 13,
+    "elapsed_s": 50.366,
+    "ts": "2026-12-23T08:01:31.560677+00:00"
+  },
+  "thermal": {
+    "count": 5,
+    "peak_c": 73.0,
+    "peak_per_board": {
+      "0": 59.0,
+      "96": 64.0,
+      "32768": 58.0,
+      "32896": 73.0
+    },
+    "min_c": 54.0,
+    "start_temps": {
+      "0": 55.0,
+      "96": 59.0,
+      "32768": 54.0,
+      "32896": 67.0
+    },
+    "end_temps": {
+      "0": 59.0,
+      "96": 64.0,
+      "32768": 58.0,
+      "32896": 73.0
+    }
+  },
+  "requests": [
+    {
+      "label": "B2_recheck_r0",
+      "start_utc": "2026-12-23T08:01:31.591761+00:00",
+      "end_utc": "2026-12-23T08:01:42.502153+00:00",
+      "offset_s": 0.00394,
+      "total_s": 10.91037,
+      "first_sse_s": 0.45836,
+      "first_event_s": 0.976852,
+      "first_content_s": 5.413157,
+      "first_tool_s": null,
+      "last_event_s": 10.90959,
+      "stream_decode_span_s": 9.932738,
+      "stream_decode_tps_excl_first": 25.673,
+      "e2e_output_tps": 23.464,
+      "finish_reason": "length",
+      "prompt_tokens": 13887,
+      "completion_tokens": 256,
+      "usage_cached_tokens": 13824,
+      "usage_created_cache_tokens": 0,
+      "reasoning_tokens": 139,
+      "usage": {
+        "prompt_tokens": 13887,
+        "total_tokens": 14143,
+        "completion_tokens": 256,
+        "prompt_tokens_details": {
+          "cached_tokens": 13824,
+          "created_cache_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 139
+        }
+      },
+      "event_count": 95,
+      "empty_chunks": 1,
+      "text_preview": "结合甲站（871560）、乙站（532349）、丙站（843083）的资料，系统均要求分别记录请求的排队时间、上下文长度、缓存命中及输出速度，其中“排队时间”是衡量系统负载与响应效率的关键指标：\n\n**一、意义**\n- 反映请求进入系统后等待被调度的时长，是首字延迟的重要组成部分，直接影响用户感知速度。\n- 可用于区分系统瓶颈：排队时间长而输出速度正常，说明问题在准入与调度",
+      "text_len": 188
+    },
+    {
+      "label": "B2_recheck_r1",
+      "start_utc": "2026-12-23T08:01:31.591526+00:00",
+      "end_utc": "2026-12-23T08:01:42.772196+00:00",
+      "offset_s": 0.003712,
+      "total_s": 11.180642,
+      "first_sse_s": 0.977249,
+      "first_event_s": 1.074427,
+      "first_content_s": 6.705966,
+      "first_tool_s": null,
+      "last_event_s": 11.179896,
+      "stream_decode_span_s": 10.105468,
+      "stream_decode_tps_excl_first": 25.234,
+      "e2e_output_tps": 22.897,
+      "finish_reason": "length",
+      "prompt_tokens": 13890,
+      "completion_tokens": 256,
+      "usage_cached_tokens": 13824,
+      "usage_created_cache_tokens": 0,
+      "reasoning_tokens": 152,
+      "usage": {
+        "prompt_tokens": 13890,
+        "total_tokens": 14146,
+        "completion_tokens": 256,
+        "prompt_tokens_details": {
+          "cached_tokens": 13824,
+          "created_cache_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 152
+        }
+      },
+      "event_count": 97,
+      "empty_chunks": 1,
+      "text_preview": "结合甲站（871560）、乙站（532349）、丙站（843083）所记录的系统指标，上下文长度是影响推理性能与显存占用的核心变量，需分点分析：\n\n**1. 对KV显存的影响**\n上下文越长，键值缓存（KV Cache）占用越大。KV显存与序列长度、层数、隐藏维度、注意力头数及数据精度近似呈线性关系。长上下文会",
+      "text_len": 156
+    }
+  ]
+}

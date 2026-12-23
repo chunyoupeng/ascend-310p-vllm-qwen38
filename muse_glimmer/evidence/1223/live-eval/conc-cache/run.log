@@ -1,0 +1,69 @@
+[INIT] temps={0: 58.0, 96: 61.0, 32768: 58.0, 32896: 66.0}
+[INIT] idle OK running=0.0 waiting=0.0
+
+=== GROUP A: Prefix Cache Single-User Multi-Turn (14K) ===
+[A] calibrated opening prompt=13849 tokens, codes=933933,564245,942183
+[COOL_OK] A-turn0 max=66.0C (<68.0C) temps={0: 58.0, 96: 61.0, 32768: 58.0, 32896: 66.0} polls=1 elapsed=1.1s
+[A] turn0_cold_open: pt=13849 cached=0 new=13849 prefill=7.938s fe=8.090s fc=8.885995 decode=0.976s tps=73.78 comp=73 peak=76.0C text='933933,564245,942183'
+[COOL_WAIT] A-turn1_correction max=73.0C temps={0: 63.0, 96: 66.0, 32768: 63.0, 32896: 73.0} elapsed=1.1s
+[COOL_WAIT] A-turn1_correction max=73.0C temps={0: 64.0, 96: 67.0, 32768: 63.0, 32896: 73.0} elapsed=17.4s
+[COOL_WAIT] A-turn1_correction max=71.0C temps={0: 62.0, 96: 66.0, 32768: 61.0, 32896: 71.0} elapsed=37.9s
+[COOL_WAIT] A-turn1_correction max=69.0C temps={0: 60.0, 96: 63.0, 32768: 58.0, 32896: 69.0} elapsed=58.4s
+[COOL_OK] A-turn1_correction max=67.0C (<68.0C) temps={0: 58.0, 96: 62.0, 32768: 57.0, 32896: 67.0} polls=18 elapsed=70.7s
+[A] turn1_correction: pt=13959 cached=13824 new=135 prefill=0.446s fe=0.594s fc=3.958772 decode=3.543s tps=39.51 comp=141 peak=70.0C text='933933,564246,942183'
+[A] turn2_branch: pt=13952 cached=13824 new=128 prefill=0.428s fe=0.574s fc=1.809558 decode=1.414s tps=49.51 comp=71 peak=70.0C text='564245,933933'
+[A] turn3_followup: pt=14051 cached=13952 new=99 prefill=0.419s fe=0.567s fc=3.836336 decode=3.625s tps=46.90 comp=171 peak=73.0C text='933933,564246,942183\n台账已按最新更正生效，继续采集四项指标。'
+
+=== GROUP B: Concurrency B=1, B=2, B=4 on Shared 14K Prefix ===
+[B] calibrated shared prefix=13849 tokens, codes=871560,532349,843083
+[COOL_WAIT] B-warm max=73.0C temps={0: 62.0, 96: 67.0, 32768: 61.0, 32896: 73.0} elapsed=1.0s
+[COOL_WAIT] B-warm max=74.0C temps={0: 63.0, 96: 67.0, 32768: 61.0, 32896: 74.0} elapsed=17.4s
+[COOL_WAIT] B-warm max=73.0C temps={0: 63.0, 96: 64.0, 32768: 61.0, 32896: 73.0} elapsed=37.8s
+[COOL_WAIT] B-warm max=70.0C temps={0: 59.0, 96: 62.0, 32768: 59.0, 32896: 70.0} elapsed=58.2s
+[COOL_WAIT] B-warm max=68.0C temps={0: 58.0, 96: 60.0, 32768: 57.0, 32896: 68.0} elapsed=78.7s
+[COOL_OK] B-warm max=67.0C (<68.0C) temps={0: 58.0, 96: 60.0, 32768: 56.0, 32896: 67.0} polls=22 elapsed=86.8s
+[B] warm: pt=13849 cached=0 new=13849 prefill=7.899s fe=8.048s peak=77.0C
+[COOL_WAIT] B-c1 max=75.0C temps={0: 63.0, 96: 66.0, 32768: 62.0, 32896: 75.0} elapsed=1.0s
+[COOL_WAIT] B-c1 max=75.0C temps={0: 64.0, 96: 66.0, 32768: 62.0, 32896: 75.0} elapsed=17.4s
+[COOL_WAIT] B-c1 max=74.0C temps={0: 64.0, 96: 67.0, 32768: 61.0, 32896: 74.0} elapsed=38.0s
+[COOL_WAIT] B-c1 max=71.0C temps={0: 60.0, 96: 63.0, 32768: 59.0, 32896: 71.0} elapsed=58.4s
+[COOL_WAIT] B-c1 max=69.0C temps={0: 58.0, 96: 61.0, 32768: 57.0, 32896: 69.0} elapsed=78.9s
+[COOL_WAIT] B-c1 max=68.0C temps={0: 57.0, 96: 60.0, 32768: 56.0, 32896: 68.0} elapsed=99.3s
+[COOL_OK] B-c1 max=67.0C (<68.0C) temps={0: 57.0, 96: 60.0, 32768: 56.0, 32896: 67.0} polls=26 elapsed=103.4s
+[B] B=1: wall=10.099s comp=[256] (sum=256) agg_tps=25.35 cached=13824 new=112 fe=[0.57113] fc=[6.303017] preempt=0 peak=71.0C
+[COOL_WAIT] B-c2 max=73.0C temps={0: 61.0, 96: 64.0, 32768: 60.0, 32896: 73.0} elapsed=1.0s
+[COOL_WAIT] B-c2 max=74.0C temps={0: 62.0, 96: 65.0, 32768: 60.0, 32896: 74.0} elapsed=17.4s
+[COOL_WAIT] B-c2 max=75.0C temps={0: 61.0, 96: 65.0, 32768: 60.0, 32896: 75.0} elapsed=37.8s
+[COOL_WAIT] B-c2 max=71.0C temps={0: 59.0, 96: 62.0, 32768: 57.0, 32896: 71.0} elapsed=58.3s
+[COOL_WAIT] B-c2 max=69.0C temps={0: 57.0, 96: 60.0, 32768: 56.0, 32896: 69.0} elapsed=78.7s
+[COOL_OK] B-c2 max=67.0C (<68.0C) temps={0: 57.0, 96: 60.0, 32768: 55.0, 32896: 67.0} polls=23 elapsed=91.0s
+[B] B=2: wall=23.494s comp=[256, 256] (sum=512) agg_tps=21.79 cached=27648 new=222 fe=[10.693272, 10.794819] fc=[14.243096, 17.365857] preempt=0 peak=75.0C
+[COOL_WAIT] B-c4 max=75.0C temps={0: 62.0, 96: 66.0, 32768: 61.0, 32896: 75.0} elapsed=1.0s
+[COOL_WAIT] B-c4 max=75.0C temps={0: 63.0, 96: 67.0, 32768: 61.0, 32896: 75.0} elapsed=17.4s
+[COOL_WAIT] B-c4 max=75.0C temps={0: 63.0, 96: 65.0, 32768: 62.0, 32896: 75.0} elapsed=37.8s
+[COOL_WAIT] B-c4 max=72.0C temps={0: 60.0, 96: 63.0, 32768: 59.0, 32896: 72.0} elapsed=58.3s
+[COOL_WAIT] B-c4 max=70.0C temps={0: 58.0, 96: 61.0, 32768: 57.0, 32896: 70.0} elapsed=78.9s
+[COOL_WAIT] B-c4 max=69.0C temps={0: 57.0, 96: 59.0, 32768: 56.0, 32896: 69.0} elapsed=99.3s
+[COOL_OK] B-c4 max=67.0C (<68.0C) temps={0: 56.0, 96: 59.0, 32768: 55.0, 32896: 67.0} polls=28 elapsed=111.6s
+[B] B=4: wall=16.295s comp=[256, 256, 256, 256] (sum=1024) agg_tps=62.84 cached=55296 new=444 fe=[1.562057, 1.562086, 1.561533, 1.450623] fc=[9.815547, 9.951679, 7.603708, 7.877487] preempt=0 peak=74.0C
+
+=== GROUP C: Mixed Long Cold 14K + Short Concurrent Interference ===
+[C] short_tokens=[512, 512, 512, 512] long_tokens=13849
+[COOL_WAIT] C-baseline max=75.0C temps={0: 62.0, 96: 65.0, 32768: 61.0, 32896: 75.0} elapsed=1.0s
+[COOL_WAIT] C-baseline max=75.0C temps={0: 62.0, 96: 66.0, 32768: 61.0, 32896: 75.0} elapsed=17.4s
+[COOL_WAIT] C-baseline max=74.0C temps={0: 62.0, 96: 66.0, 32768: 61.0, 32896: 74.0} elapsed=37.9s
+[COOL_WAIT] C-baseline max=72.0C temps={0: 59.0, 96: 63.0, 32768: 58.0, 32896: 72.0} elapsed=58.4s
+[COOL_WAIT] C-baseline max=70.0C temps={0: 58.0, 96: 61.0, 32768: 57.0, 32896: 70.0} elapsed=78.8s
+[COOL_WAIT] C-baseline max=68.0C temps={0: 57.0, 96: 59.0, 32768: 56.0, 32896: 68.0} elapsed=99.3s
+[COOL_OK] C-baseline max=67.0C (<68.0C) temps={0: 56.0, 96: 59.0, 32768: 55.0, 32896: 67.0} polls=27 elapsed=107.4s
+[C] baseline 2x512: wall=14.499s cached=0 new=1024 fe=[1.039903, 1.140453] fc=[2.347053, 6.519403] total=[14.496835, 11.261631] peak=74.0C
+[COOL_WAIT] C-mixed max=74.0C temps={0: 61.0, 96: 66.0, 32768: 60.0, 32896: 74.0} elapsed=1.0s
+[COOL_WAIT] C-mixed max=75.0C temps={0: 62.0, 96: 66.0, 32768: 61.0, 32896: 75.0} elapsed=17.5s
+[COOL_WAIT] C-mixed max=74.0C temps={0: 62.0, 96: 65.0, 32768: 61.0, 32896: 74.0} elapsed=37.9s
+[COOL_WAIT] C-mixed max=71.0C temps={0: 59.0, 96: 63.0, 32768: 59.0, 32896: 71.0} elapsed=58.4s
+[COOL_WAIT] C-mixed max=70.0C temps={0: 58.0, 96: 60.0, 32768: 57.0, 32896: 70.0} elapsed=78.8s
+[COOL_WAIT] C-mixed max=69.0C temps={0: 57.0, 96: 59.0, 32768: 56.0, 32896: 69.0} elapsed=99.4s
+[COOL_OK] C-mixed max=67.0C (<68.0C) temps={0: 56.0, 96: 59.0, 32768: 55.0, 32896: 67.0} polls=27 elapsed=107.5s
+[C] mixed: wall=25.618s cached=0 new=14873 long(fe=9.422609,fc=12.481473,tot=25.271369,comp=256) short0(off=0.503,fe=8.920772,fc=None,tot=25.11454,comp=256) short1(off=0.503,fe=8.921353,fc=11.573181,tot=24.551448,comp=256) preempt=0 peak=78.0C
+
+=== ALL GROUPS COMPLETED ===

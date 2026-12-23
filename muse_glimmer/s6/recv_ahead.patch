@@ -1,0 +1,109 @@
+--- a/muse_glimmer/bench/wave_gateway.py
++++ b/muse_glimmer/bench/wave_gateway.py
+@@ -12,6 +12,7 @@
+ from http.server import BaseHTTPRequestHandler, HTTPServer
+ from ipaddress import IPv4Address
+ import json
++import os
+ from pathlib import Path
+ import secrets
+ from struct import Struct
+@@ -156,3 +157,7 @@
++                if wave and os.getenv('MUSE_WAVE_RECV_AHEAD') == '1':
++                    # Never mutate the authenticated helper packet. All C ranks
++                    # get the same selection for the lifetime of this request.
++                    payload['vllm_xargs'] = dict(payload['vllm_xargs'], wave_recv_ahead=1)
+                 body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+                 conn.request(self.command, self.path, body, {'Content-Type': 'application/json'})
+                 with conn.getresponse() as resp:
+--- a/muse_glimmer/csrc/wave_runtime.py
++++ b/muse_glimmer/csrc/wave_runtime.py
+@@ -7,6 +7,7 @@
+ terminal host keeps the full request, absolute positions and normal decode.
+ """
+ 
++from concurrent.futures import ThreadPoolExecutor
+ import copy
+ import functools
+ import hashlib
+@@ -57,6 +58,11 @@
+         self.wait = 0.
+         self.stagger_layers = 0
+         self.phases = []
++        self.receiver = None
++        self.pending = None
++        self.exchange_time = 0.
++        if role == 'C' and req.sampling_params.extra_args.get('wave_recv_ahead') == 1:
++            self.receiver = ThreadPoolExecutor(max_workers=1, thread_name_prefix='wave-rx')
+         self.last = perf_counter()
+ 
+     def buffer(self, count):
+@@ -66,6 +72,13 @@
+         self.buffers.append(buf)
+         return buf
+ 
++    @staticmethod
++    def receive(wire, i, views):
++        # Host byte views only; no tensor operation on the receive thread.
++        t = perf_counter()
++        wire.exchange(i, None, views)
++        return perf_counter() - t
++
+     def process(self, impl, key, value, md):
+         entry = perf_counter()
+         from .wave_tokens import TokenPlan, export_tokens
+@@ -92,10 +105,18 @@
+         incoming = transfers(self.role, self.rows, i)
+-        bufs = {src: self.buffer(n) for src, (_, n) in incoming.items()}
+-        t = perf_counter()
+-        self.wire.exchange(i, send, {src: _view(buf) for src, buf in bufs.items()})
++        if self.pending is None:
++            bufs = {src: self.buffer(n) for src, (_, n) in incoming.items()}
++            t = perf_counter()
++            self.wire.exchange(i, send, {src: _view(buf) for src, buf in bufs.items()})
++            duration = None
++        else:
++            bufs, future = self.pending
++            self.pending = None
++            t = perf_counter()
++            duration = future.result(timeout=19)  # wire's frame deadline is 18s
+         received = mapped = perf_counter()
+         self.wait += received - t
++        self.exchange_time += received - t if duration is None else duration
+         if incoming:
+             # Restrict validation to the live absolute table. Padded columns
+             # after this request may contain recycled physical IDs.
+             width = (self.end + page - 1) // page
+@@ -109,6 +130,13 @@
+                     self.plans[ident] = TokenPlan(table, start=start, count=n, page_size=page,
+                                                   capacity=capacity, owned=self.owned, device=k.device)
+                 self.plans[ident].fill(k, v, bufs[src])
++        if self.receiver is not None and i < 51:
++            # One layer ahead, same pinned buffers and immutable lifetime as
++            # synchronous exchange. Keep all device work on the owner thread.
++            nxt = transfers(self.role, self.rows, i + 1)
++            bufs = {src: self.buffer(n) for src, (_, n) in nxt.items()}
++            views = {src: _view(buf) for src, buf in bufs.items()}
++            self.pending = bufs, self.receiver.submit(self.receive, self.wire, i + 1, views)
+         done = perf_counter()
+         self.phases.append((entry - self.last, t - entry, received - t,
+                             mapped - received, done - mapped))
+@@ -171,6 +199,10 @@
+         finally:
+             _active = None
+             drained = perf_counter()
++            if wave.receiver is not None:
++                # Even on model failure let the current bounded TLS read drain
++                # or time out before the original ACK/abort logic owns the wire.
++                wave.receiver.shutdown(wait=True, cancel_futures=True)
+             wire.close()
+         end = perf_counter()
+         # Nonoverlapping host intervals. No extra device synchronization. Keep
+@@ -180,6 +212,7 @@
+                        layers=[[round(x * 1e6) for x in row] for row in wave.phases])
+         print('[Muse wave] ' + json.dumps(dict(session=session, role=role, rank=rank,
+               start=start, rows=count, layers=wave.layer, wait_s=wave.wait, elapsed_s=end - t,
++              recv_ahead=wave.receiver is not None, exchange_s=wave.exchange_time,
+               stagger_layers=wave.stagger_layers, profile_us=profile,
+               kv=wave.audit.hexdigest() if wave.audit is not None and role != 'C' else None),
+               separators=(',', ':')), flush=True)

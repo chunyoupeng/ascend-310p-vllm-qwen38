@@ -1,0 +1,9 @@
+{"parser_sha256": "72fc8cc75a0e1f9ca725231ab2581cb2d5b2a102d3488461732ef342bcf96c10", "cpu_only": true}
+{"case": "opening", "ids": 13849, "result": false, "decode_lengths": [2, 2], "pairs_us": [[3984.034, 30.8], [3904.833, 24.96], [3880.752, 24.501]], "median_us": [3904.833, 24.96]}
+{"case": "history", "ids": 13849, "result": false, "decode_lengths": [2, 2], "pairs_us": [[3863.362, 24.88], [3798.921, 22.25], [3632.097, 22.981]], "median_us": [3798.921, 22.981]}
+{"case": "fork", "ids": 13849, "result": false, "decode_lengths": [2, 2], "pairs_us": [[3848.751, 23.56], [3842.631, 23.62], [3774.37, 24.571]], "median_us": [3842.631, 23.62]}
+{"case": "thinking", "ids": 13849, "result": false, "decode_lengths": [13849], "pairs_us": [[3726.949, 3917.883], [3919.633, 3902.892], [3876.072, 3946.443]], "median_us": [3876.072, 3917.883]}
+{"case": "user", "ids": 13849, "result": false, "decode_lengths": [13849], "pairs_us": [[3922.713, 3936.173], [3905.732, 3920.043], [3848.911, 3797.76]], "median_us": [3905.732, 3920.043]}
+{"case": "tool", "ids": 13849, "result": true, "decode_lengths": [13849], "pairs_us": [[3937.023, 3881.411], [3925.392, 3775.95], [3834.031, 3846.441]], "median_us": [3925.392, 3846.441]}
+{"case": "fragmented", "ids": 13849, "result": false, "decode_lengths": [13849], "pairs_us": [[3901.203, 3855.761], [3771.78, 3899.252], [3856.932, 3920.472]], "median_us": [3856.932, 3899.252]}
+{"case": "after_thinking", "ids": 13849, "result": true, "decode_lengths": [13849], "pairs_us": [[3776.28, 3850.492], [3928.962, 3839.452], [3932.612, 3925.433]], "median_us": [3928.962, 3850.492]}

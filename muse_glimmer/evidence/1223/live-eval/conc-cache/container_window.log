@@ -1,0 +1,120 @@
+INFO:     127.0.0.1:59662 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:59668 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:59674 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:59688 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:59704 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:59714 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[Muse prefill] mode=stagger rows=4096
+[Muse prefill] mode=stagger rows=4096
+[Muse prefill] mode=stagger rows=4096
+[Muse prefill] mode=stagger rows=4096
+INFO:     127.0.0.1:47214 - "GET /metrics HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:46:07 [loggers.py:335] Engine 000: Avg prompt throughput: 1384.8 tokens/s, Avg generation throughput: 7.3 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-23 07:46:07 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 6.55, Accepted throughput: 1.66 tokens/s, Drafted throughput: 2.09 tokens/s, Accepted: 61 tokens, Drafted: 77 tokens, Per-position acceptance rate: 0.909, 0.818, 0.818, 0.818, 0.818, 0.727, 0.636, Avg Draft acceptance rate: 79.2%
+(APIServer pid=1) INFO 12-23 07:46:17 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 0.0%
+INFO:     127.0.0.1:41012 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41028 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41034 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41044 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41054 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:47:17 [loggers.py:335] Engine 000: Avg prompt throughput: 13.5 tokens/s, Avg generation throughput: 14.1 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 49.7%
+(APIServer pid=1) INFO 12-23 07:47:17 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 3.50, Accepted throughput: 1.43 tokens/s, Drafted throughput: 4.00 tokens/s, Accepted: 100 tokens, Drafted: 280 tokens, Per-position acceptance rate: 0.750, 0.575, 0.400, 0.325, 0.200, 0.150, 0.100, Avg Draft acceptance rate: 35.7%
+INFO:     127.0.0.1:41070 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41078 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41090 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33752 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33756 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33768 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33772 - "POST /tokenize HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:47:27 [loggers.py:335] Engine 000: Avg prompt throughput: 22.7 tokens/s, Avg generation throughput: 24.2 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 74.5%
+(APIServer pid=1) INFO 12-23 07:47:27 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 4.30, Accepted throughput: 18.80 tokens/s, Drafted throughput: 39.90 tokens/s, Accepted: 188 tokens, Drafted: 399 tokens, Per-position acceptance rate: 0.860, 0.649, 0.526, 0.421, 0.386, 0.263, 0.193, Avg Draft acceptance rate: 47.1%
+(APIServer pid=1) INFO 12-23 07:47:37 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 74.5%
+INFO:     127.0.0.1:46516 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46532 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:57172 - "GET /metrics HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:49:07 [loggers.py:335] Engine 000: Avg prompt throughput: 1384.9 tokens/s, Avg generation throughput: 10.4 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 59.7%
+(APIServer pid=1) INFO 12-23 07:49:07 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 4.73, Accepted throughput: 0.82 tokens/s, Drafted throughput: 1.54 tokens/s, Accepted: 82 tokens, Drafted: 154 tokens, Per-position acceptance rate: 0.909, 0.818, 0.545, 0.364, 0.364, 0.364, 0.364, Avg Draft acceptance rate: 53.2%
+(APIServer pid=1) INFO 12-23 07:49:17 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 59.7%
+INFO:     127.0.0.1:46366 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46376 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:50:47 [loggers.py:335] Engine 000: Avg prompt throughput: 11.2 tokens/s, Avg generation throughput: 7.1 tokens/s, Running: 1 reqs, Waiting: 0 reqs, NPU KV cache usage: 10.6%, Prefix cache hit rate: 66.3%
+(APIServer pid=1) INFO 12-23 07:50:47 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.59, Accepted throughput: 0.43 tokens/s, Drafted throughput: 1.89 tokens/s, Accepted: 43 tokens, Drafted: 189 tokens, Per-position acceptance rate: 0.667, 0.407, 0.296, 0.111, 0.074, 0.037, 0.000, Avg Draft acceptance rate: 22.8%
+INFO:     127.0.0.1:36020 - "GET /metrics HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:50:57 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 18.5 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 66.3%
+(APIServer pid=1) INFO 12-23 07:50:57 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.26, Accepted throughput: 10.30 tokens/s, Drafted throughput: 57.39 tokens/s, Accepted: 103 tokens, Drafted: 574 tokens, Per-position acceptance rate: 0.549, 0.293, 0.171, 0.098, 0.049, 0.049, 0.049, Avg Draft acceptance rate: 17.9%
+(APIServer pid=1) INFO 12-23 07:51:07 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 66.3%
+INFO:     127.0.0.1:52994 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:53020 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:53004 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:52:27 [loggers.py:335] Engine 000: Avg prompt throughput: 11.2 tokens/s, Avg generation throughput: 0.1 tokens/s, Running: 1 reqs, Waiting: 1 reqs, NPU KV cache usage: 10.5%, Prefix cache hit rate: 71.0%
+(APIServer pid=1) INFO 12-23 07:52:37 [loggers.py:335] Engine 000: Avg prompt throughput: 11.0 tokens/s, Avg generation throughput: 6.5 tokens/s, Running: 2 reqs, Waiting: 0 reqs, NPU KV cache usage: 11.1%, Prefix cache hit rate: 74.5%
+(APIServer pid=1) INFO 12-23 07:52:37 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 3.05, Accepted throughput: 0.43 tokens/s, Drafted throughput: 1.47 tokens/s, Accepted: 43 tokens, Drafted: 147 tokens, Per-position acceptance rate: 0.762, 0.524, 0.381, 0.190, 0.095, 0.095, 0.000, Avg Draft acceptance rate: 29.3%
+(APIServer pid=1) INFO 12-23 07:52:47 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 41.1 tokens/s, Running: 2 reqs, Waiting: 0 reqs, NPU KV cache usage: 11.4%, Prefix cache hit rate: 74.5%
+(APIServer pid=1) INFO 12-23 07:52:47 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.21, Accepted throughput: 22.49 tokens/s, Drafted throughput: 130.17 tokens/s, Accepted: 225 tokens, Drafted: 1302 tokens, Per-position acceptance rate: 0.538, 0.296, 0.167, 0.102, 0.059, 0.032, 0.016, Avg Draft acceptance rate: 17.3%
+INFO:     127.0.0.1:39392 - "GET /metrics HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:52:57 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 3.5 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 74.5%
+(APIServer pid=1) INFO 12-23 07:52:57 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 1.86, Accepted throughput: 1.80 tokens/s, Drafted throughput: 14.70 tokens/s, Accepted: 18 tokens, Drafted: 147 tokens, Per-position acceptance rate: 0.429, 0.190, 0.048, 0.048, 0.048, 0.048, 0.048, Avg Draft acceptance rate: 12.2%
+(APIServer pid=1) INFO 12-23 07:53:07 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 74.5%
+INFO:     127.0.0.1:58152 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58160 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58190 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58202 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58174 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:54:47 [loggers.py:335] Engine 000: Avg prompt throughput: 44.4 tokens/s, Avg generation throughput: 43.8 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 12.1%, Prefix cache hit rate: 82.8%
+(APIServer pid=1) INFO 12-23 07:54:47 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.84, Accepted throughput: 2.55 tokens/s, Drafted throughput: 9.74 tokens/s, Accepted: 281 tokens, Drafted: 1071 tokens, Per-position acceptance rate: 0.765, 0.497, 0.268, 0.144, 0.098, 0.046, 0.020, Avg Draft acceptance rate: 26.2%
+INFO:     127.0.0.1:45888 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45894 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45906 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45918 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45924 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45936 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45948 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45954 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45966 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45978 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45990 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46002 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46014 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46030 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46036 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46038 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46052 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46054 - "POST /tokenize HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:54:57 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 58.6 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 82.8%
+(APIServer pid=1) INFO 12-23 07:54:57 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.21, Accepted throughput: 32.30 tokens/s, Drafted throughput: 187.58 tokens/s, Accepted: 323 tokens, Drafted: 1876 tokens, Per-position acceptance rate: 0.515, 0.291, 0.160, 0.097, 0.067, 0.045, 0.030, Avg Draft acceptance rate: 17.2%
+(APIServer pid=1) INFO 12-23 07:55:07 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 82.8%
+INFO:     127.0.0.1:55680 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55700 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55696 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:56:47 [loggers.py:335] Engine 000: Avg prompt throughput: 102.4 tokens/s, Avg generation throughput: 13.1 tokens/s, Running: 2 reqs, Waiting: 0 reqs, NPU KV cache usage: 2.6%, Prefix cache hit rate: 82.2%
+(APIServer pid=1) INFO 12-23 07:56:47 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 3.91, Accepted throughput: 0.87 tokens/s, Drafted throughput: 2.10 tokens/s, Accepted: 96 tokens, Drafted: 231 tokens, Per-position acceptance rate: 0.788, 0.636, 0.455, 0.333, 0.303, 0.212, 0.182, Avg Draft acceptance rate: 41.6%
+(APIServer pid=1) INFO 12-23 07:56:57 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 34.7 tokens/s, Running: 1 reqs, Waiting: 0 reqs, NPU KV cache usage: 1.6%, Prefix cache hit rate: 82.2%
+(APIServer pid=1) INFO 12-23 07:56:57 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 1.86, Accepted throughput: 16.00 tokens/s, Drafted throughput: 130.89 tokens/s, Accepted: 160 tokens, Drafted: 1309 tokens, Per-position acceptance rate: 0.476, 0.160, 0.080, 0.059, 0.037, 0.027, 0.016, Avg Draft acceptance rate: 12.2%
+INFO:     127.0.0.1:44354 - "GET /metrics HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:57:07 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 3.4 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 82.2%
+(APIServer pid=1) INFO 12-23 07:57:07 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 1.62, Accepted throughput: 1.30 tokens/s, Drafted throughput: 14.70 tokens/s, Accepted: 13 tokens, Drafted: 147 tokens, Per-position acceptance rate: 0.476, 0.143, 0.000, 0.000, 0.000, 0.000, 0.000, Avg Draft acceptance rate: 8.8%
+(APIServer pid=1) INFO 12-23 07:57:17 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 82.2%
+INFO:     127.0.0.1:51118 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51126 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51134 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51142 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:58:57 [loggers.py:335] Engine 000: Avg prompt throughput: 1487.3 tokens/s, Avg generation throughput: 16.0 tokens/s, Running: 3 reqs, Waiting: 0 reqs, NPU KV cache usage: 13.1%, Prefix cache hit rate: 75.6%
+(APIServer pid=1) INFO 12-23 07:58:57 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 5.23, Accepted throughput: 1.15 tokens/s, Drafted throughput: 1.91 tokens/s, Accepted: 127 tokens, Drafted: 210 tokens, Per-position acceptance rate: 0.867, 0.800, 0.633, 0.533, 0.533, 0.467, 0.400, Avg Draft acceptance rate: 60.5%
+(APIServer pid=1) INFO 12-23 07:59:07 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 43.2 tokens/s, Running: 3 reqs, Waiting: 0 reqs, NPU KV cache usage: 13.7%, Prefix cache hit rate: 75.6%
+(APIServer pid=1) INFO 12-23 07:59:07 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 1.95, Accepted throughput: 20.99 tokens/s, Drafted throughput: 155.35 tokens/s, Accepted: 210 tokens, Drafted: 1554 tokens, Per-position acceptance rate: 0.428, 0.207, 0.135, 0.068, 0.050, 0.032, 0.027, Avg Draft acceptance rate: 13.5%
+INFO:     127.0.0.1:38220 - "GET /metrics HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:59:17 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 17.6 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 75.6%
+(APIServer pid=1) INFO 12-23 07:59:17 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 1.69, Accepted throughput: 7.40 tokens/s, Drafted throughput: 74.89 tokens/s, Accepted: 74 tokens, Drafted: 749 tokens, Per-position acceptance rate: 0.449, 0.159, 0.047, 0.028, 0.009, 0.000, 0.000, Avg Draft acceptance rate: 9.9%
+INFO:     127.0.0.1:40058 - "GET /metrics HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 07:59:27 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 75.6%
+INFO:     127.0.0.1:51196 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51204 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51210 - "POST /tokenize HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33122 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33150 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33138 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 08:01:37 [loggers.py:335] Engine 000: Avg prompt throughput: 12.9 tokens/s, Avg generation throughput: 27.6 tokens/s, Running: 2 reqs, Waiting: 0 reqs, NPU KV cache usage: 11.1%, Prefix cache hit rate: 78.7%
+(APIServer pid=1) INFO 12-23 08:01:37 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 3.30, Accepted throughput: 1.36 tokens/s, Drafted throughput: 4.15 tokens/s, Accepted: 191 tokens, Drafted: 581 tokens, Per-position acceptance rate: 0.795, 0.627, 0.313, 0.241, 0.157, 0.096, 0.072, Avg Draft acceptance rate: 32.9%
+INFO:     127.0.0.1:51514 - "GET /metrics HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-23 08:01:47 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 23.6 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, Prefix cache hit rate: 78.7%
+(APIServer pid=1) INFO 12-23 08:01:47 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.27, Accepted throughput: 13.30 tokens/s, Drafted throughput: 73.49 tokens/s, Accepted: 133 tokens, Drafted: 735 tokens, Per-position acceptance rate: 0.505, 0.267, 0.143, 0.124, 0.095, 0.076, 0.057, Avg Draft acceptance rate: 18.1%

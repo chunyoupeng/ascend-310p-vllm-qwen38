@@ -1,0 +1,46 @@
+--- a/muse_glimmer/patches/dflash2/sampling_muse_310p.py
++++ b/muse_glimmer/patches/dflash2/sampling_muse_310p.py
+@@ -1026,6 +1026,8 @@
+             return _build_sampler_return_npu_non_spec(self, skipped, input_batch, idx_mapping_np, num_reqs)
+         tp_size = int(get_tensor_model_parallel_world_size())
+         tp_rank = int(get_tensor_model_parallel_rank())
++        if tp_rank == 0 and not has_spec and self.speculator is not None:
++            self.speculator._muse_overlap = 256 if os.path.isfile('/tmp/muse-overlap.start') else 0
+ 
+         shard = lm_head.shard_indices
+         vocab_start = int(shard.org_vocab_start_index)
+@@ -1207,6 +1209,13 @@
+                 )
+                 ring.mark_slot_submitted(slot)
+                 if rc == 0:
++                    if (tp_rank == 0 and has_sparse and getattr(self.speculator, '_muse_overlap', 0)
++                            and num_reqs == 1 and m == width and k_eff == 20 and tp_size == 4
++                            and abs(float(temps[0]) - .6) < 1e-6 and abs(float(top_ps[0]) - .95) < 1e-6):
++                        from .overlap import trace
++                        trace(gathered, sparse_dp, sampled_inputs_npu, num_sampled, width,
++                              self.speculator._muse_scores)
++                        self.speculator._muse_overlap -= 1
+                     if not _SAMPLING_ASCENDC_LOGGED:
+                         _SAMPLING_ASCENDC_LOGGED = True
+                         logger.info(
+--- a/muse_glimmer/patches/dflash2/dflash2_muse_310p.py
++++ b/muse_glimmer/patches/dflash2/dflash2_muse_310p.py
+@@ -117,6 +117,18 @@
+ 
+ 
+ class DFlash2SpeculatorMuse310P(_runner.DFlash2Speculator310P):
++    def _capture_graphs(self):
++        super()._capture_graphs()
++        print('[Muse DFlash graphs] ' + json.dumps(dict(
++            rank=self.model.tp_rank, width=self.block_size,
++            contiguous=sorted(self._graphs_contig), indexed=sorted(self._graphs_indexed),
++            context=list(self._ctx_graphs))), flush=True)
++
++    def _walk_selector_path_npu(self, cand_ids, scores, idx_mapping_np, sampler, chunked):
++        if getattr(self, '_muse_overlap', 0):
++            self._muse_scores = scores[0].cpu().tolist()
++        return super()._walk_selector_path_npu(cand_ids, scores, idx_mapping_np, sampler, chunked)
++
+     def load_model(self, target_model):
+         # The assistant consumes raw shared embeddings, not target.embed_norm.
+         # Its own checkpoint controls its *proposal* scale. Only the verifier

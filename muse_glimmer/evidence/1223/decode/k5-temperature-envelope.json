@@ -1,0 +1,48 @@
+{
+  "diagnostic_only": true,
+  "source": "k5-overlap-long.jsonl",
+  "sha256": "3dda94d493f897681e8a21ea42fa675d49b33bdf017f717f542c0f88ff30d608",
+  "definition": "At position i=0..4 include only records with accepted >= i. Oracle = mean(max([row.agreement[i]] + [curve[i] for curve in row.untruncated_q_overlap.values()])); fixed_best = max of means. Same observed histories, not counterfactual tokens/step or throughput.",
+  "positions": [
+    {
+      "position": 1,
+      "reached": 256,
+      "observed": 0.4919941004173332,
+      "fixed_best": 0.49280705187991886,
+      "oracle": 0.5218844358101878,
+      "coverage": 0.7958507604748333
+    },
+    {
+      "position": 2,
+      "reached": 118,
+      "observed": 0.491611592256752,
+      "fixed_best": 0.48907168872103923,
+      "oracle": 0.5195768985841506,
+      "coverage": 0.7874770884735374
+    },
+    {
+      "position": 3,
+      "reached": 56,
+      "observed": 0.46694144079121486,
+      "fixed_best": 0.46515017412915344,
+      "oracle": 0.49305336503722197,
+      "coverage": 0.7532452730442809
+    },
+    {
+      "position": 4,
+      "reached": 27,
+      "observed": 0.7271234954377778,
+      "fixed_best": 0.7603097285978387,
+      "oracle": 0.7663635083186433,
+      "coverage": 0.8127541137946368
+    },
+    {
+      "position": 5,
+      "reached": 20,
+      "observed": 0.7196155300381972,
+      "fixed_best": 0.7190382994065555,
+      "oracle": 0.7572306034328439,
+      "coverage": 0.9257462850234
+    }
+  ]
+}

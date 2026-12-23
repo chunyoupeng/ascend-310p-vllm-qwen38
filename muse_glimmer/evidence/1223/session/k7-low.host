@@ -1,0 +1,18 @@
+Wed Dec 23 04:34:18 AM UTC 2026
+5: enp125s0f3    inet 192.168.1.15/24 brd 192.168.1.255 scope global enp125s0f3\       valid_lft forever preferred_lft forever
+fd5fc2621da2 muse-r2-dflash-k7
+LISTEN 0      2048   127.0.0.1:18004 0.0.0.0:*
+MUSE_DFLASH2_BLOCK_SIZE=8
+MUSE_GLIMMER_PLUGINS=muse_shm_310p,muse_glimmer.csrc.numa_plugin,muse_glimmer.csrc.plugin,muse_glimmer.csrc.vector_plugin,muse_glimmer.csrc.mm_plugin,dflash2,muse_glimmer.mm.vit_310p,muse_glimmer.csrc.prefill_pipeline,muse_kv_310p
+MUSE_PREFIX_CACHE_310P=1
+MUSE_PREFILL_MODE=stagger
+MUSE_DFLASH2_PREFIX_HISTORY=1
+1efd9b9d0d1be665e645d089e0cd604b10d5c7794a2cd830b0cbdc778f702966  muse_glimmer/bench_decode.py
+2738a7541903a68b245b91364c8c9a15e81220f306901f99b2d32e6e62af1b7a  muse_glimmer/bench_prefill.py
+375382d4fa2f3f553e45e94ecefb0c007d228ca0058d92d549a63521b8d3f87b  muse_glimmer/bench_session.py
+09ac668bb7ea31ceed0a2c0e350ecdb4b32a02caf0b65b8a530e67e7f542ae58  muse_glimmer/client.py
+34c969dc2e3de2e94c1ba25f3e691e3563bb5e8eff18db828d2db4fe065a6fbf  muse_glimmer/cooldown.py
+e1e17c0e2a7ad489b3ff7868e3c1ae3fb07d54628d1242cad7c1f1569c8d67c7  muse_glimmer/decode.py
+0e1f41f63d53038e851b92e501823352574859d9d99e021b1f15a3360d7514e9  muse_glimmer/prefill.py
+{'spec_decode_num_drafts_total': 1681.0, 'spec_decode_num_draft_tokens_total': 11767.0, 'spec_decode_num_accepted_tokens_total': 1361.0, 'pos_0': 741.0, 'pos_1': 308.0, 'pos_2': 137.0, 'pos_3': 74.0, 'pos_4': 46.0, 'pos_5': 33.0, 'pos_6': 22.0, 'num_requests_running': 0.0, 'num_requests_waiting': 0.0, 'num_preemptions_total': 0.0, 'prompt_tokens_cached_total': 0.0, 'request_success_total': 1.0, 'time_to_first_token_seconds_count': 1.0, 'time_to_first_token_seconds_sum': 8.23108959197998, 'request_queue_time_seconds_sum': 8.488073945045471e-05, 'request_prefill_time_seconds_count': 1.0, 'request_prefill_time_seconds_sum': 8.176696912385523, 'request_decode_time_seconds_count': 1.0, 'request_decode_time_seconds_sum': 150.13254432473332, 'request_prefill_kv_computed_tokens_sum': 13849.0}
+CooldownResult(ready=True, sampled_at='2026-12-23T04:34:18.589468+00:00', temperatures_c={'local': {0: 55.0, 96: 56.0, 32768: 54.0, 32896: 63.0}}, elapsed_s=1.078, polls=1, error=None, max_c_exclusive=75)

@@ -1,0 +1,39 @@
+--- a/muse_glimmer/csrc/prefill_pipeline.py
++++ b/muse_glimmer/csrc/prefill_pipeline.py
+@@ -10,12 +10,14 @@
+ 
+ 
+ HIDDEN = 6656
++_EXACT_TAIL = os.getenv('MUSE_STAGGER_TAIL') == '1'
+ 
+ 
+ def eligible(rows, md, *, wide=False):
+     # Host metadata only. All four ranks must issue the same collectives.
+     return (
+-        1024 <= rows <= (8192 if wide else 4096) and rows % 32 == 0
++        1024 <= rows <= (8192 if wide else 4096)
++        and (rows % 32 == 0 or (wide and _EXACT_TAIL and rows >= 3072))
+         and md is not None
+         and md.attn_state.name in ('ChunkedPrefill', 'PrefillNoCache', 'PrefillCacheHit')
+         and md.num_actual_tokens == md.max_query_len == rows
+@@ -61,7 +63,9 @@
+     if main == side:
+         raise RuntimeError('Muse pipeline requires a distinct reduction stream')
+     # 4096 -> 1024/2048/1024; the 3616 tail -> 912/1792/912.
+-    # All spans stay aligned to 16 rows and above SHM's 512-row threshold.
++    # On odd stagger tails the middle gets the exact remainder. One FP16
++    # row is 13312 B, already divisible by the synchronous v8 SUM's 4*128 B.
++    # Do not use the 16-row-only async kick here or pad attention/KV.
+     rows = len(hidden)
+     three = three and rows >= 2048
+     edge = ((rows + 63) // 64) * 16 if three else rows // 2
+--- a/muse_glimmer/scripts/launch_prod_muse.sh
++++ b/muse_glimmer/scripts/launch_prod_muse.sh
+@@ -146,6 +146,7 @@
+   -e MUSE_DFLASH2_PREFIX_HISTORY="$PREFIX" \
+   -e MUSE_PREFIX_CACHE_310P="$PREFIX" \
+   -e MUSE_PREFILL_MODE="$PREFILL_MODE" \
++  -e MUSE_STAGGER_TAIL="${MUSE_STAGGER_TAIL:-0}" \
+   -e MUSE_RMS_FAST="${MUSE_RMS_FAST:-0}" \
+   -e MUSE_OVERLAP_SWA="${MUSE_OVERLAP_SWA:-0}" \
+   -e MUSE_VIT_TP_MLP="${MUSE_VIT_TP_MLP:-0}" \

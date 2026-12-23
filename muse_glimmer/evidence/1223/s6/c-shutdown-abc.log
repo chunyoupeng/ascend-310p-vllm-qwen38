@@ -1,0 +1,39 @@
+192.168.1.16
+Wed Dec 23 06:43:49 AM UTC 2026
+bef7a0d2bcbaf4ba16a7f2bcb7182faaae353359404f9256c1cbf02802e48bfe exited 0
+| 0       310P3                 | OK              | NA           47                0     / 0             |
+| 96      310P3                 | OK              | NA           52                0     / 0             |
+| 32768   310P3                 | OK              | NA           50                0     / 0             |
+| 32896   310P3                 | OK              | NA           53                0     / 0             |
+| NPU     Chip                  | Process id      | Process name             | Process memory(MB)        |
+| No running processes found in NPU 0                                                                    |
+| No running processes found in NPU 96                                                                   |
+| No running processes found in NPU 32768                                                                |
+| No running processes found in NPU 32896                                                                |
+No lab listeners
+192.168.1.14
+Wed Dec 23 06:43:51 AM UTC 2026
+cc166d800b7f0c177ca56187f10d6864cbf53d81ee78bd208cb50afdabd7e27d exited 0
+| 0       310P3                 | OK              | NA           49                0     / 0             |
+| 96      310P3                 | OK              | NA           50                0     / 0             |
+| 32768   310P3                 | OK              | NA           48                0     / 0             |
+| 32896   310P3                 | OK              | NA           55                0     / 0             |
+| NPU     Chip                  | Process id      | Process name             | Process memory(MB)        |
+| No running processes found in NPU 0                                                                    |
+| No running processes found in NPU 96                                                                   |
+| No running processes found in NPU 32768                                                                |
+| No running processes found in NPU 32896                                                                |
+No lab listeners
+192.168.1.15
+Wed Dec 23 06:43:53 AM UTC 2026
+13d1e276580ee5cc87eb45e31a0c9767c57646b6bc066876f61df9fab7ff9d98 exited 0
+| 0       310P3                 | OK              | NA           54                0     / 0             |
+| 96      310P3                 | OK              | NA           55                0     / 0             |
+| 32768   310P3                 | OK              | NA           52                0     / 0             |
+| 32896   310P3                 | OK              | NA           60                0     / 0             |
+| NPU     Chip                  | Process id      | Process name             | Process memory(MB)        |
+| No running processes found in NPU 0                                                                    |
+| No running processes found in NPU 96                                                                   |
+| No running processes found in NPU 32768                                                                |
+| No running processes found in NPU 32896                                                                |
+No lab listeners

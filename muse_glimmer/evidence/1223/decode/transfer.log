@@ -1,0 +1,16 @@
+Number of deleted files: 0
+Number of regular files transferred: 36
+Total file size: 39,075,453,112 bytes
+Total transferred file size: 39,075,453,112 bytes
+Literal data: 39,075,453,112 bytes
+Matched data: 0 bytes
+File list size: 0
+File list generation time: 0.001 seconds
+File list transfer time: 0.000 seconds
+Total bytes sent: 39,084,996,001
+Total bytes received: 740
+
+sent 39,084,996,001 bytes  received 740 bytes  116,151,550.49 bytes/sec
+total size is 39,075,453,112  speedup is 1.00
+Wed Dec 23 04:11:37 AM UTC 2026
+VERIFIED_BY_RSYNC

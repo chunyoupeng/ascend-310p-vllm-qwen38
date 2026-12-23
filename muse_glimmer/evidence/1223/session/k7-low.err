@@ -1,0 +1,14 @@
+Traceback (most recent call last):
+  File "/usr/lib/python3.10/runpy.py", line 196, in _run_module_as_main
+    return _run_code(code, main_globals, None,
+  File "/usr/lib/python3.10/runpy.py", line 86, in _run_code
+    exec(code, run_globals)
+  File "/tmp/muse-sessions-k7-6aqNqC/muse_glimmer/bench_session.py", line 220, in <module>
+    main()
+  File "/tmp/muse-sessions-k7-6aqNqC/muse_glimmer/bench_session.py", line 211, in main
+    rows = trial(args.port, root, expected, args.prompt, args.tool_total,
+  File "/tmp/muse-sessions-k7-6aqNqC/muse_glimmer/bench_session.py", line 142, in trial
+    row = measure(port, body, answer, len(ids), salt=salt, phase='session')
+  File "/tmp/muse-sessions-k7-6aqNqC/muse_glimmer/bench_session.py", line 85, in measure
+    raise RuntimeError(f'cooldown failed: {gate}')
+RuntimeError: cooldown failed: CooldownResult(ready=False, sampled_at='2026-12-23T04:37:45.813010+00:00', temperatures_c={'local': {0: 71.0, 96: 70.0, 32768: 69.0, 32896: 82.0}}, elapsed_s=1.037, polls=1, error='lab temperature 82.0 C requires inspection', max_c_exclusive=75)

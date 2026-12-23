@@ -1,0 +1,241 @@
+--- a/muse_glimmer/csrc/wave_runtime.py
++++ b/muse_glimmer/csrc/wave_runtime.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Lab-only sequence-parallel prefill for a single text request, three TP4s.
++"""Lab-only sequence-parallel prefill for a single text request, two or three TP4s.
+ 
+ The scheduler allocates the entire causal prefix on each participating host.
+ Only the worker's query range is local. All previous global KV and the SWA
+@@ -15,7 +15,9 @@
+ from pathlib import Path
+ from time import perf_counter
+ 
++from muse_glimmer.s6.layout import incoming as transfers, packet_rows, roles
+ 
++
+ _active = None  # One synchronous model execution per worker; max_num_seqs=1.
+ 
+ 
+@@ -38,16 +40,6 @@
+     return batch
+ 
+ 
+-def transfers(role, rows, layer):
+-    """Logical [start,count] of each incoming packet. Never import the local tail."""
+-    a, b, _ = rows
+-    if role == 'A':
+-        return {}
+-    if layer % 4 != 3:
+-        return {'A': (a - 2048, 2048)} if role == 'B' else {'B': (a + b - 2048, 2048)}
+-    return {'A': (0, a)} if role == 'B' else {'A': (0, a), 'B': (a, b)}
+-
+-
+ def _view(tensor):
+     return memoryview(tensor.numpy()).cast('B')
+ 
+@@ -55,7 +47,7 @@
+ class Wave:
+     def __init__(self, wire, role, rows, req, audit):
+         self.wire, self.role, self.rows = wire, role, rows
+-        self.count = rows['ABC'.index(role)]
++        self.count = rows[-1 if role == 'C' else 'AB'.index(role)]
+         self.end = len(req.prompt_token_ids)
+         self.owned = {p for group in req.block_ids for p in group if p > 0}
+         self.audit = hashlib.sha256() if audit else None
+@@ -146,12 +138,12 @@
+         from vllm.distributed import get_tensor_model_parallel_rank
+         session, start, count = spec
+         opts = req.sampling_params.extra_args
+-        rows = (*limits[:2], int(opts['wave_tail']))
+-        if (not 3072 <= rows[2] <= limits[2] or rows[2] % 32 or rows['ABC'.index(role)] != count
+-                or start + count != sum(rows[:'ABC'.index(role) + 1]) or _active is not None):
++        rows = packet_rows(opts, limits)
++        i = roles(limits).index(role)
++        if rows[i] != count or start != sum(rows[:i]) or _active is not None:
+             raise RuntimeError('inconsistent wave partition')
+         # Authenticate the two prompt prefixes on every host that consumes them.
+-        digests = [opts['wave_a'], opts['wave_ab']]
++        digests = [opts[k] for k in ('wave_a', 'wave_ab')[:len(rows) - 1]]
+         for end, expected in zip((rows[0], sum(rows[:2])), digests):
+             if end <= start + count and token_digest(req.prompt_token_ids[:end]) != expected:
+                 raise RuntimeError('wave prefix token mismatch')
+@@ -186,7 +178,7 @@
+     hosts = tuple(os.environ['MUSE_WAVE_HOSTS'].split(','))
+     port = int(os.environ['MUSE_WAVE_PORT'])
+     secret = Path('/run/muse-wave-key').read_bytes()
+-    if (role not in ('A', 'B', 'C') or len(limits) != 3 or len(hosts) != 3 or len(secret) != 32
++    if (role not in tuple(roles(limits)) or len(hosts) != len(limits) or len(secret) != 32
+             or os.environ['MUSE_PREFIX_CACHE_310P'] != '0' or os.environ['MUSE_PREFILL_MODE'] != 'stagger'):
+         raise ValueError('invalid isolated wave configuration')
+     wave_schedule.install(on_module_imported, role, limits)
+--- a/muse_glimmer/csrc/wave_schedule.py
++++ b/muse_glimmer/csrc/wave_schedule.py
+@@ -10,16 +10,15 @@
+ import re
+ from functools import wraps
+ 
++from muse_glimmer.s6.layout import packet_rows, roles
+ 
++
+ def _check_config(role, rows):
+-    if (role not in ('A', 'B', 'C') or len(rows) != 3
+-            or any(type(x) is not int for x in rows)
+-            or any(not 2048 <= x <= 8192 or x % 128 for x in rows[:2])
+-            or not 3072 <= rows[2] <= 8192):
++    if role not in tuple(roles(rows)):
+         raise ValueError('invalid Muse wave role or partition bounds')
+ 
+ 
+-def partition(sampling_params, role: str, rows: tuple[int, int, int], n: int
++def partition(sampling_params, role: str, rows: tuple[int, ...], n: int
+               ) -> tuple[str, int, int] | None:
+     """Return (session, absolute start, local count) or None for unmarked input."""
+     extra = getattr(sampling_params, 'extra_args', None)
+@@ -31,11 +30,11 @@
+     _check_config(role, rows)
+     if type(n) is not int or getattr(sampling_params, 'prompt_logprobs', None) is not None:
+         raise ValueError('Muse wave requires a token count and no prompt_logprobs')
+-    i = 'ABC'.index(role)
++    i = roles(rows).index(role)
++    rows = packet_rows(extra, rows)
+     start = sum(rows[:i])
+     count = n - start
+-    valid = (3072 <= count <= rows[2] and count % 32 == 0) if i == 2 else count == rows[i]
+-    if not valid:
++    if count != rows[i]:
+         raise ValueError('Muse wave prompt length does not match partition')
+     return session, start, count
+ 
+@@ -46,7 +45,7 @@
+             and (flags is None or (len(flags) == n and all(x is True for x in flags))))
+ 
+ 
+-def install(on_module_imported, role: str, rows: tuple[int, int, int]) -> None:
++def install(on_module_imported, role: str, rows: tuple[int, ...]) -> None:
+     """Widen only the scheduler's first-step budgets, never the worker's."""
+     rows = tuple(rows)
+     _check_config(role, rows)
+--- a/muse_glimmer/bench/wave_gateway.py
++++ b/muse_glimmer/bench/wave_gateway.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Private single-slot lab adapter for a single OpenAI chat POST to three TP4s.
++"""Private single-slot lab adapter for a single OpenAI chat POST to two or three TP4s.
+ 
+ Run one helper per prefix host, and one loopback HTTP adapter on the terminal
+ host. The helper protocol accepts *only* bounded token prefixes for its own
+@@ -19,6 +19,7 @@
+ from time import monotonic
+ 
+ from muse_glimmer.csrc.wave_runtime import token_digest
++from muse_glimmer.s6.layout import packet_rows, roles, split
+ from muse_glimmer.csrc.wave_wire import _link, _read, _write
+ from .bench_wave_20k import MODEL, prefix
+ 
+@@ -30,14 +31,20 @@
+ 
+ def eligible(payload):
+     messages = payload.get('messages')
++    kwargs = payload.get('chat_template_kwargs')
++    if 'reasoning_effort' in payload and (not isinstance(kwargs, dict)
++            or payload['reasoning_effort'] not in ('low', 'high')
++            or payload['reasoning_effort'] != kwargs.get('reasoning_effort')):
++        return False
+     return (payload.get('model') == MODEL and payload.get('n', 1) == 1
+             and not any(k in payload for k in ('prompt_logprobs', 'truncate_prompt_tokens', 'chat_template',
+                                                'documents', 'continue_final_message', 'add_generation_prompt',
+                                                'add_special_tokens', 'prompt_embeds', 'structured_outputs',
+-                                               'response_format', 'reasoning_effort'))
++                                               'response_format'))
++            and payload.get('tool_choice', 'auto') == 'auto'
+             and isinstance(messages, list) and len(messages) > 0
+-            and all(isinstance(m, dict) and (isinstance(m.get('content'), str) or m.get('tool_calls'))
+-                    for m in messages))
++            and all(isinstance(m, dict) and (isinstance(m.get('content'), str)
++                    or (m.get('content') is None and m.get('tool_calls'))) for m in messages))
+ 
+ 
+ def prepare(payload, parts):
+@@ -52,27 +59,35 @@
+         with conn.getresponse() as resp:
+             if resp.status != 200:
+                 return None
+-            ids = json.load(resp)['tokens']
++            tokenized = json.load(resp)
++            ids = tokenized.get('tokens')
++            if (not isinstance(ids, list) or tokenized.get('count') != len(ids)
++                    or not all(type(x) is int and x >= 0 for x in ids)):
++                return None
+     finally:
+         conn.close()
+-    a, b, limit = parts
+-    tail = len(ids) - a - b
+-    if not 3072 <= tail <= limit or tail % 32:
++    rows = split(len(ids), parts)
++    budget = payload.get('max_completion_tokens', payload.get('max_tokens'))
++    if (not rows or type(budget) is not int or budget <= 0
++            or len(ids) + budget > (tokenized.get('max_model_len') or 0)):
+         return None
+-    args = dict(muse_wave=secrets.token_hex(16), wave_a=token_digest(ids[:a]),
+-                wave_ab=token_digest(ids[:a + b]), wave_tail=tail)
+-    return args, (ids[:a], ids[:a + b])
++    prompts = tuple(ids[:sum(rows[:i])] for i in range(1, len(rows)))
++    args = dict(muse_wave=secrets.token_hex(16), wave_total=len(ids), wave_tail=rows[-1])
++    args.update({k: token_digest(p) for k, p in zip(('wave_a', 'wave_ab'), prompts)})
++    return args, prompts
+ 
+ 
+ def channel(cfg, index, server):
+-    return _link(cfg.hosts[2], cfg.hosts[index], cfg.control_port,
++    return _link(cfg.hosts[-1], cfg.hosts[index], cfg.control_port,
+                  b'MuseWavePrefix/1/' + bytes([index]), cfg.key, server,
+                  monotonic() + (900 if server else 10))
+ 
+ 
+ def serve_helper(cfg):
+     i = 'AB'.index(cfg.role)
+-    count = sum(cfg.rows[:i + 1])
++    fields = {'muse_wave', 'wave_a', 'wave_total', 'wave_tail'}
++    if len(cfg.rows) == 3:
++        fields.add('wave_ab')
+     while True:
+         try:
+             with channel(cfg, i, True) as sock:
+@@ -82,9 +97,11 @@
+                     raise ValueError('invalid control frame length')
+                 request = json.loads(_read(sock, size, deadline))
+                 ids, opts = request['ids'], request['opts']
+-                if (len(ids) != count or not all(type(x) is int and x >= 0 for x in ids)
+-                        or set(opts) != {'muse_wave', 'wave_a', 'wave_ab', 'wave_tail'}
+-                        or opts['wave_a'] != token_digest(ids[:cfg.rows[0]])
++                if not isinstance(opts, dict) or set(opts) != fields:
++                    raise ValueError('invalid control fields')
++                rows = packet_rows(opts, cfg.rows)
++                if (len(ids) != sum(rows[:i + 1]) or not all(type(x) is int and x >= 0 for x in ids)
++                        or opts['wave_a'] != token_digest(ids[:rows[0]])
+                         or i == 1 and opts['wave_ab'] != token_digest(ids)):
+                     raise ValueError('inconsistent prefix packet')
+                 n = prefix(_BACKEND, ids, opts)
+@@ -155,8 +172,8 @@
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('role', choices=list('ABC'))
+-    parser.add_argument('--hosts', nargs=3, required=True)
+-    parser.add_argument('--rows', nargs=3, type=int, default=(6912, 6912, 6912))
++    parser.add_argument('--hosts', nargs='+', required=True)
++    parser.add_argument('--rows', nargs='+', type=int, default=(6912, 6912, 6912))
+     parser.add_argument('--key-file', type=Path, required=True)
+     parser.add_argument('--control-port', type=int, default=18174)
+     parser.add_argument('--port', type=int, default=18005)
+@@ -164,8 +181,8 @@
+     cfg.key = cfg.key_file.read_bytes()
+     if (len(cfg.key) != 32 or cfg.key_file.stat().st_mode & 0o077
+             or not all(IPv4Address(h).is_private and not IPv4Address(h).is_unspecified for h in cfg.hosts)
+-            or any(n % 128 or not 2048 <= n <= 8192 for n in cfg.rows[:2])
+-            or not 3072 <= cfg.rows[2] <= 8192):
++            or len(set(cfg.hosts)) != len(cfg.hosts) or len(cfg.hosts) != len(cfg.rows)
++            or cfg.role not in roles(cfg.rows)):
+         parser.error('expected private hosts, valid row limits and a private 32-byte key')
+     if cfg.role != 'C':
+         serve_helper(cfg)

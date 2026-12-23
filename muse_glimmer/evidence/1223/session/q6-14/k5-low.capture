@@ -1,0 +1,7 @@
+(EngineCore pid=41) INFO 12-23 06:55:12 [kv_cache_utils.py:1168] NPU KV cache size: 175,954 tokens, Maximum concurrency for 172,032 tokens per request: 1.02x
+Capturing CUDA graphs (FULL): 100%|██████████| 3/3 [00:02<00:00,  1.49it/s]
+Capturing CUDA graphs (FULL): 100%|██████████| 3/3 [00:02<00:00,  1.41it/s]
+[Muse DFlash graphs] {"rank": 1, "width": 6, "contiguous": [[1, 0], [1, 3], [2, 0], [4, 0]], "indexed": [1, 2, 4], "context": [null]}
+[Muse DFlash graphs] {"rank": 0, "width": 6, "contiguous": [[1, 0], [1, 3], [2, 0], [4, 0]], "indexed": [1, 2, 4], "context": [null]}
+[Muse DFlash graphs] {"rank": 2, "width": 6, "contiguous": [[1, 0], [1, 3], [2, 0], [4, 0]], "indexed": [1, 2, 4], "context": [null]}
+[Muse DFlash graphs] {"rank": 3, "width": 6, "contiguous": [[1, 0], [1, 3], [2, 0], [4, 0]], "indexed": [1, 2, 4], "context": [null]}

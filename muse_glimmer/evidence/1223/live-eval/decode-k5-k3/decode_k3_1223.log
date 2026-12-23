@@ -1,0 +1,79 @@
+=== K3 PART 1 (7 cases, rounds=2) Wed Dec 23 08:49:42 AM UTC 2026 ===
+[k3] start K=3 host=hw boot=e25b0f155e5fc525 temps={0: 60.0, 96: 69.0, 32768: 59.0, 32896: 65.0}
+[k3] calibrating prompt=1024 case=code max_tokens=1024...
+  [cool] waiting (<68C): {0: 60.0, 96: 69.0, 32768: 59.0, 32896: 65.0} (1s)
+[k3] p= 1024 code      warmup | prefill=  5.92s fe=  6.01s fc=6.9034 | tok=1024 dec= 28.07s tps= 36.45 | steps=344 ms/s=  81.6 acc=2.974(d=1.980) | fin=length     peak=77C
+  [cool] waiting (<68C): {0: 66.0, 96: 76.0, 32768: 65.0, 32896: 71.0} (1s)
+  [cool] waiting (<68C): {0: 66.0, 96: 77.0, 32768: 64.0, 32896: 70.0} (31s)
+  [cool] waiting (<68C): {0: 60.0, 96: 70.0, 32768: 59.0, 32896: 65.0} (68s)
+[k3] p= 1024 code      r1     | prefill=  2.17s fe=  2.26s fc= 3.158 | tok=1024 dec= 28.05s tps= 36.47 | steps=344 ms/s=  81.5 acc=2.974(d=1.980) | fin=length     peak=77C
+  [cool] waiting (<68C): {0: 65.0, 96: 76.0, 32768: 64.0, 32896: 71.0} (1s)
+  [cool] waiting (<68C): {0: 65.0, 96: 77.0, 32768: 65.0, 32896: 70.0} (32s)
+  [cool] waiting (<68C): {0: 60.0, 96: 71.0, 32768: 59.0, 32896: 65.0} (68s)
+[k3] p= 1024 code      r2     | prefill=  1.14s fe=  1.23s fc=2.1107 | tok=1024 dec= 28.29s tps= 36.16 | steps=344 ms/s=  82.2 acc=2.974(d=1.980) | fin=length     peak=77C
+[k3] calibrating prompt=1024 case=zh max_tokens=1024...
+  [cool] waiting (<68C): {0: 64.0, 96: 77.0, 32768: 64.0, 32896: 70.0} (1s)
+  [cool] waiting (<68C): {0: 65.0, 96: 75.0, 32768: 64.0, 32896: 71.0} (31s)
+  [cool] waiting (<68C): {0: 60.0, 96: 70.0, 32768: 59.0, 32896: 64.0} (68s)
+[k3] p= 1024 zh        warmup | prefill=  0.80s fe=  0.90s fc=6.9007 | tok= 521 dec= 23.11s tps= 22.50 | steps=276 ms/s=  83.7 acc=1.884(d=0.888) | fin=stop       peak=76C
+  [cool] waiting (<68C): {0: 64.0, 96: 75.0, 32768: 63.0, 32896: 69.0} (1s)
+  [cool] waiting (<68C): {0: 64.0, 96: 77.0, 32768: 64.0, 32896: 70.0} (31s)
+  [cool] waiting (<68C): {0: 60.0, 96: 70.0, 32768: 59.0, 32896: 65.0} (68s)
+[k3] p= 1024 zh        r1     | prefill=  1.17s fe=  1.26s fc=7.7166 | tok= 521 dec= 23.02s tps= 22.59 | steps=276 ms/s=  83.4 acc=1.884(d=0.888) | fin=stop       peak=76C
+  [cool] waiting (<68C): {0: 64.0, 96: 76.0, 32768: 63.0, 32896: 69.0} (1s)
+  [cool] waiting (<68C): {0: 64.0, 96: 76.0, 32768: 64.0, 32896: 70.0} (31s)
+  [cool] waiting (<68C): {0: 59.0, 96: 70.0, 32768: 59.0, 32896: 64.0} (68s)
+[k3] p= 1024 zh        r2     | prefill=  3.81s fe=  3.91s fc=9.7034 | tok= 521 dec= 22.41s tps= 23.21 | steps=276 ms/s=  81.2 acc=1.884(d=0.888) | fin=stop       peak=76C
+[k3] calibrating prompt=1024 case=tool max_tokens=512...
+  [cool] waiting (<68C): {0: 64.0, 96: 76.0, 32768: 64.0, 32896: 68.0} (1s)
+  [cool] waiting (<68C): {0: 62.0, 96: 77.0, 32768: 64.0, 32896: 68.0} (31s)
+  [cool] waiting (<68C): {0: 58.0, 96: 70.0, 32768: 59.0, 32896: 63.0} (68s)
+[k3] p= 1024 tool      warmup | prefill=  0.72s fe=  0.81s fc=  None | tok=  87 dec=  2.00s tps= 43.00 | steps= 25 ms/s=  80.0 acc=3.440(d=2.480) | fin=tool_calls peak=71C tool_ok=True
+  [cool] waiting (<68C): {0: 58.0, 96: 71.0, 32768: 58.0, 32896: 63.0} (1s)
+  [cool] waiting (<68C): {0: 61.0, 96: 73.0, 32768: 60.0, 32896: 65.0} (31s)
+[k3] p= 1024 tool      r1     | prefill=  0.79s fe=  0.88s fc=  None | tok=  87 dec=  2.00s tps= 43.10 | steps= 25 ms/s=  79.8 acc=3.440(d=2.480) | fin=tool_calls peak=70C tool_ok=True
+  [cool] waiting (<68C): {0: 58.0, 96: 70.0, 32768: 58.0, 32896: 63.0} (1s)
+  [cool] waiting (<68C): {0: 60.0, 96: 72.0, 32768: 60.0, 32896: 65.0} (31s)
+[k3] p= 1024 tool      r2     | prefill=  1.09s fe=  1.18s fc=  None | tok=  87 dec=  2.02s tps= 42.62 | steps= 25 ms/s=  80.7 acc=3.440(d=2.480) | fin=tool_calls peak=70C tool_ok=True
+[k3] calibrating prompt=13849 case=retrieval max_tokens=512...
+  [cool] waiting (<68C): {0: 58.0, 96: 70.0, 32768: 58.0, 32896: 63.0} (1s)
+  [cool] waiting (<68C): {0: 60.0, 96: 70.0, 32768: 60.0, 32896: 65.0} (31s)
+[k3] p=13849 retrieval warmup | prefill=  8.91s fe=  9.05s fc=10.4596 | tok=  76 dec=  1.66s tps= 45.13 | steps= 20 ms/s=  83.1 acc=3.750(d=2.750) | fin=stop       peak=75C ret_ok=True
+  [cool] waiting (<68C): {0: 62.0, 96: 73.0, 32768: 62.0, 32896: 67.0} (1s)
+  [cool] waiting (<68C): {0: 63.0, 96: 74.0, 32768: 62.0, 32896: 67.0} (31s)
+  [cool] waiting (<68C): {0: 58.0, 96: 68.0, 32768: 57.0, 32896: 62.0} (68s)
+[k3] p=13849 retrieval r1     | prefill= 16.98s fe= 17.12s fc=18.5532 | tok=  76 dec=  1.70s tps= 44.22 | steps= 20 ms/s=  84.8 acc=3.750(d=2.750) | fin=stop       peak=75C ret_ok=True
+  [cool] waiting (<68C): {0: 63.0, 96: 74.0, 32768: 62.0, 32896: 67.0} (1s)
+  [cool] waiting (<68C): {0: 64.0, 96: 75.0, 32768: 63.0, 32896: 64.0} (31s)
+  [cool] waiting (<68C): {0: 58.0, 96: 69.0, 32768: 58.0, 32896: 61.0} (68s)
+[k3] p=13849 retrieval r2     | prefill=  9.46s fe=  9.60s fc=11.0245 | tok=  76 dec=  1.68s tps= 44.75 | steps= 20 ms/s=  83.8 acc=3.750(d=2.750) | fin=stop       peak=74C ret_ok=True
+[k3] calibrating prompt=13849 case=code max_tokens=1024...
+  [cool] waiting (<62C): {0: 62.0, 96: 74.0, 32768: 62.0, 32896: 65.0} (1s)
+  [cool] waiting (<62C): {0: 63.0, 96: 75.0, 32768: 63.0, 32896: 67.0} (31s)
+  [cool] waiting (<62C): {0: 58.0, 96: 69.0, 32768: 58.0, 32896: 62.0} (68s)
+  [cool] waiting (<62C): {0: 56.0, 96: 66.0, 32768: 55.0, 32896: 60.0} (104s)
+  [cool] waiting (<62C): {0: 54.0, 96: 63.0, 32768: 54.0, 32896: 58.0} (141s)
+[k3] p=13849 code      warmup | prefill= 14.02s fe= 14.16s fc=16.4906 | tok=1024 dec= 28.60s tps= 35.77 | steps=340 ms/s=  84.1 acc=3.009(d=2.009) | fin=length     peak=75C
+  [cool] waiting (<62C): {0: 64.0, 96: 75.0, 32768: 64.0, 32896: 68.0} (1s)
+  [cool] waiting (<62C): {0: 64.0, 96: 75.0, 32768: 64.0, 32896: 68.0} (31s)
+  [cool] waiting (<62C): {0: 59.0, 96: 69.0, 32768: 59.0, 32896: 63.0} (68s)
+  [cool] waiting (<62C): {0: 56.0, 96: 66.0, 32768: 55.0, 32896: 60.0} (104s)
+  [cool] waiting (<62C): {0: 54.0, 96: 63.0, 32768: 53.0, 32896: 58.0} (141s)
+[k3] p=13849 code      r1     | prefill= 10.69s fe= 10.83s fc=13.1749 | tok=1024 dec= 28.63s tps= 35.73 | steps=340 ms/s=  84.2 acc=3.009(d=2.009) | fin=length     peak=75C
+  [cool] waiting (<62C): {0: 64.0, 96: 75.0, 32768: 63.0, 32896: 68.0} (1s)
+  [cool] waiting (<62C): {0: 64.0, 96: 75.0, 32768: 64.0, 32896: 68.0} (31s)
+  [cool] waiting (<62C): {0: 58.0, 96: 68.0, 32768: 58.0, 32896: 63.0} (68s)
+  [cool] waiting (<62C): {0: 56.0, 96: 65.0, 32768: 55.0, 32896: 60.0} (104s)
+  [cool] waiting (<62C): {0: 54.0, 96: 63.0, 32768: 53.0, 32896: 58.0} (141s)
+[k3] p=13849 code      r2     | prefill= 17.56s fe= 17.71s fc=20.0344 | tok=1024 dec= 28.72s tps= 35.62 | steps=340 ms/s=  84.5 acc=3.009(d=2.009) | fin=length     peak=76C
+[k3] calibrating prompt=13849 case=tool max_tokens=512...
+  [cool] waiting (<68C): {0: 64.0, 96: 76.0, 32768: 64.0, 32896: 68.0} (1s)
+  [cool] waiting (<68C): {0: 64.0, 96: 74.0, 32768: 64.0, 32896: 67.0} (31s)
+  [cool] waiting (<68C): {0: 59.0, 96: 69.0, 32768: 59.0, 32896: 63.0} (68s)
+[k3] p=13849 tool      warmup | prefill= 11.77s fe= 11.91s fc=  None | tok=  82 dec=  1.83s tps= 44.17 | steps= 22 ms/s=  83.3 acc=3.682(d=2.727) | fin=tool_calls peak=76C tool_ok=True
+  [cool] waiting (<68C): {0: 63.0, 96: 74.0, 32768: 63.0, 32896: 67.0} (1s)
+  [cool] waiting (<68C): {0: 64.0, 96: 75.0, 32768: 64.0, 32896: 68.0} (31s)
+  [cool] waiting (<68C): {0: 58.0, 96: 69.0, 32768: 59.0, 32896: 63.0} (68s)
+[k3] p=13849 tool      r1     | prefill= 18.42s fe= 18.56s fc=  None | tok=  82 dec=  2.04s tps= 39.69 | steps= 22 ms/s=  92.8 acc=3.682(d=2.727) | fin=tool_calls peak=75C tool_ok=True
+  [cool] waiting (<68C): {0: 63.0, 96: 74.0, 32768: 63.0, 32896: 68.0} (1s)
+Terminated

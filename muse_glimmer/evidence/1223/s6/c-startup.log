@@ -1,0 +1,14 @@
+(APIServer pid=1) INFO 12-23 04:06:23 [model.py:2214] Using max model len 150528
+(APIServer pid=1) INFO 12-23 04:06:52 [model.py:2214] Using max model len 1048576
+(Worker_TP1 pid=72) INFO 12-23 04:09:16 [model_runner.py:441] Model loading took 10.57 GiB memory and 50.314079 seconds
+(Worker_TP0 pid=73) INFO 12-23 04:09:16 [model_runner.py:441] Model loading took 10.57 GiB memory and 50.473356 seconds
+(Worker_TP2 pid=74) INFO 12-23 04:09:17 [model_runner.py:441] Model loading took 10.57 GiB memory and 51.930778 seconds
+(Worker_TP3 pid=75) INFO 12-23 04:09:17 [model_runner.py:441] Model loading took 10.57 GiB memory and 51.189052 seconds
+(EngineCore pid=48) INFO 12-23 04:09:56 [kv_cache_utils.py:1168] NPU KV cache size: 157,355 tokens, Maximum concurrency for 150,528 tokens per request: 1.05x
+(EngineCore pid=48) INFO 12-23 04:09:56 [kv_cache_utils.py:861] kv cache group sizes (128, 128, 128, 128)
+(Worker_TP0 pid=73) INFO 12-23 04:09:59 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.15 GiB
+(Worker_TP1 pid=72) INFO 12-23 04:09:59 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.16 GiB
+(Worker_TP2 pid=74) INFO 12-23 04:09:59 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.16 GiB
+(Worker_TP3 pid=75) INFO 12-23 04:09:59 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.16 GiB
+(EngineCore pid=48) INFO 12-23 04:10:03 [core.py:458] init engine (profile, create kv cache, warmup model) took 41.54 s
+INFO:     Application startup complete.

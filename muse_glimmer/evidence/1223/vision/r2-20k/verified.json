@@ -1,0 +1,33 @@
+{
+  "measured": [
+    {
+      "round": 1,
+      "vit_s": 0.5838369792327285,
+      "prefill_s": 11.936950386501849,
+      "first_event_s": 12.132079682312906,
+      "first_content_s": 17.861334688961506
+    },
+    {
+      "round": 2,
+      "vit_s": 0.5840861704200506,
+      "prefill_s": 11.919528311118484,
+      "first_event_s": 12.114161972887814,
+      "first_content_s": 17.84382171742618
+    },
+    {
+      "round": 3,
+      "vit_s": 0.588904214091599,
+      "prefill_s": 11.912820566445589,
+      "first_event_s": 12.105093302205205,
+      "first_content_s": 17.83374670241028
+    }
+  ],
+  "median_s": {
+    "vit_s": 0.5840861704200506,
+    "prefill_s": 11.919528311118484,
+    "first_event_s": 12.114161972887814,
+    "first_content_s": 17.84382171742618
+  },
+  "lm_prefill_s": null,
+  "vit_plus_lm_s": null
+}

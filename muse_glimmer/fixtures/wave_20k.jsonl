@@ -1,0 +1,12 @@
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"A","rank":0,"start":0,"rows":6912,"layers":52,"elapsed_s":4.936863915994763,"wait_s":0.001408134587109089}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"A","rank":1,"start":0,"rows":6912,"layers":52,"elapsed_s":3.4278570422902703,"wait_s":0.0009865816682577133}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"A","rank":2,"start":0,"rows":6912,"layers":52,"elapsed_s":4.939243665896356,"wait_s":0.0014185048639774323}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"A","rank":3,"start":0,"rows":6912,"layers":52,"elapsed_s":3.430349483154714,"wait_s":0.0009326860308647156}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"B","rank":0,"start":6912,"rows":6912,"layers":52,"elapsed_s":4.95592188090086,"wait_s":0.24656869377940893}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"B","rank":1,"start":6912,"rows":6912,"layers":52,"elapsed_s":4.618738695979118,"wait_s":0.40940914396196604}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"B","rank":2,"start":6912,"rows":6912,"layers":52,"elapsed_s":4.956335519440472,"wait_s":0.274290987290442}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"B","rank":3,"start":6912,"rows":6912,"layers":52,"elapsed_s":4.619026128202677,"wait_s":0.4433681257069111}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"C","rank":0,"start":13824,"rows":6176,"layers":52,"elapsed_s":4.9040028331801295,"wait_s":0.7841022862121463}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"C","rank":1,"start":13824,"rows":6176,"layers":52,"elapsed_s":4.9034393429756165,"wait_s":0.9818021673709154}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"C","rank":2,"start":13824,"rows":6176,"layers":52,"elapsed_s":4.898736173287034,"wait_s":0.7551760440692306}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","role":"C","rank":3,"start":13824,"rows":6176,"layers":52,"elapsed_s":4.898366463370621,"wait_s":0.9658759236335754}

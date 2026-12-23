@@ -1,0 +1,380 @@
+diff --git a/muse_glimmer/bench/bench_wave_20k.py b/muse_glimmer/bench/bench_wave_20k.py
+index a14c44f..0349266 100644
+--- a/muse_glimmer/bench/bench_wave_20k.py
++++ b/muse_glimmer/bench/bench_wave_20k.py
+@@ -11,6 +11,7 @@ import argparse
+ from concurrent.futures import ThreadPoolExecutor
+ import hashlib
+ import json
++import os
+ import secrets
+ from time import perf_counter
+ 
+@@ -23,6 +24,8 @@ from qwen38_v2.tests import bench_v7_prefill as cold
+ def prefix(port, ids, opts):
+     body = dict(model=MODEL, prompt=ids, add_special_tokens=False, max_tokens=1,
+                 seed=6251, vllm_xargs=opts, **cold.SAMPLING)
++    if isinstance(opts, dict) and 'muse_wave' in opts:
++        body['cache_salt'] = f"wave-helper-{opts['muse_wave']}"
+     with cold.request(port, '/v1/completions', body) as (resp, _, _):
+         usage = json.load(resp)['usage']
+     if usage['prompt_tokens'] != len(ids):
+diff --git a/muse_glimmer/csrc/wave_runtime.py b/muse_glimmer/csrc/wave_runtime.py
+index a254591..08848cc 100644
+--- a/muse_glimmer/csrc/wave_runtime.py
++++ b/muse_glimmer/csrc/wave_runtime.py
+@@ -174,6 +174,10 @@ def _patch_runner(module, role, limits, hosts, port, secret):
+         global _active
+         nonlocal trace
+         requests = scheduler_output.scheduled_new_reqs if scheduler_output is not None else []
++        if len(requests) > 1 and any(
++                partition(r.sampling_params, role, limits, len(r.prompt_token_ids or [])) is not None
++                for r in requests):
++            raise RuntimeError('wave request must execute alone')
+         req = requests[0] if len(requests) == 1 else None
+         spec = partition(req.sampling_params, role, limits, len(req.prompt_token_ids or [])) if req else None
+         if req is not None:
+@@ -277,8 +281,10 @@ def install():
+     hosts = tuple(os.environ['MUSE_WAVE_HOSTS'].split(','))
+     port = int(os.environ['MUSE_WAVE_PORT'])
+     secret = Path('/run/muse-wave-key').read_bytes()
++    elastic = os.environ.get('MUSE_WAVE_ELASTIC') == '1'
++    prefix_ok = os.environ['MUSE_PREFIX_CACHE_310P'] in (('0', '1') if elastic else ('0',))
+     if (role not in tuple(roles(limits)) or len(hosts) != len(limits) or len(secret) != 32
+-            or os.environ['MUSE_PREFIX_CACHE_310P'] != '0' or os.environ['MUSE_PREFILL_MODE'] != 'stagger'):
++            or not prefix_ok or os.environ['MUSE_PREFILL_MODE'] != 'stagger'):
+         raise ValueError('invalid isolated wave configuration')
+     from muse_glimmer.s6 import wave_vision, vit_profile
+     wave_vision.install()
+diff --git a/muse_glimmer/csrc/wave_schedule.py b/muse_glimmer/csrc/wave_schedule.py
+index fb96c2f..9307022 100644
+--- a/muse_glimmer/csrc/wave_schedule.py
++++ b/muse_glimmer/csrc/wave_schedule.py
+@@ -7,6 +7,8 @@ partition *before* staging a batch in its (unchanged) local workspace.
+ """
+ from __future__ import annotations
+ 
++from contextlib import ExitStack, contextmanager
++import os
+ import re
+ from functools import wraps
+ 
+@@ -14,6 +16,90 @@ from muse_glimmer.s6.layout import packet_rows, roles
+ from muse_glimmer.s6.wave_vision import admit
+ 
+ 
++def _is_elastic() -> bool:
++    return os.environ.get('MUSE_WAVE_ELASTIC') == '1'
++
++
++def _has_wave_mark(req) -> bool:
++    extra = getattr(getattr(req, 'sampling_params', None), 'extra_args', None)
++    return isinstance(extra, dict) and 'muse_wave' in extra
++
++
++def _is_swa_spec(spec) -> bool:
++    if spec is None:
++        return False
++    try:
++        from vllm.v1.kv_cache_interface import SlidingWindowSpec
++        if isinstance(spec, SlidingWindowSpec):
++            return True
++    except ImportError:
++        pass
++    return type(spec).__name__ == 'SlidingWindowSpec'
++
++
++@contextmanager
++def _temp_attr(obj, name: str, value):
++    had = name in obj.__dict__
++    prev = obj.__dict__.get(name)
++    setattr(obj, name, value)
++    try:
++        yield
++    finally:
++        if had:
++            setattr(obj, name, prev)
++        elif name in obj.__dict__:
++            delattr(obj, name)
++
++
++def _cache_wave_blocks(kv_mgr, orig_cache_blocks, req, start: int, num_tokens: int) -> None:
++    """Publish wave KV blocks on C while masking unpopulated SWA prefix blocks."""
++    if kv_mgr is None or not getattr(kv_mgr, 'enable_caching', False):
++        return
++    coordinator = getattr(kv_mgr, 'coordinator', None)
++    managers = getattr(coordinator, 'single_type_managers', ()) if coordinator is not None else ()
++    swa_min_block: dict[int, int] = {}
++    for mgr in managers:
++        spec = getattr(mgr, 'kv_cache_spec', None)
++        if _is_swa_spec(spec):
++            sw = spec.sliding_window
++            bs = mgr.block_size
++            min_tok = max(0, start - sw)
++            swa_min_block[mgr.kv_cache_group_id] = (min_tok + bs - 1) // bs
++    pools = list(dict.fromkeys(
++        m.block_pool for m in managers if getattr(m, 'block_pool', None) is not None
++    ))
++    if not pools and getattr(kv_mgr, 'block_pool', None) is not None:
++        pools = [kv_mgr.block_pool]
++
++    def _wrap_pool(orig_fn):
++        def _masked(request, blocks, num_cached_blocks, num_full_blocks,
++                    block_size, kv_cache_group_id, block_mask=None):
++            if request is req and kv_cache_group_id in swa_min_block:
++                floor = swa_min_block[kv_cache_group_id]
++                count = max(0, num_full_blocks - num_cached_blocks)
++                if block_mask is None:
++                    block_mask = [
++                        (num_cached_blocks + idx) >= floor for idx in range(count)
++                    ]
++                else:
++                    block_mask = [
++                        bool(m) and ((num_cached_blocks + idx) >= floor)
++                        for idx, m in enumerate(block_mask)
++                    ]
++            return orig_fn(
++                request, blocks, num_cached_blocks, num_full_blocks,
++                block_size, kv_cache_group_id, block_mask=block_mask,
++            )
++        return _masked
++
++    with ExitStack() as stack:
++        for pool in pools:
++            stack.enter_context(
++                _temp_attr(pool, 'cache_full_blocks', _wrap_pool(pool.cache_full_blocks))
++            )
++        orig_cache_blocks(req, num_tokens)
++
++
+ def _check_config(role, rows):
+     if role not in tuple(roles(rows)):
+         raise ValueError('invalid Muse wave role or partition bounds')
+@@ -80,9 +166,29 @@ def install(on_module_imported, role: str, rows: tuple[int, ...]) -> None:
+                             return original(self, *args, **kwargs)
+                         finally:
+                             self.max_num_scheduled_tokens = prior
+-            if self.running or not self.waiting:
+-                return original(self, *args, **kwargs)
+-            req = self.waiting.peek_request()
++            elastic = _is_elastic()
++            if not elastic:
++                if self.running or not self.waiting:
++                    return original(self, *args, **kwargs)
++                req = self.waiting.peek_request()
++                others = []
++            else:
++                if not self.waiting:
++                    return original(self, *args, **kwargs)
++                waiting_list = list(self.waiting)
++                wave_reqs = [r for r in waiting_list if _has_wave_mark(r)]
++                if not wave_reqs:
++                    return original(self, *args, **kwargs)
++                if self.running:
++                    self.waiting.remove_requests(wave_reqs)
++                    try:
++                        return original(self, *args, **kwargs)
++                    finally:
++                        for r in wave_reqs:
++                            self.waiting.add_request(r)
++                req = wave_reqs[0]
++                others = [r for r in waiting_list if r is not req]
++
+             n = req.num_prompt_tokens
+             part = partition(req.sampling_params, role, rows, n)
+             if part is None:
+@@ -91,13 +197,22 @@ def install(on_module_imported, role: str, rows: tuple[int, ...]) -> None:
+             cfg = self.scheduler_config
+             slots, batch = self.max_num_scheduled_tokens, cfg.max_num_batched_tokens
+             threshold = cfg.long_prefill_token_threshold
+-            if (cfg.max_num_seqs != 1 or self.cache_config.enable_prefix_caching
+-                    or len(self.waiting) != 1 or self.num_waiting_for_streaming_input
+-                    or self.kv_holding_waiting or self.async_kv_waiting or self.deferred_waiting
+-                    or getattr(self, 'connector', None) is not None
+-                    or getattr(self, 'ec_connector', None) is not None
+-                    or part[2] > batch):
+-                raise RuntimeError('Muse wave requires isolation, prefix off and local workspace')
++            if elastic:
++                if (cfg.max_num_seqs < 1
++                        or self.num_waiting_for_streaming_input
++                        or self.kv_holding_waiting or self.async_kv_waiting or self.deferred_waiting
++                        or getattr(self, 'connector', None) is not None
++                        or getattr(self, 'ec_connector', None) is not None
++                        or part[2] > batch):
++                    raise RuntimeError('Muse elastic wave requires valid workspace and no pending connectors')
++            else:
++                if (cfg.max_num_seqs != 1 or self.cache_config.enable_prefix_caching
++                        or len(self.waiting) != 1 or self.num_waiting_for_streaming_input
++                        or self.kv_holding_waiting or self.async_kv_waiting or self.deferred_waiting
++                        or getattr(self, 'connector', None) is not None
++                        or getattr(self, 'ec_connector', None) is not None
++                        or part[2] > batch):
++                    raise RuntimeError('Muse wave requires isolation, prefix off and local workspace')
+             if (req.status.name != 'WAITING' or req.num_computed_tokens != 0
+                     or req.num_tokens != n or req.num_preemptions or not _token_prompt(req, n)
+                     or req.prompt_token_ids is None or len(req.prompt_token_ids) != n
+@@ -106,17 +221,40 @@ def install(on_module_imported, role: str, rows: tuple[int, ...]) -> None:
+ 
+             prompt = list(req.prompt_token_ids)
+             rid = req.request_id
++            if others:
++                self.waiting.remove_requests(others)
++            kv_mgr = getattr(self, 'kv_cache_manager', None) if elastic else None
++            orig_alloc = kv_mgr.allocate_slots if kv_mgr is not None else None
++            has_hit_limit = elastic and hasattr(req, 'prefix_cache_hit_limit')
++            prev_hit_limit = getattr(req, 'prefix_cache_hit_limit', None) if has_hit_limit else None
++
++            def _delayed_alloc(*a, **kw):
++                if len(a) >= 7:
++                    a = a[:6] + (True,) + a[7:]
++                else:
++                    kw['delay_cache_blocks'] = True
++                return orig_alloc(*a, **kw)
++
+             try:
++                if has_hit_limit:
++                    req.prefix_cache_hit_limit = 0
+                 self.max_num_scheduled_tokens = max(slots, n + 8)
+                 cfg.max_num_batched_tokens = max(batch, n + 8)
+                 if threshold:
+                     cfg.long_prefill_token_threshold = 0
+-                out = original(self, *args, **kwargs)
++                with ExitStack() as stack:
++                    if orig_alloc is not None:
++                        stack.enter_context(_temp_attr(kv_mgr, 'allocate_slots', _delayed_alloc))
++                    out = original(self, *args, **kwargs)
+             finally:
++                if has_hit_limit:
++                    req.prefix_cache_hit_limit = prev_hit_limit
+                 if threshold:
+                     cfg.long_prefill_token_threshold = threshold
+                 self.max_num_scheduled_tokens = slots
+                 cfg.max_num_batched_tokens = batch
++                for r in others:
++                    self.waiting.add_request(r)
+ 
+             # NewRequestData carries the pre-step offset. The live Request's
+             # counters may already have advanced inside _update_after_schedule.
+@@ -131,9 +269,101 @@ def install(on_module_imported, role: str, rows: tuple[int, ...]) -> None:
+                     or list(new.prefill_token_ids or ()) != prompt
+                     or partition(new.sampling_params, role, rows, n) != part):
+                 raise RuntimeError('Muse wave received invalid fresh-request metadata')
++            if elastic:
++                pending = getattr(self, '_muse_wave_pending_cache', None)
++                if pending is None:
++                    pending = {}
++                    self._muse_wave_pending_cache = pending
++                pending[rid] = (role, part[1], n)
+             return out
+ 
+         cls.schedule = schedule
++
++        orig_update = getattr(cls, 'update_from_output', None)
++        if callable(orig_update):
++            @wraps(orig_update)
++            def update_from_output(self, scheduler_output, model_runner_output, *args, **kwargs):
++                pending = getattr(self, '_muse_wave_pending_cache', None)
++                if not pending:
++                    return orig_update(self, scheduler_output, model_runner_output, *args, **kwargs)
++                step_waves = {}
++                for new_req in (getattr(scheduler_output, 'scheduled_new_reqs', None) or ()):
++                    if new_req.req_id in pending:
++                        step_waves[new_req.req_id] = pending.pop(new_req.req_id)
++                for rid in (getattr(scheduler_output, 'num_scheduled_tokens', None) or ()):
++                    if rid in pending:
++                        step_waves[rid] = pending.pop(rid)
++                if not step_waves:
++                    return orig_update(self, scheduler_output, model_runner_output, *args, **kwargs)
++
++                kv_mgr = getattr(self, 'kv_cache_manager', None)
++                orig_cache_blocks = kv_mgr.cache_blocks if kv_mgr is not None else None
++                orig_free_req = getattr(self, '_free_request', None)
++                cached_rids: set[str] = set()
++
++                def _intercept_cache(request, num_computed_tokens):
++                    info = step_waves.get(request.request_id)
++                    if info is None:
++                        return orig_cache_blocks(request, num_computed_tokens)
++                    w_role, w_start, w_n = info
++                    cached_rids.add(request.request_id)
++                    if w_role != 'C':
++                        return None
++                    if self.cache_config.enable_prefix_caching and not request.num_preemptions:
++                        _cache_wave_blocks(
++                            kv_mgr, orig_cache_blocks, request, w_start, min(num_computed_tokens, w_n)
++                        )
++                    return None
++
++                def _intercept_free(request, *a, **kw):
++                    info = step_waves.get(request.request_id)
++                    if (info is not None and request.request_id not in cached_rids
++                            and info[0] == 'C' and self.cache_config.enable_prefix_caching
++                            and not request.num_preemptions
++                            and getattr(request.status, 'name', '') not in ('FINISHED_ABORTED', 'FINISHED_ERROR')
++                            and request.num_computed_tokens >= info[2]):
++                        cached_rids.add(request.request_id)
++                        _cache_wave_blocks(kv_mgr, orig_cache_blocks, request, info[1], info[2])
++                    return orig_free_req(request, *a, **kw)
++
++                with ExitStack() as stack:
++                    if orig_cache_blocks is not None:
++                        stack.enter_context(_temp_attr(kv_mgr, 'cache_blocks', _intercept_cache))
++                    if callable(orig_free_req):
++                        stack.enter_context(_temp_attr(self, '_free_request', _intercept_free))
++                    result = orig_update(self, scheduler_output, model_runner_output, *args, **kwargs)
++
++                if self.cache_config.enable_prefix_caching and orig_cache_blocks is not None:
++                    requests_map = getattr(self, 'requests', {})
++                    for rid, (w_role, w_start, w_n) in step_waves.items():
++                        if rid in cached_rids or w_role != 'C':
++                            continue
++                        req = requests_map.get(rid)
++                        if (req is not None and not req.is_finished()
++                                and not req.num_preemptions and req.num_computed_tokens >= w_n):
++                            _cache_wave_blocks(kv_mgr, orig_cache_blocks, req, w_start, w_n)
++                return result
++
++            cls.update_from_output = update_from_output
++
++        orig_finish = getattr(cls, 'finish_requests', None)
++        if callable(orig_finish):
++            @wraps(orig_finish)
++            def finish_requests(self, request_ids, finished_status, *args, **kwargs):
++                pending = getattr(self, '_muse_wave_pending_cache', None)
++                if pending:
++                    if request_ids is None:
++                        pending.clear()
++                    elif isinstance(request_ids, str):
++                        pending.pop(request_ids, None)
++                    else:
++                        request_ids = list(request_ids)
++                        for rid in request_ids:
++                            pending.pop(rid, None)
++                return orig_finish(self, request_ids, finished_status, *args, **kwargs)
++
++            cls.finish_requests = finish_requests
++
+         cls._muse_wave_config = (role, rows)
+ 
+     on_module_imported('vllm.v1.core.sched.scheduler', patch)
+diff --git a/muse_glimmer/scripts/launch_prod_muse.sh b/muse_glimmer/scripts/launch_prod_muse.sh
+index 1d298de..735850e 100755
+--- a/muse_glimmer/scripts/launch_prod_muse.sh
++++ b/muse_glimmer/scripts/launch_prod_muse.sh
+@@ -63,7 +63,15 @@ case "$PREFILL_MODE" in
+ esac
+ WAVE_ARGS=()
+ if [[ -n "${MUSE_WAVE_ROLE:-}" ]]; then
+-  if [[ ! "$MUSE_WAVE_ROLE" =~ ^[ABC]$ || "$PREFILL_MODE" != stagger || "$PREFIX" != 0 ||
++  if [[ "${MUSE_WAVE_ELASTIC:-0}" == 1 ]]; then
++    if [[ ! "$MUSE_WAVE_ROLE" =~ ^[ABC]$ || "$PREFILL_MODE" != stagger ||
++          ! "$PREFIX" =~ ^[01]$ || ! "$MAX_NUM_SEQS" =~ ^[1-9][0-9]*$ ||
++          "${RESTART_POLICY:-}" != no || ! -f "${MUSE_WAVE_KEY:-}" ]]; then
++      echo "Elastic wave requires an isolated stagger lab, PREFIX=0/1, MAX_NUM_SEQS>=1, and a private key file" >&2
++      exit 1
++    fi
++    WAVE_ARGS+=(-e "MUSE_WAVE_ELASTIC=1")
++  elif [[ ! "$MUSE_WAVE_ROLE" =~ ^[ABC]$ || "$PREFILL_MODE" != stagger || "$PREFIX" != 0 ||
+         "$MAX_NUM_SEQS" != 1 || "${RESTART_POLICY:-}" != no || ! -f "${MUSE_WAVE_KEY:-}" ]]; then
+     echo "Wave requires an isolated single-slot stagger lab, no prefix reuse, and a private key file" >&2
+     exit 1

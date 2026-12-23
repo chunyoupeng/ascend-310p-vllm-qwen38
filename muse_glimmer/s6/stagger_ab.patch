@@ -1,0 +1,73 @@
+--- a/muse_glimmer/bench/wave_gateway.py
++++ b/muse_glimmer/bench/wave_gateway.py
+@@ -172,6 +172,8 @@
+                     # Never mutate the authenticated helper packet. All C ranks
+                     # get the same selection for the lifetime of this request.
+                     payload['vllm_xargs'] = dict(payload['vllm_xargs'], wave_recv_ahead=1)
++                if wave and os.getenv('MUSE_WAVE_STAGGER_TAIL') == '1':
++                    payload['vllm_xargs'] = dict(payload['vllm_xargs'], wave_stagger_tail=1)
+                 body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+                 conn.request(self.command, self.path, body, {'Content-Type': 'application/json'})
+                 with conn.getresponse() as resp:
+--- a/muse_glimmer/csrc/wave_runtime.py
++++ b/muse_glimmer/csrc/wave_runtime.py
+@@ -58,6 +58,7 @@
+         self.layer = 0
+         self.wait = 0.
+         self.stagger_layers = 0
++        self.stagger_tail = role == 'C' and req.sampling_params.extra_args.get('wave_stagger_tail') == 1
+         self.phases = []
+         self.receiver = None
+         self.pending = None
+@@ -221,7 +222,7 @@
+         print('[Muse wave] ' + json.dumps(dict(session=session, role=role, rank=rank,
+               start=start, rows=count, layers=wave.layer, wait_s=wave.wait, elapsed_s=end - t,
+               recv_ahead=wave.receiver is not None, exchange_s=wave.exchange_time,
+-              stagger_layers=wave.stagger_layers, profile_us=profile,
++              stagger_tail=wave.stagger_tail, stagger_layers=wave.stagger_layers, profile_us=profile,
+               kv=wave.audit.hexdigest() if wave.audit is not None and role != 'C' else None),
+               separators=(',', ':')), flush=True)
+         return result
+--- a/muse_glimmer/csrc/prefill_pipeline.py
++++ b/muse_glimmer/csrc/prefill_pipeline.py
+@@ -13,11 +13,11 @@
+ _EXACT_TAIL = os.getenv('MUSE_STAGGER_TAIL') == '1'
+ 
+ 
+-def eligible(rows, md, *, wide=False):
++def eligible(rows, md, *, wide=False, exact_tail=_EXACT_TAIL):
+     # Host metadata only. All four ranks must issue the same collectives.
+     return (
+         1024 <= rows <= (8192 if wide else 4096)
+-        and (rows % 32 == 0 or (wide and _EXACT_TAIL and rows >= 3072))
++        and (rows % 32 == 0 or (wide and exact_tail and rows >= 3072))
+         and md is not None
+         and md.attn_state.name in ('ChunkedPrefill', 'PrefillNoCache', 'PrefillCacheHit')
+         and md.num_actual_tokens == md.max_query_len == rows
+@@ -153,8 +153,13 @@
+             return original(self, positions, x, residual)
+         attn = self.self_attn
+         metadata = get_forward_context().attn_metadata
++        wave = None
++        if mode == 'stagger':
++            from . import wave_runtime
++            wave = wave_runtime._active
+         if not isinstance(metadata, dict) or not eligible(
+-                len(x), metadata.get(attn.attn.layer_name), wide=mode == 'stagger'):
++                len(x), metadata.get(attn.attn.layer_name), wide=mode == 'stagger',
++                exact_tail=wave.stagger_tail if wave is not None else _EXACT_TAIL):
+             return original(self, positions, x, residual)
+         if not announced:
+             print(f'[Muse prefill] mode={mode} rows={len(x)}', flush=True)
+@@ -175,9 +180,8 @@
+                 raise RuntimeError('expected bias-free Muse W8A8 TP4 row projections')
+         if mode == 'stagger':
+-            from . import wave_runtime
+-            if wave_runtime._active is not None:
+-                wave_runtime._active.stagger_layers += 1
++            if wave is not None:
++                wave.stagger_layers += 1
+             attended = attn.attend(positions, normed)
+ 
+             def project(span, source=normed):
+                 y = attn.apply_output_gate(attended[span], source[span])

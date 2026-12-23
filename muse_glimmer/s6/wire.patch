@@ -1,0 +1,101 @@
+--- a/muse_glimmer/csrc/wave_wire.py
++++ b/muse_glimmer/csrc/wave_wire.py
+@@ -1,10 +1,11 @@
+ """One synthetic 52-layer KV wave, not a serving protocol.
+ 
+-All twelve ranks construct, exchange 0..51 and close concurrently. Only a
++All eight (AC) or twelve (ABC) ranks exchange 0..51 and close concurrently. Only a
+ successful close on *all* ranks validates the run. Supply a fresh random key
+ (read separately from a protected file) and a unique public ASCII session per
+ run. Bind specific RFC1918 IPv4s: LAN ports base and base+1; localhost fanout
+-base+2..5. For tests only, three identical loopback hosts also use base+6..7.
++base+2..3 (AC) or base+2..5 (ABC). For tests only, three identical loopback
++hosts also use base+6..7.
+ 
+ No torch dependency. Every buffer must be C contiguous; keep outgoing *and*
+ filled incoming buffers alive, immutable and disjoint through close (the latter
+@@ -160,33 +161,36 @@
+ class WaveWire:
+     """Single caller per rank. exchange waits only for this layer's incoming KV."""
+ 
+-    def __init__(self, role: str, rank: int, hosts: tuple[str, str, str], port: int,
+-                 session: str, key: bytes, rows: tuple[int, int, int], timeout: float = 12):
+-        if role not in ('A', 'B', 'C') or type(rank) is not int or rank not in range(4):
++    def __init__(self, role: str, rank: int, hosts: tuple[str, ...], port: int,
++                 session: str, key: bytes, rows: tuple[int, ...], timeout: float = 12):
++        roles = {2: ('A', 'C'), 3: ('A', 'B', 'C')}.get(len(hosts), ())
++        if role not in roles or type(rank) is not int or rank not in range(4):
+             raise ValueError('invalid KV wave role/rank')
+         if not isinstance(key, bytes) or len(key) < 32:
+             raise ValueError('supply at least 32 random secret bytes')
+         if not (isinstance(session, str) and 1 <= len(session) <= 128
+                 and session.isascii() and session.isprintable()):
+             raise ValueError('expected a printable ASCII session id')
+-        if (len(rows) != 3 or any(type(n) is not int or n < 1 for n in rows)
+-                or min(rows[:2]) < 2048 or sum(rows) > 204800):
++        if (len(rows) != len(roles) or any(type(n) is not int or n < 1 for n in rows)
++                or min(rows[:-1]) < 2048 or sum(rows) > 204800):
+             raise ValueError('invalid KV wave partition')
+         if not all(isinstance(h, str) for h in hosts):
+             raise ValueError('expected IPv4 literals')
+         ips = tuple(IPv4Address(h) for h in hosts)
+-        local = len(ips) == 3 and all(ip.is_loopback for ip in ips)
++        local = all(ip.is_loopback for ip in ips)
+         shared = local and len(set(ips)) == 1
+-        if (len(ips) != 3 or (not shared and len(set(ips)) != 3)
++        if ((not shared and len(set(ips)) != len(roles))
+                 or not (local or all(any(ip in net for net in _PRIVATE) for ip in ips))):
+             raise ValueError('expected explicit RFC1918 addresses or loopback test hosts')
+-        if not (type(port) is int and 1024 <= port <= 65535 - (7 if shared else 5)
++        max_offset = 3 if len(roles) == 2 else (7 if shared else 5)
++        if not (type(port) is int and 1024 <= port <= 65535 - max_offset
+                 and math.isfinite(timeout) and timeout > 0):
+             raise ValueError('invalid KV wave port or timeout')
+-        self._role, self._rows, self._timeout = role, tuple(rows), timeout
+-        i, head = 'ABC'.index(role), rank // 2
++        self._role, self._rows, self._timeout = role, dict(zip(roles, rows)), timeout
++        i, head = roles.index(role), rank // 2
++        self._upstream = roles[:i]
+         leader = rank % 2 == 0
+-        self.sender = leader and i < 2
++        self.sender = leader and role != 'C'
+         self._next = 0
+         self._incoming = None
+         self._out = {}
+@@ -195,8 +199,10 @@
+         self._failed = Event()
+         self._closed = False
+         deadline = monotonic() + timeout
+-        prefix = (b'WaveWire/1' + b''.join(ip.packed for ip in ips)
+-                  + struct.pack('!HIII', port, *rows) + session.encode('ascii'))
++        # Separate AC from the original ABC transcript, even with variable-length sessions.
++        protocol = b'WaveWire/AC' if len(roles) == 2 else b'WaveWire/1'
++        prefix = (protocol + b''.join(ip.packed for ip in ips)
++                  + struct.pack('!H' + 'I' * len(roles), port, *rows) + session.encode('ascii'))
+ 
+         def link(edge, fanout, server):
+             # edge is the destination host index; each route identifies one head.
+@@ -208,7 +214,7 @@
+             return sock
+ 
+         try:
+-            # Startup is a DAG: A -> B -> C, then the local followers.
++            # Startup is a DAG: A -> [B ->] C, then the local followers.
+             if i:
+                 self._incoming = link(i, not leader, True)
+             if self.sender:
+@@ -277,12 +283,12 @@
+             if type(layer) is not int or layer != self._next or not 0 <= layer < 52:
+                 raise ValueError('unexpected KV wave layer')
+             full = layer % 4 == 3
+-            sources = {'A': set(), 'B': {'A'}, 'C': {'A', 'B'} if full else {'B'}}[self._role]
++            sources = set(self._upstream if full else self._upstream[-1:])
+             if incoming.keys() != sources or self.sender != (outgoing is not None):
+                 raise ValueError('incorrect KV wave sources or sender')
+ 
+             def size(source):
+-                return (self._rows['ABC'.index(source)] if full else 2048) * 512
++                return (self._rows[source] if full else 2048) * 512
+ 
+             views = {s: _view(incoming[s], size(s), True) for s in sources}
+             if self.sender:

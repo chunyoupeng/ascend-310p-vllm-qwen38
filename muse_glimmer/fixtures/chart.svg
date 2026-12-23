@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="896" height="560" viewBox="0 0 896 560">
+  <rect width="896" height="560" fill="white"/>
+  <g stroke="#dfe7f2" stroke-width="2">
+    <path d="M80 150H816M80 250H816M80 350H816M80 450H816"/>
+  </g>
+  <g fill="#2971b8">
+    <rect x="114" y="259" width="114" height="191"/>
+    <rect x="298" y="124" width="114" height="326"/>
+    <rect x="482" y="206" width="114" height="244"/>
+    <rect x="666" y="322" width="114" height="128"/>
+  </g>
+  <g text-anchor="middle" font-family="sans-serif" font-size="34" fill="#153350">
+    <text x="448" y="70">Requests by region</text>
+    <text x="171" y="502">West</text>
+    <text x="355" y="502">South</text>
+    <text x="539" y="502">North</text>
+    <text x="723" y="502">East</text>
+  </g>
+</svg>

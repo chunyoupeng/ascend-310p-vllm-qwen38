@@ -1,0 +1,7 @@
+[build_dflash2_muse_310p] Using bisheng=/usr/local/Ascend/cann-9.3.0.P257/bin/bisheng CANN=/usr/local/Ascend/cann-9.3.0
+[build_dflash2_muse_310p] Compiling /lab/muse_glimmer/csrc/dflash2_muse_ascendc_310p.cpp -> /lab/muse_glimmer/csrc/libdflash2_muse_block_310p.so ...
+-rwxr-xr-x 1 HwHiAiUser HwHiAiUser 107K Dec 23 04:16 /lab/muse_glimmer/csrc/libdflash2_muse_block_310p.so
+[build_dflash2_muse_310p] Built /lab/muse_glimmer/csrc/libdflash2_muse_block_310p.so successfully.
+0bd292b1073d68a2dbc9f7722e5e4b32d1a6af99c5716e9843a5c9b8da85f65e  block/muse_glimmer/csrc/libdflash2_muse_ascendc_310p.so
+1f0877d8d5b9b3b5e1f0ff0429f4f15198657742bceedbe2a90cbbf383e9a53b  block/muse_glimmer/csrc/libdflash2_muse_block_310p.so
+a9a5f4784501f87834a50dafe216d56be512edf5fbe3138bfaab39689e86c1a2  block/muse_glimmer/csrc/dflash2_muse_ascendc_310p.cpp

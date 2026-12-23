@@ -1,0 +1,12 @@
+{"ready": true, "sampled_at": "2026-12-23T04:51:35.946339+00:00", "temperatures_c": {"local": {"0": 56.0, "96": 56.0, "32768": 55.0, "32896": 64.0}}, "elapsed_s": 1.074, "polls": 1, "error": null, "max_c_exclusive": 68}
+[W1223 04:51:46.146913137 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:51:46.733323761 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:51:47.661721981 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:51:48.858157707 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:51:50.588586359 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:51:53.570049787 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:51:57.703609356 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:52:04.218132951 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:52:15.437681253 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:52:27.085232175 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).
+[W1223 04:52:51.069776025 socket.cpp:764] [c10d] The IPv6 network addresses of (deac9242ba98, 42597) cannot be retrieved (gai error: -3 - Temporary failure in name resolution).

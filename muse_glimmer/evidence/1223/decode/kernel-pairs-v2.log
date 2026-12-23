@@ -1,0 +1,72 @@
+{"ready": true, "sampled_at": "2026-12-23T05:04:10.035219+00:00", "temperatures_c": {"local": {"0": 56.0, "96": 54.0, "32768": 52.0, "32896": 59.0}}, "elapsed_s": 1.103, "polls": 1, "error": null, "max_c_exclusive": 68}
+[W1223 05:04:18.671786705 NPUCachingAllocator.cpp:204] Warning: The current CANN and HDK(driver) versions require processing for 32 padding size, with memory allocation. (function operator())
+10 kernel pairs passed on npu:0
+F
+=================================== FAILURES ===================================
+______________________________ test_mm[6656-1280] ______________________________
+
+k = 6656, n = 1280
+
+    @card
+    @pytest.mark.parametrize(
+        "k,n", [(6656, 1280), (6656, 9984), (4992, 6656), (1024, 6656), (6656, 1024)]
+    )
+    def test_mm(k, n):
+        import torch_npu
+    
+        w = torch.randint(-64, 64, (n, k), dtype=torch.int8)
+>       wz = torch_npu.npu_format_cast(w.npu(), 29).T
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/lab/muse_glimmer/tests/test_muse_kernels.py:186: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <OpOverloadPacket(op='npu.npu_format_cast')>
+args = (<[RuntimeError('Run:../torch_npu/csrc/framework/OpCommand.cpp:137 NPU function error: AclSetCompileopt(aclCompileOpt:...the fault based on the error information in the ascend log.\n') raised in repr()] Tensor object at 0xffff4c22a9e0>, 29)
+kwargs = {}
+
+    def __call__(self, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        # overloading __call__ to ensure torch.ops.foo.bar()
+        # is still callable from JIT
+        # We save the function ptr as the `op` attribute on
+        # OpOverloadPacket to access it here.
+    
+        # Directly calling OverloadPacket goes into C++, which will check
+        # the schema and cause an error for torchbind op when inputs consist of FakeScriptObject so we
+        # intercept it here and call TorchBindOpverload instead.
+        if self._has_torchbind_op_overload and _must_dispatch_in_python(args, kwargs):
+            # pyrefly: ignore [bad-argument-type]
+            return _call_overload_packet_from_python(self, *args, **kwargs)
+>       return self._op(*args, **kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       RuntimeError: SetPrecisionMode:../torch_npu/csrc/framework/LazyInitAclops.cpp:223 NPU function error: at_npu::native::AclSetCompileopt(aclCompileOpt::ACL_PRECISION_MODE, precision_mode), error code is 500001
+E       [ERROR] 2026-12-23-05:04:32 (PID:24, Device:0, RankID:-1) ERR00100 PTA call acl api failed
+E       [Error]: The internal ACL of the system is incorrect.
+E               Rectify the fault based on the error information in the ascend log.
+E       [PID: 24] 2026-12-23-05:04:32.472.171 Environment_Error_Import_Python_Module_Failed(EC0010): Failed to import Python module ModuleNotFoundError: No module named 'tbe'.
+E               Solution: Check that all required components are properly installed and the specified Python path matches the Python installation directory. If the path does not match the directory, run set_env.sh in the installation package.
+E       TraceBack (most recent call last):
+E               AOE failed to call InitCannKB.[FUNC:Initialize][FILE:python_adapter_manager.cc][LINE:50]
+E               Failed to initialize TeConfigInfo.[FUNC:TeInnerErrMessageReport][FILE:common_utils.cc][LINE:374]
+E               [GraphOpt][InitializeInner][InitTbeFunc] Failed to init tbe.[FUNC:InitializeTeFusion][FILE:tbe_op_store_adapter.cc][LINE:1983]
+E               [GraphOpt][InitializeInner][InitTeFusion]: Failed to initialize TeFusion.[FUNC:InitializeInner][FILE:tbe_op_store_adapter.cc][LINE:1950]
+E               [SubGraphOpt][PreCompileOp][InitAdapter] InitializeAdapter adapter [tbe_op_adapter] failed! Ret [4294967295][FUNC:InitializeAdapter][FILE:op_store_adapter_manager.cc][LINE:80]
+E               [SubGraphOpt][PreCompileOp][Init] Initialize op store adapter failed, OpsStoreName[tbe-custom].[FUNC:Initialize][FILE:op_store_adapter_manager.cc][LINE:121]
+E               [FusionMngr][Init] Op store adapter manager init failed.[FUNC:Initialize][FILE:fusion_manager.cc][LINE:119]
+E               PluginManager InvokeAll failed.[FUNC:Initialize][FILE:ops_kernel_manager.cc][LINE:98]
+E               OpsManager initialize failed.[FUNC:InnerInitialize][FILE:gelib.cc][LINE:225]
+E               GELib::InnerInitialize failed.[FUNC:Initialize][FILE:gelib.cc][LINE:163]
+E               GEInitializeV2 failed.[FUNC:GEInitializeV2][FILE:ge_api_v2.cc][LINE:404]
+E               GEInitializeV2 initialize failed.[FUNC:GEInitialize][FILE:ge_api.cc][LINE:223]
+E               [Initialize][Ge]GEInitialize failed. ge result = 4294967295[FUNC:ReportCallError][FILE:log_inner.cpp][LINE:138]
+E               [Init][Compiler]Init compiler failed[FUNC:ReportInnerError][FILE:log_inner.cpp][LINE:123]
+E               [Set][Options]OpCompileProcessor init failed![FUNC:ReportInnerError][FILE:log_inner.cpp][LINE:123]
+
+/usr/local/python3.12.13/lib/python3.12/site-packages/torch/_ops.py:1209: RuntimeError
+----------------------------- Captured stderr call -----------------------------
+[W1223 05:04:32.170820076 NPUCachingAllocator.cpp:204] Warning: The current CANN and HDK(driver) versions require processing for 32 padding size, with memory allocation. (function operator())
+=========================== short test summary info ============================
+FAILED ../lab/muse_glimmer/tests/test_muse_kernels.py::test_mm[6656-1280] - R...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 37 deselected in 7.15s
+status=1

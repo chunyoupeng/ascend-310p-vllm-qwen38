@@ -1,0 +1,19 @@
+192.168.1.15 172.17.0.1 
+/muse-r2-dflash-k7 fd5fc2621da27a23a6b68f8778a63fa7575213b83ca3f5e1630288374347fa21 sha256:f3ec311613b96fde2d65082527b0f9fd68b08f2513df5c6b36e8663448c1cb28
+(APIServer pid=1) INFO 12-23 04:13:15 [model.py:2214] Using max model len 172032
+(APIServer pid=1) INFO 12-23 04:13:43 [model.py:2214] Using max model len 1048576
+(Worker_TP0 pid=69) INFO 12-23 04:18:49 [model_runner.py:441] Model loading took 10.57 GiB memory and 219.251905 seconds
+(Worker_TP3 pid=72) INFO 12-23 04:18:49 [model_runner.py:441] Model loading took 10.57 GiB memory and 219.467247 seconds
+(Worker_TP2 pid=70) INFO 12-23 04:18:50 [model_runner.py:441] Model loading took 10.57 GiB memory and 220.325235 seconds
+(Worker_TP1 pid=71) INFO 12-23 04:18:50 [model_runner.py:441] Model loading took 10.57 GiB memory and 220.323075 seconds
+[Muse KV] physical=5200000000 planner=1300000000 default=846369172 max=1692738344 bytes
+[Muse KV] physical=5200000000 planner=1300000000 default=846647147 max=1693294294 bytes
+[Muse KV] physical=5200000000 planner=1300000000 default=846684011 max=1693368022 bytes
+[Muse KV] physical=5200000000 planner=1300000000 default=846618475 max=1693236950 bytes
+(EngineCore pid=41) INFO 12-23 04:19:26 [kv_cache_utils.py:1168] NPU KV cache size: 175,954 tokens, Maximum concurrency for 172,032 tokens per request: 1.02x
+(EngineCore pid=41) INFO 12-23 04:19:26 [kv_cache_utils.py:862] kv lcm block sizes 128
+(Worker_TP2 pid=70) INFO 12-23 04:19:30 [model_runner.py:1216] Graph capturing finished in 4 secs, took 0.22 GiB
+(Worker_TP3 pid=72) INFO 12-23 04:19:30 [model_runner.py:1216] Graph capturing finished in 4 secs, took 0.22 GiB
+(Worker_TP0 pid=69) INFO 12-23 04:19:30 [model_runner.py:1216] Graph capturing finished in 4 secs, took 0.22 GiB
+(Worker_TP1 pid=71) INFO 12-23 04:19:30 [model_runner.py:1216] Graph capturing finished in 4 secs, took 0.22 GiB
+f39250b18c59aeafa8f53d6be0e589ab704e6bc9023f073d4fba7718c915cb5f  kv_cache_utils.py

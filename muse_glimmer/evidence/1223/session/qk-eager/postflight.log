@@ -1,0 +1,10 @@
+Wed Dec 23 06:15:00 AM UTC 2026
+124
+| 0       310P3                 | OK              | NA           57                0     / 0             |
+| 96      310P3                 | OK              | NA           52                0     / 0             |
+| 32768   310P3                 | OK              | NA           46                0     / 0             |
+| 32896   310P3                 | OK              | NA           49                0     / 0             |
+| No running processes found in NPU 0                                                                    |
+| No running processes found in NPU 96                                                                   |
+| No running processes found in NPU 32768                                                                |
+| No running processes found in NPU 32896                                                                |

@@ -1,0 +1,261 @@
+{
+  "meta": {
+    "host": "hw",
+    "model": "Muse-Glimmer-1.5-30B",
+    "width": 7,
+    "effort": "low",
+    "sampling": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "seed": 6251
+    },
+    "max_start_c_exclusive": 68.0,
+    "abort_c": 80.0,
+    "port": 18004,
+    "started_at": "2026-12-23T07:42:23.887928+00:00",
+    "finished_at": "2026-12-23T08:32:44.548011+00:00"
+  },
+  "health_wait_s": 175.17,
+  "aborted": true,
+  "abort_reason": "THERMAL ABORT peak=81.0C >= 80.0C temps={'0': 70.0, '96': 69.0, '32768': 68.0, '32896': 81.0}",
+  "total_rows": 15,
+  "measured_rows": 10,
+  "groups": {
+    "1024_code": {
+      "prompt_target": 1024,
+      "case": "code",
+      "max_tokens": 1024,
+      "measured_runs": 2,
+      "finish_reasons": [
+        "length",
+        "length"
+      ],
+      "correct_all": true,
+      "decode_tps_runs": [
+        47.834,
+        47.923
+      ],
+      "decode_tps_mean": 47.879,
+      "decode_tps_median": 47.879,
+      "ms_per_step_mean": 86.155,
+      "mean_accept_mean": 4.125,
+      "accepted_per_pos_sum": [
+        374,
+        284,
+        238,
+        196,
+        166,
+        156,
+        138
+      ],
+      "accept_rate_per_pos_pooled": [
+        0.754,
+        0.5726,
+        0.4798,
+        0.3952,
+        0.3347,
+        0.3145,
+        0.2782
+      ],
+      "completion_tokens_runs": [
+        1024,
+        1024
+      ],
+      "prefill_s_mean": 0.7697,
+      "first_event_s_mean": 0.8684,
+      "first_content_s_mean": 1.7252,
+      "peak_temp_c_max": 77.0,
+      "total_preemptions": 0,
+      "total_kv_cached": 0
+    },
+    "1024_zh": {
+      "prompt_target": 1024,
+      "case": "zh",
+      "max_tokens": 1024,
+      "measured_runs": 2,
+      "finish_reasons": [
+        "stop",
+        "stop"
+      ],
+      "correct_all": true,
+      "decode_tps_runs": [
+        21.932,
+        21.896
+      ],
+      "decode_tps_mean": 21.914,
+      "decode_tps_median": 21.914,
+      "ms_per_step_mean": 86.85,
+      "mean_accept_mean": 1.9032,
+      "accepted_per_pos_sum": [
+        222,
+        114,
+        50,
+        28,
+        16,
+        12,
+        6
+      ],
+      "accept_rate_per_pos_pooled": [
+        0.4476,
+        0.2298,
+        0.1008,
+        0.0565,
+        0.0323,
+        0.0242,
+        0.0121
+      ],
+      "completion_tokens_runs": [
+        473,
+        473
+      ],
+      "prefill_s_mean": 0.8048,
+      "first_event_s_mean": 0.9183,
+      "first_content_s_mean": 4.5264,
+      "peak_temp_c_max": 77.0,
+      "total_preemptions": 0,
+      "total_kv_cached": 0
+    },
+    "1024_tool": {
+      "prompt_target": 1024,
+      "case": "tool",
+      "max_tokens": 512,
+      "measured_runs": 2,
+      "finish_reasons": [
+        "tool_calls",
+        "tool_calls"
+      ],
+      "correct_all": true,
+      "decode_tps_runs": [
+        70.601,
+        72.516
+      ],
+      "decode_tps_mean": 71.559,
+      "decode_tps_median": 71.559,
+      "ms_per_step_mean": 87.088,
+      "mean_accept_mean": 6.2308,
+      "accepted_per_pos_sum": [
+        24,
+        24,
+        22,
+        18,
+        18,
+        16,
+        16
+      ],
+      "accept_rate_per_pos_pooled": [
+        0.9231,
+        0.9231,
+        0.8462,
+        0.6923,
+        0.6923,
+        0.6154,
+        0.6154
+      ],
+      "completion_tokens_runs": [
+        82,
+        82
+      ],
+      "prefill_s_mean": 0.853,
+      "first_event_s_mean": 0.9655,
+      "first_content_s_mean": null,
+      "peak_temp_c_max": 70.0,
+      "total_preemptions": 0,
+      "total_kv_cached": 0
+    },
+    "13849_retrieval": {
+      "prompt_target": 13849,
+      "case": "retrieval",
+      "max_tokens": 512,
+      "measured_runs": 2,
+      "finish_reasons": [
+        "stop",
+        "stop"
+      ],
+      "correct_all": true,
+      "decode_tps_runs": [
+        54.059,
+        56.068
+      ],
+      "decode_tps_mean": 55.063,
+      "decode_tps_median": 55.063,
+      "ms_per_step_mean": 90.834,
+      "mean_accept_mean": 5.0,
+      "accepted_per_pos_sum": [
+        32,
+        24,
+        18,
+        18,
+        18,
+        18,
+        18
+      ],
+      "accept_rate_per_pos_pooled": [
+        0.8889,
+        0.6667,
+        0.5,
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "completion_tokens_runs": [
+        91,
+        91
+      ],
+      "prefill_s_mean": 8.0464,
+      "first_event_s_mean": 8.2273,
+      "first_content_s_mean": 9.3816,
+      "peak_temp_c_max": 77.0,
+      "total_preemptions": 0,
+      "total_kv_cached": 0
+    },
+    "13849_tool": {
+      "prompt_target": 13849,
+      "case": "tool",
+      "max_tokens": 512,
+      "measured_runs": 2,
+      "finish_reasons": [
+        "tool_calls",
+        "tool_calls"
+      ],
+      "correct_all": true,
+      "decode_tps_runs": [
+        75.91,
+        76.094
+      ],
+      "decode_tps_mean": 76.002,
+      "decode_tps_median": 76.002,
+      "ms_per_step_mean": 88.814,
+      "mean_accept_mean": 6.75,
+      "accepted_per_pos_sum": [
+        24,
+        24,
+        22,
+        20,
+        18,
+        18,
+        14
+      ],
+      "accept_rate_per_pos_pooled": [
+        1.0,
+        1.0,
+        0.9167,
+        0.8333,
+        0.75,
+        0.75,
+        0.5833
+      ],
+      "completion_tokens_runs": [
+        82,
+        82
+      ],
+      "prefill_s_mean": 8.0388,
+      "first_event_s_mean": 8.1854,
+      "first_content_s_mean": null,
+      "peak_temp_c_max": 77.0,
+      "total_preemptions": 0,
+      "total_kv_cached": 0
+    }
+  }
+}

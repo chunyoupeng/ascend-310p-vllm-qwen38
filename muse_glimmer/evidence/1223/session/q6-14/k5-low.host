@@ -1,0 +1,10 @@
+Wed Dec 23 06:55:50 AM UTC 2026
+192.168.1.14/24 14bf87b53987
+b30977c6522a muse-r2-dflash-k5
+LISTEN 0      2048   127.0.0.1:18004 0.0.0.0:*
+MUSE_GLIMMER_PLUGINS=muse_shm_310p,muse_glimmer.csrc.numa_plugin,muse_glimmer.csrc.plugin,muse_glimmer.csrc.vector_plugin,muse_glimmer.csrc.mm_plugin,dflash2,muse_glimmer.mm.vit_310p,muse_glimmer.csrc.prefill_pipeline,muse_kv_310p,muse_glimmer.s6.session_tokens,muse_glimmer.s6.session_qk
+MUSE_DFLASH2_PREFIX_HISTORY=1
+MUSE_PREFIX_CACHE_310P=1
+MUSE_PREFILL_MODE=stagger
+MUSE_DFLASH2_BLOCK_SIZE=6
+{'spec_decode_num_drafts_total': 0.0, 'spec_decode_num_draft_tokens_total': 0.0, 'spec_decode_num_accepted_tokens_total': 0.0, 'pos_0': 0.0, 'pos_1': 0.0, 'pos_2': 0.0, 'pos_3': 0.0, 'pos_4': 0.0, 'num_requests_running': 0.0, 'num_requests_waiting': 0.0, 'num_preemptions_total': 0.0, 'prompt_tokens_cached_total': 0.0, 'request_success_total': 0.0, 'time_to_first_token_seconds_count': 0.0, 'time_to_first_token_seconds_sum': 0.0, 'request_queue_time_seconds_sum': 0.0, 'request_prefill_time_seconds_count': 0.0, 'request_prefill_time_seconds_sum': 0.0, 'request_decode_time_seconds_count': 0.0, 'request_decode_time_seconds_sum': 0.0, 'request_prefill_kv_computed_tokens_sum': 0.0}

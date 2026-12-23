@@ -1,0 +1,16 @@
+{"ready": true, "sampled_at": "2026-12-23T05:06:50.259369+00:00", "temperatures_c": {"local": {"0": 56.0, "96": 54.0, "32768": 52.0, "32896": 59.0}}, "elapsed_s": 1.092, "polls": 1, "error": null, "max_c_exclusive": 68}
+[W1223 05:06:58.792009206 NPUCachingAllocator.cpp:204] Warning: The current CANN and HDK(driver) versions require processing for 32 padding size, with memory allocation. (function operator())
+10 kernel pairs passed on npu:0
+......                                                                   [100%]
+=============================== warnings summary ===============================
+test_muse_kernels.py::test_mm[6656-1280]
+  /usr/local/python3.12.13/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=24) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+test_muse_kernels.py: 192 warnings
+  /usr/local/Ascend/ascend-toolkit/latest/python/site-packages/tbe/common/context/op_context.py:38: DeprecationWarning: currentThread() is deprecated, use current_thread() instead
+    return _contexts.setdefault(threading.currentThread().ident, [])
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+6 passed, 37 deselected, 193 warnings in 128.98s (0:02:08)
+status=0

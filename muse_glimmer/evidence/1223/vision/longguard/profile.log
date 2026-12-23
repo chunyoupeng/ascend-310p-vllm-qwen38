@@ -1,0 +1,17 @@
+(APIServer pid=1) INFO 12-23 06:49:52 [model.py:2214] Using max model len 204800
+(APIServer pid=1) INFO 12-23 06:50:20 [model.py:2214] Using max model len 1048576
+(Worker_TP2 pid=61) INFO 12-23 06:52:33 [model_runner.py:441] Model loading took 10.57 GiB memory and 46.929211 seconds
+(Worker_TP3 pid=62) INFO 12-23 06:52:34 [model_runner.py:441] Model loading took 10.57 GiB memory and 46.900139 seconds
+(Worker_TP1 pid=60) INFO 12-23 06:52:35 [model_runner.py:441] Model loading took 10.57 GiB memory and 47.438180 seconds
+(Worker_TP0 pid=59) INFO 12-23 06:52:35 [model_runner.py:441] Model loading took 10.57 GiB memory and 47.389646 seconds
+[Muse KV] physical=6100000000 planner=1525000000 default=851764587 max=1703529174 bytes
+[Muse KV] physical=6100000000 planner=1525000000 default=851826539 max=1703653078 bytes
+[Muse KV] physical=6100000000 planner=1525000000 default=851725675 max=1703451350 bytes
+[Muse KV] physical=6100000000 planner=1525000000 default=851788139 max=1703576278 bytes
+(EngineCore pid=41) INFO 12-23 06:53:10 [kv_cache_utils.py:1168] NPU KV cache size: 209,723 tokens, Maximum concurrency for 204,800 tokens per request: 1.02x
+(Worker_TP2 pid=61) INFO 12-23 06:53:13 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.15 GiB
+(Worker_TP3 pid=62) INFO 12-23 06:53:13 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.15 GiB
+(Worker_TP0 pid=59) INFO 12-23 06:53:13 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.16 GiB
+(Worker_TP1 pid=60) INFO 12-23 06:53:13 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.15 GiB
+[Muse capacity guard] installed
+INFO:     Application startup complete.

@@ -1,0 +1,43 @@
+{
+  "roles": [
+    "A",
+    "B",
+    "C"
+  ],
+  "hosts": [
+    "192.168.1.15",
+    "192.168.1.14",
+    "192.168.1.16"
+  ],
+  "rows": [
+    6912,
+    6912,
+    6912
+  ],
+  "max_slots": 4,
+  "min_wave_tokens": 10000,
+  "vision": true,
+  "in_flight": {
+    "A": 0,
+    "B": 0,
+    "C": 0
+  },
+  "wave_reserved": [],
+  "wave_active": false,
+  "sticky_entries": 14,
+  "stats": {
+    "total_requests": 17,
+    "wave_dispatched": 3,
+    "wave_succeeded": 3,
+    "wave_failed": 0,
+    "wave_fallback_busy": 1,
+    "wave_fallback_sticky": 3,
+    "wave_fallback_ineligible": 10,
+    "sticky_hits": 3,
+    "single_routed": {
+      "A": 4,
+      "B": 4,
+      "C": 6
+    }
+  }
+}

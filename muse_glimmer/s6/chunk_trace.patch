@@ -1,0 +1,70 @@
+--- a/muse_glimmer/csrc/wave_schedule.py
++++ b/muse_glimmer/csrc/wave_schedule.py
+@@ -62,6 +62,24 @@
+ 
+         @wraps(original)
+         def schedule(self, *args, **kwargs):
++            # Direct C only. Change the step budget, not the allocated workspace,
++            # KV pages or position accounting. Leave decode and wave untouched.
++            if role == 'C' and len(self.running) + len(self.waiting) == 1:
++                turn = self.running[0] if self.running else self.waiting.peek_request()
++                if turn.num_computed_tokens < turn.num_prompt_tokens:
++                    opts = getattr(turn.sampling_params, 'extra_args', None) or {}
++                    if 'muse_chunk_cap' in opts and 'muse_wave' not in opts:
++                        cap = opts['muse_chunk_cap']
++                        prior = self.max_num_scheduled_tokens
++                        if (type(cap) is not int or not 1024 <= cap <= prior or cap % 128
++                                or self.scheduler_config.max_num_seqs != 1
++                                or self.cache_config.enable_prefix_caching or turn.mm_features):
++                            raise ValueError('expected an isolated text-only whole-page cap')
++                        try:
++                            self.max_num_scheduled_tokens = cap
++                            return original(self, *args, **kwargs)
++                        finally:
++                            self.max_num_scheduled_tokens = prior
+             if self.running or not self.waiting:
+                 return original(self, *args, **kwargs)
+             req = self.waiting.peek_request()
+--- a/muse_glimmer/csrc/wave_runtime.py
++++ b/muse_glimmer/csrc/wave_runtime.py
+@@ -165,14 +165,40 @@
+ 
+     cls = module.NPUModelRunner310V2
+     original = cls.execute_model
++    trace = None
+ 
+     @functools.wraps(original)
+     def execute(self, scheduler_output, *args, **kwargs):
+         global _active
++        nonlocal trace
+         requests = scheduler_output.scheduled_new_reqs if scheduler_output is not None else []
+         req = requests[0] if len(requests) == 1 else None
+         spec = partition(req.sampling_params, role, limits, len(req.prompt_token_ids or [])) if req else None
++        if req is not None:
++            trace = None
++            if role == 'C' and spec is None:
++                options = getattr(req.sampling_params, 'extra_args', None) or {}
++                if options.get('muse_chunk_trace') == 1:
++                    trace = (req.req_id, len(req.prompt_token_ids), options.get('muse_chunk_cap'))
+         if spec is None:
++            if trace is not None and scheduler_output is not None:
++                rid, total, cap = trace
++                count = scheduler_output.num_scheduled_tokens.get(rid, 0)
++                if count:
++                    import torch
++                    from vllm.distributed import get_tensor_model_parallel_rank
++                    start = (req.num_computed_tokens if req else
++                             scheduler_output.scheduled_cached_reqs.num_computed_tokens[0])
++                    if start + count >= total:
++                        trace = None
++                    torch.npu.synchronize()
++                    t = perf_counter()
++                    result = original(self, scheduler_output, *args, **kwargs)
++                    torch.npu.synchronize()
++                    elapsed = perf_counter() - t
++                    print('[Muse chunk] ' + json.dumps(dict(rank=get_tensor_model_parallel_rank(),
++                          total=total, cap=cap, start=start, rows=count, elapsed_s=elapsed)), flush=True)
++                    return result
+             return original(self, scheduler_output, *args, **kwargs)
+         from vllm.distributed import get_tensor_model_parallel_rank
+         session, start, count = spec

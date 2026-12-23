@@ -1,0 +1,39 @@
+Wed Dec 23 04:44:03 AM UTC 2026
+| NPU     Name                  | Health          | Power(W)     Temp(C)           Hugepages-Usage(page) |
+| Chip    Device                | Bus-Id          | AICore(%)    Memory-Usage(MB)                        |
+| 0       310P3                 | OK              | NA           57                9369  / 9369          |
+| 96      310P3                 | OK              | NA           70                9369  / 9369          |
+| 32768   310P3                 | OK              | NA           58                9369  / 9369          |
+| 32896   310P3                 | OK              | NA           64                9369  / 9369          |
+	Health Status                  : OK
+	Error Code                     : NA
+	Error Information              : NA
+	Temperature (C)                : 70
+==> /sys/fs/cgroup/system.slice/docker-fc33de2e992a41e72eab8c539432c1ce32ae224d999507cf8d56419d1eff2e96.scope/cpu.max <==
+max 100000
+
+==> /sys/fs/cgroup/system.slice/docker-fc33de2e992a41e72eab8c539432c1ce32ae224d999507cf8d56419d1eff2e96.scope/cpu.stat <==
+usage_usec 3123211766
+user_usec 2753366006
+system_usec 369845760
+nr_periods 0
+nr_throttled 0
+throttled_usec 0
+
+==> /proc/pressure/cpu <==
+some avg10=0.28 avg60=0.44 avg300=0.41 total=95506396054
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+
+==> /proc/pressure/io <==
+some avg10=0.00 avg60=0.00 avg300=0.00 total=4881941558
+full avg10=0.00 avg60=0.00 avg300=0.00 total=4828789793
+     0 b-20000-00-low.err
+     0 b-20000-00-low.jsonl
+     1 b-20000-00-low.status
+    14 b-14000-11-low.err
+     3 b-14000-11-low.jsonl
+     1 b-14000-11-low.status
+   135 wave.log
+   154 total
+vllm:num_requests_running{engine="0",model_name="Muse-Glimmer-1.5-30B"} 0.0
+vllm:num_requests_waiting{engine="0",model_name="Muse-Glimmer-1.5-30B"} 0.0

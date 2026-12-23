@@ -1,0 +1,5 @@
+Wed Dec 23 06:49:04 AM UTC 2026
+{"ready": true, "sampled_at": "2026-12-23T06:49:04.790268+00:00", "temperatures_c": {"local": {"0": 48.0, "96": 53.0, "32768": 51.0, "32896": 53.0}}, "elapsed_s": 1.009, "polls": 1, "error": null, "max_c_exclusive": 60}
+[bind_310p_irq] OK cards=4 updated=0 unchanged=724 pairs=0-1,16-17,32-33,48-49
+b4142c1e0898669d8230a2e401638ce59d0311e81cd91fb7db33f38f59490cfa
+Wed Dec 23 06:53:48 AM UTC 2026

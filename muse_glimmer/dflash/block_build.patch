@@ -1,0 +1,20 @@
+--- a/muse_glimmer/csrc/build_dflash2_muse_310p.sh
++++ b/muse_glimmer/csrc/build_dflash2_muse_310p.sh
+@@ -9,7 +9,7 @@
+ 
+ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ SRC="${SCRIPT_DIR}/dflash2_muse_ascendc_310p.cpp"
+-OUT="${SCRIPT_DIR}/libdflash2_muse_ascendc_310p.so"
++OUT="${SCRIPT_DIR}/libdflash2_muse_block_310p.so"
+ 
+ CANN_HOME="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}"
+ if [[ ! -d "${CANN_HOME}" ]]; then
+@@ -31,7 +31,7 @@
+ echo "[build_dflash2_muse_310p] Compiling ${SRC} -> ${OUT} ..."
+ 
+ "${BISHENG}" -xcce -std=c++17 --cce-aicore-arch=dav-m200 -O2 -fPIC -shared \
+-    -DQWEN38_V6_BLOCK_VERIFY=0 \
++    -DQWEN38_V6_BLOCK_VERIFY=1 \
+     -I"${TIKCFW}" \
+     -I"${TIKCFW}/impl" \
+     -I"${TIKCFW}/interface" \

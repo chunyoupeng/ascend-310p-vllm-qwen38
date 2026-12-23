@@ -1,0 +1,75 @@
+--- a/muse_glimmer/bench/wave_gateway.py
++++ b/muse_glimmer/bench/wave_gateway.py
+@@ -49,11 +49,22 @@
+                     or (m.get('content') is None and m.get('tool_calls'))) for m in messages)))
+ 
+ 
+-def prepare(payload, parts, vision=False):
++def prepare(payload, parts, vision=False, reuse_ids=False):
+     """Return the worker prompts only after tokenizing the complete request on C."""
+     image = single_image(payload) if vision and len(parts) == 3 else None
+     if not eligible(payload, image):
+         return None
++    if reuse_ids:
++        # Lab path only for validated ordinary text templates. Do not replay
++        # a multimodal slot, a tool argument, an echo or a caller-supplied ID.
++        effort = payload.get('reasoning_effort')
++        if (image is not None or effort not in ('low', 'high')
++                or payload.get('chat_template_kwargs') != {'reasoning_effort': effort}
++                or any(k in payload for k in ('tools', 'echo', 'return_prompt_text', 'return_token_offsets',
++                                              'kv_transfer_params', 'prompt_token_ids', 'vllm_xargs'))
++                or any(set(m) != {'role', 'content'} or m['role'] not in ('system', 'assistant', 'user')
++                       or not isinstance(m['content'], str) for m in payload['messages'])):
++            return None
+     fields = {k: payload[k] for k in ('messages', 'model', 'chat_template_kwargs', 'tools') if k in payload}
+     conn = HTTPConnection('127.0.0.1', _BACKEND, timeout=30)
+     try:
+@@ -74,6 +85,8 @@
+     if (not rows or type(budget) is not int or budget <= 0
+             or len(ids) + budget > (tokenized.get('max_model_len') or 0)):
+         return None
++    if reuse_ids:
++        payload['kv_transfer_params'] = {'prompt_token_ids': ids}
+     prompts = tuple(ids[:sum(rows[:i])] for i in range(1, len(rows)))
+     args = dict(muse_wave=secrets.token_hex(16), wave_total=len(ids), wave_tail=rows[-1])
+     args.update({k: token_digest(p) for k, p in zip(('wave_a', 'wave_ab'), prompts)})
+@@ -150,7 +163,7 @@
+             if not 0 < n <= 32 << 20:
+                 return self.send_error(413)
+             payload = json.loads(self.rfile.read(n))
+-            if not isinstance(payload, dict) or 'vllm_xargs' in payload:
++            if not isinstance(payload, dict) or {'vllm_xargs', 'kv_transfer_params', 'prompt_token_ids'} & payload.keys():
+                 return self.send_error(400)
+         except ValueError:
+             return self.send_error(400)
+@@ -158,7 +171,7 @@
+ 
+     def relay(self, payload):
+         cfg = self.server.cfg
+-        wave = prepare(payload, cfg.rows, cfg.vision) if self.path == _CHAT else None
++        wave = prepare(payload, cfg.rows, cfg.vision, cfg.reuse_ids) if self.path == _CHAT else None
+         conn = HTTPConnection('127.0.0.1', _BACKEND, timeout=1500)
+         try:
+             with ThreadPoolExecutor(2) as pool:
+@@ -183,6 +196,10 @@
+                     self.send_header('Content-Type', resp.getheader('Content-Type', 'application/json'))
+                     if wave:
+                         self.send_header('X-Muse-Wave', opts['muse_wave'])
++                        if cfg.reuse_ids:
++                            digest = token_digest(payload['kv_transfer_params']['prompt_token_ids'])
++                            self.send_header('X-Muse-Rendered-IDs', digest)
++                            print('[Muse rendered] ' + opts['muse_wave'] + ' ' + digest, flush=True)
+                     self.end_headers()
+                     while data := resp.read1(65536):
+                         self.wfile.write(data)
+@@ -199,7 +216,10 @@
+     parser.add_argument('--key-file', type=Path, required=True)
+     parser.add_argument('--control-port', type=int, default=18174)
+     parser.add_argument('--port', type=int, default=18005)
++    parser.add_argument('--reuse-ids', action='store_true')
+     cfg = parser.parse_args()
++    if cfg.reuse_ids and (cfg.role != 'C' or cfg.vision or cfg.port != 18010):
++        parser.error('--reuse-ids is only for the isolated C text gateway on port 18010')
+     cfg.key = cfg.key_file.read_bytes()
+     if (len(cfg.key) != 32 or cfg.key_file.stat().st_mode & 0o077
+             or not all(IPv4Address(h).is_private and not IPv4Address(h).is_unspecified for h in cfg.hosts)

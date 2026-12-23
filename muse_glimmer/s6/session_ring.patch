@@ -1,0 +1,23 @@
+--- a/muse_glimmer/csrc/build/shm/shm_hccl_v7.cpp
++++ b/muse_glimmer/csrc/build/shm/shm_hccl_v7.cpp
+@@ -1031,10 +1031,18 @@
+     int track = (comm->stats_mode >= 2) || (comm->stats_mode == 1 && rank == 0);
+     if (track) t0 = mono_ns();
+ 
+-    const bool pinned_ok = comm->pinned_d2h && comm->bounce_pinned && comm->host_bounce != NULL && use_small;
++    // TP4 voted for pinned V11 on every rank. Its 4 MiB bounce allocation
++    // can also stage two non-overlapping 1 MiB ranges for a short suffix.
++    // Keep the existing ring_buf and the exact four-way FP32 SUM tree.
++    const bool mid_local = !use_small && comm->v11_local_small && dtype == 0 && op == 0 &&
++                           chunk_bytes <= RING_SLOT_BYTES && comm->bounce_size >= 2UL * RING_SLOT_BYTES;
++    const bool pinned_ok = comm->pinned_d2h && comm->bounce_pinned && comm->host_bounce != NULL &&
++                           (use_small || mid_local);
+     uint8_t *d2h_pin = (uint8_t*)comm->host_bounce;
+     uint8_t *h2d_pin = NULL;
+-    if (comm->host_bounce != NULL && comm->bounce_size >= 2UL * SMALL_SLOT_BYTES && chunk_bytes <= SMALL_SLOT_BYTES) {
++    if (mid_local) {
++        h2d_pin = d2h_pin + RING_SLOT_BYTES;
++    } else if (comm->host_bounce != NULL && comm->bounce_size >= 2UL * SMALL_SLOT_BYTES && chunk_bytes <= SMALL_SLOT_BYTES) {
+         h2d_pin = d2h_pin + SMALL_SLOT_BYTES;
+     } else if (comm->local_h2d_buf != NULL && comm->local_h2d_pinned && comm->local_h2d_size >= chunk_bytes) {
+         h2d_pin = (uint8_t*)comm->local_h2d_buf;

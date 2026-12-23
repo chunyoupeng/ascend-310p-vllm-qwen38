@@ -1,0 +1,21 @@
+192.168.1.16 172.17.0.1 
+5edfab34581091b5a6ce41991753b2879a3c41f46288cf06236740e8d833dd31  qwen38_v2/patches/dflash2_opt_27b.py
+ba07758ae5950dacb84906e1a4b59d5dafbf0ea7aaa8fa6e3c887e3b6c557a24  muse_glimmer/patches/dflash2/dflash2_muse_310p.py
+fabcfd32d336ec19854d678163fafcfd08858e90b8fa4c0568ff4eacf8943d86  muse_glimmer/patches/muse_kv_310p.py
+0480348dd6c66bdd16259a79c35a062b7af5a09e1cf2c6dbe2e7e748ab42e172  muse_glimmer/scripts/launch_prod_muse.sh
+/home/models/Muse-Glimmer-1.5-30B-assistant-w8a8-310p/config.json
+{'model_type': 'qwen3', 'max_position_embeddings': 1048576, 'sliding_window': 2048, 'num_hidden_layers': 5, 'head_dim': 128, 'num_key_value_heads': 8, 'rope_parameters': {'rope_theta': 500000.0, 'rope_type': 'default'}}
+/home/models/Muse-Glimmer-1.5-30B-w8a8-310p/config.json
+{'model_type': 'muse_glimmer_text', 'max_position_embeddings': 1048576, 'sliding_window': 2048, 'num_hidden_layers': 52, 'head_dim': 128, 'num_key_value_heads': 2, 'rope_parameters': {'rope_theta': 500000.0, 'rope_type': 'default'}}
+(APIServer pid=1) INFO 12-23 04:26:12 [model.py:2214] Using max model len 150528
+(APIServer pid=1) INFO 12-23 04:26:40 [model.py:2214] Using max model len 1048576
+[Muse KV] physical=4950000000 planner=1237500000 default=781209579 max=1637745664 bytes
+[Muse KV] physical=4950000000 planner=1237500000 default=780883435 max=1637591040 bytes
+[Muse KV] physical=4950000000 planner=1237500000 default=781171691 max=1637754880 bytes
+[Muse KV] physical=4950000000 planner=1237500000 default=780919275 max=1637186560 bytes
+(EngineCore pid=41) INFO 12-23 04:29:33 [kv_cache_utils.py:1168] NPU KV cache size: 157,355 tokens, Maximum concurrency for 150,528 tokens per request: 1.05x
+(EngineCore pid=41) INFO 12-23 04:29:33 [kv_cache_utils.py:861] kv cache group sizes (128, 128, 128, 128)
+(Worker_TP3 pid=62) INFO 12-23 04:29:36 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.16 GiB
+(Worker_TP2 pid=61) INFO 12-23 04:29:36 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.16 GiB
+(Worker_TP1 pid=60) INFO 12-23 04:29:36 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.16 GiB
+(Worker_TP0 pid=59) INFO 12-23 04:29:36 [model_runner.py:1216] Graph capturing finished in 2 secs, took 0.15 GiB
