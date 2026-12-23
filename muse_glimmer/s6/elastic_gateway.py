@@ -220,48 +220,73 @@ def run_wave_image_prefix(backend_port: int, ids: list[int], opts: dict, url: st
     return len(ids)
 
 
-def eligible(payload: dict, image: dict | None = None) -> bool:
-    messages = payload.get('messages')
-    kwargs = payload.get('chat_template_kwargs')
-    if 'reasoning_effort' in payload and (
-        not isinstance(kwargs, dict)
-        or payload['reasoning_effort'] not in ('low', 'high')
-        or payload['reasoning_effort'] != kwargs.get('reasoning_effort')
-    ):
+ALLOWED_REASONING_EFFORTS = frozenset({'low', 'medium', 'high', 'xhigh'})
+
+
+def _is_text_only_message(msg: Any) -> bool:
+    if not isinstance(msg, dict):
         return False
-    return (
-        payload.get('model') in ALLOWED_MODELS
-        and payload.get('n', 1) == 1
-        and not any(
-            k in payload
-            for k in (
-                'prompt_logprobs',
-                'truncate_prompt_tokens',
-                'chat_template',
-                'documents',
-                'continue_final_message',
-                'add_generation_prompt',
-                'add_special_tokens',
-                'prompt_embeds',
-                'structured_outputs',
-                'response_format',
-            )
+    content = msg.get('content')
+    if isinstance(content, str):
+        return True
+    if content is None:
+        return bool(msg.get('tool_calls'))
+    if isinstance(content, list):
+        return all(
+            isinstance(part, dict)
+            and part.get('type') == 'text'
+            and isinstance(part.get('text'), str)
+            for part in content
         )
-        and payload.get('tool_choice', 'auto') == 'auto'
-        and isinstance(messages, list)
-        and len(messages) > 0
-        and (
-            image is not None
-            or all(
-                isinstance(m, dict)
-                and (
-                    isinstance(m.get('content'), str)
-                    or (m.get('content') is None and m.get('tool_calls'))
-                )
-                for m in messages
-            )
+    return False
+
+
+def ineligible_reason(payload: dict, image: dict | None = None) -> str | None:
+    if payload.get('model') not in ALLOWED_MODELS:
+        return 'model'
+    if payload.get('n', 1) != 1:
+        return 'n_gt_1'
+    if any(
+        k in payload
+        for k in (
+            'prompt_logprobs',
+            'truncate_prompt_tokens',
+            'chat_template',
+            'documents',
+            'continue_final_message',
+            'add_generation_prompt',
+            'add_special_tokens',
+            'prompt_embeds',
+            'structured_outputs',
+            'response_format',
         )
-    )
+    ):
+        return 'unsupported_param'
+    kwargs = payload.get('chat_template_kwargs')
+    if 'reasoning_effort' in payload:
+        effort = payload['reasoning_effort']
+        if effort not in ALLOWED_REASONING_EFFORTS:
+            return 'reasoning_effort'
+        if kwargs is not None and (
+            not isinstance(kwargs, dict)
+            or (
+                'reasoning_effort' in kwargs
+                and kwargs['reasoning_effort'] != effort
+            )
+        ):
+            return 'reasoning_effort_conflict'
+    if payload.get('tool_choice') not in (None, 'auto'):
+        return 'tool_choice'
+    messages = payload.get('messages')
+    if not isinstance(messages, list) or not messages:
+        return 'messages'
+    if image is None and not all(_is_text_only_message(m) for m in messages):
+        return 'non_text_content'
+    return None
+
+
+def eligible(payload: dict, image: dict | None = None) -> bool:
+    return ineligible_reason(payload, image) is None
 
 
 def select_wave_shift(
@@ -289,6 +314,9 @@ def estimate_payload_bytes(payload: dict) -> int:
     if not isinstance(messages, list):
         return 0
     total = 0
+    tools = payload.get('tools')
+    if tools:
+        total += len(json.dumps(tools, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -299,6 +327,12 @@ def estimate_payload_bytes(payload: dict) -> int:
             for part in content:
                 if isinstance(part, dict) and isinstance(part.get('text'), str):
                     total += len(part['text'].encode('utf-8', errors='ignore'))
+        if msg.get('tool_calls'):
+            total += len(
+                json.dumps(msg['tool_calls'], ensure_ascii=False, separators=(',', ':')).encode(
+                    'utf-8', errors='ignore'
+                )
+            )
     return total
 
 
@@ -702,6 +736,7 @@ class ElasticRouter:
             'wave_fallback_busy': 0,
             'wave_fallback_sticky': 0,
             'wave_fallback_ineligible': 0,
+            'ineligible_reasons': {},
             'sticky_hits': 0,
             'single_routed': {r: 0 for r in self.roles},
         }
@@ -712,12 +747,22 @@ class ElasticRouter:
     def close(self) -> None:
         self._probe_pool.shutdown(wait=False, cancel_futures=True)
 
+    def _record_ineligible(self, reason: str) -> None:
+        with self._lock:
+            self.stats['wave_fallback_ineligible'] += 1
+            reasons = self.stats['ineligible_reasons']
+            reasons[reason] = reasons.get(reason, 0) + 1
+
     def _default_tokenize(self, payload: dict) -> dict | None:
-        fields = {
+        fields: dict[str, Any] = {
             k: payload[k]
             for k in ('messages', 'model', 'chat_template_kwargs', 'tools')
             if k in payload
         }
+        if 'reasoning_effort' in payload:
+            ctk = dict(fields.get('chat_template_kwargs') or {})
+            ctk.setdefault('reasoning_effort', payload['reasoning_effort'])
+            fields['chat_template_kwargs'] = ctk
         conn = HTTPConnection('127.0.0.1', self.backend_port, timeout=30)
         try:
             conn.request(
@@ -753,9 +798,9 @@ class ElasticRouter:
         """
         keys = extract_sticky_keys(payload)
         image = single_image(payload) if self.vision and len(self.rows) == 3 else None
-        if not eligible(payload, image):
-            with self._lock:
-                self.stats['wave_fallback_ineligible'] += 1
+        reason = ineligible_reason(payload, image)
+        if reason is not None:
+            self._record_ineligible(reason)
             return None
 
         if self.sticky.lookup(keys) is not None:
@@ -764,8 +809,7 @@ class ElasticRouter:
             return None
 
         if image is None and estimate_payload_bytes(payload) < self.min_wave_tokens // 2:
-            with self._lock:
-                self.stats['wave_fallback_ineligible'] += 1
+            self._record_ineligible('short_bytes')
             return None
 
         if not self._wave_lock.acquire(blocking=False):
@@ -796,8 +840,7 @@ class ElasticRouter:
 
             tokenized = self._tokenize_fn(payload)
             if not isinstance(tokenized, dict):
-                with self._lock:
-                    self.stats['wave_fallback_ineligible'] += 1
+                self._record_ineligible('tokenize_failed')
                 return None
             ids = tokenized.get('tokens')
             if (
@@ -806,8 +849,7 @@ class ElasticRouter:
                 or not all(type(x) is int and x >= 0 for x in ids)
                 or len(ids) < self.min_wave_tokens
             ):
-                with self._lock:
-                    self.stats['wave_fallback_ineligible'] += 1
+                self._record_ineligible('short_tokens')
                 return None
 
             shift_override = self.shift_override or os.getenv('MUSE_WAVE_SHIFT', '')
@@ -820,8 +862,7 @@ class ElasticRouter:
                 or budget <= 0
                 or len(ids) + budget > (tokenized.get('max_model_len') or 0)
             ):
-                with self._lock:
-                    self.stats['wave_fallback_ineligible'] += 1
+                self._record_ineligible('budget_or_split')
                 return None
 
             prompts = tuple(ids[: sum(plan_rows[:i])] for i in range(1, len(plan_rows)))
@@ -842,8 +883,7 @@ class ElasticRouter:
             if image is not None:
                 image_c = single_image(payload_c)
                 if image_c is None or not bind_image(image_c, ids, plan_rows, opts_helpers):
-                    with self._lock:
-                        self.stats['wave_fallback_ineligible'] += 1
+                    self._record_ineligible('vision_bind_failed')
                     return None
                 png = image_c['image_url']
 
@@ -955,6 +995,7 @@ class ElasticRouter:
                 'stats': {
                     **self.stats,
                     'single_routed': dict(self.stats['single_routed']),
+                    'ineligible_reasons': dict(self.stats['ineligible_reasons']),
                 },
             }
 

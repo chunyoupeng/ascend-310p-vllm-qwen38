@@ -300,6 +300,29 @@ vllm:kv_cache_usage_perc{engine="0",model_name="Muse-Glimmer-1.5-30B"} 0.375
         short_p = {'model': eg.MODEL, 'messages': [{'role': 'user', 'content': 'hi'}]}
         self.assertEqual(eg.extract_sticky_keys(short_p), [])
 
+    def test_pi_payload_eligibility_and_tools_bytes(self):
+        pi_payload = {
+            'model': 'meta-models/Muse-Glimmer-1.5-30B',
+            'reasoning_effort': 'high',
+            'tool_choice': None,
+            'tools': [
+                {'type': 'function', 'function': {'name': f'tool_{i}', 'description': 'd' * 300}}
+                for i in range(25)
+            ],
+            'messages': [
+                {'role': 'system', 'content': [{'type': 'text', 'text': 'system rules'}]},
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}]},
+            ],
+        }
+        self.assertIsNone(eg.ineligible_reason(pi_payload))
+        self.assertTrue(eg.eligible(pi_payload))
+        self.assertGreater(eg.estimate_payload_bytes(pi_payload), 6000)
+
+        # Conflicting reasoning_effort still rejected cleanly
+        bad = dict(pi_payload, chat_template_kwargs={'reasoning_effort': 'low'})
+        self.assertEqual(eg.ineligible_reason(bad), 'reasoning_effort_conflict')
+        self.assertFalse(eg.eligible(bad))
+
 
 class TestElasticGatewayEndToEnd(unittest.TestCase):
     def setUp(self):
