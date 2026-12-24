@@ -560,18 +560,19 @@ def _alloc_or_reuse_host_buffers(
             return ek, ev, epos
 
     use_pin = getattr(k_like.device, "type", "cpu") != "cpu"
-    if use_pin:
-        try:
-            kh = torch.empty(k_like.shape, dtype=k_like.dtype, device="cpu", pin_memory=True)
-            vh = torch.empty(v_like.shape, dtype=v_like.dtype, device="cpu", pin_memory=True)
-            ph = torch.empty(pos_like.shape, dtype=pos_like.dtype, device="cpu", pin_memory=True)
-            return kh, vh, ph
-        except RuntimeError:
-            pass
-    kh = torch.empty(k_like.shape, dtype=k_like.dtype, device="cpu")
-    vh = torch.empty(v_like.shape, dtype=v_like.dtype, device="cpu")
-    ph = torch.empty(pos_like.shape, dtype=pos_like.dtype, device="cpu")
-    return kh, vh, ph
+    with torch.inference_mode(False):
+        if use_pin:
+            try:
+                kh = torch.empty(k_like.shape, dtype=k_like.dtype, device="cpu", pin_memory=True)
+                vh = torch.empty(v_like.shape, dtype=v_like.dtype, device="cpu", pin_memory=True)
+                ph = torch.empty(pos_like.shape, dtype=pos_like.dtype, device="cpu", pin_memory=True)
+                return kh, vh, ph
+            except RuntimeError:
+                pass
+        kh = torch.empty(k_like.shape, dtype=k_like.dtype, device="cpu")
+        vh = torch.empty(v_like.shape, dtype=v_like.dtype, device="cpu")
+        ph = torch.empty(pos_like.shape, dtype=pos_like.dtype, device="cpu")
+        return kh, vh, ph
 
 
 def reset_worker_pool(spec: Any) -> None:
@@ -612,21 +613,22 @@ def _save_slot_to_pool(
     if low >= boundary:
         return
 
-    valid = (pos >= low) & (pos < boundary)
-    mask = valid.view(1, 1, spec.W, 1)
-    k_clean = torch.where(mask, k, 0.0)
-    v_clean = torch.where(mask, v, 0.0)
-    pos_clean = torch.where(valid, pos, -1)
+    with torch.inference_mode():
+        valid = (pos >= low) & (pos < boundary)
+        mask = valid.view(1, 1, spec.W, 1)
+        k_clean = torch.where(mask, k, 0.0)
+        v_clean = torch.where(mask, v, 0.0)
+        pos_clean = torch.where(valid, pos, -1)
 
-    pool = _get_worker_pool(spec)
-    if nonce in pool:
-        _, _, kh, vh, ph = pool.pop(nonce)
-    else:
-        kh, vh, ph = _alloc_or_reuse_host_buffers(spec, pool, k_clean, v_clean, pos_clean)
+        pool = _get_worker_pool(spec)
+        if nonce in pool:
+            _, _, kh, vh, ph = pool.pop(nonce)
+        else:
+            kh, vh, ph = _alloc_or_reuse_host_buffers(spec, pool, k_clean, v_clean, pos_clean)
 
-    kh.copy_(k_clean, non_blocking=True)
-    vh.copy_(v_clean, non_blocking=True)
-    ph.copy_(pos_clean, non_blocking=True)
+        kh.copy_(k_clean, non_blocking=True)
+        vh.copy_(v_clean, non_blocking=True)
+        ph.copy_(pos_clean, non_blocking=True)
 
     entry = (identity, low, kh, vh, ph)
     pool[nonce] = entry

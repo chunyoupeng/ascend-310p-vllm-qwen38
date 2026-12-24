@@ -1225,6 +1225,12 @@ class ElasticGatewayHandler(BaseHTTPRequestHandler):
                 return resp.status
         except (BrokenPipeError, ConnectionResetError):
             return 499
+        except OSError:
+            try:
+                self.send_error(502, 'Local backend unavailable')
+            except OSError:
+                pass
+            return 502
         finally:
             conn.close()
 

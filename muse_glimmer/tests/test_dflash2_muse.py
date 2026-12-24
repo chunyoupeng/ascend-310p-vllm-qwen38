@@ -428,3 +428,53 @@ def test_launcher_graph_sizes_and_g4_controls(tmp_path, width):
         cudagraph_mode="FULL_DECODE_ONLY",
         cudagraph_capture_sizes=[width, 2 * width, 4 * width],
     )
+
+
+def test_draft_prefix_finish_reuse_outside_inference_mode(monkeypatch):
+    from muse_glimmer.patches.dflash2 import draft_prefix_muse as history
+
+    monkeypatch.setenv("MUSE_DFLASH2_PREFIX_SLOTS", "1")
+    win = 2048
+    boundary = 4096
+    tokens = np.arange(boundary + 4, dtype=np.int32)[None, :]
+    state = NS(
+        all_token_ids=NS(np=tokens),
+        req_id_to_index={"r1": 0},
+        index_to_req_id={0: "r1"},
+        prompt_len=NS(np=[boundary + 4]),
+    )
+    with torch.inference_mode():
+        k_ring = torch.ones(1, 5, 2, win, 1)
+        v_ring = torch.full((1, 5, 2, win, 1), 2.0)
+        ring_pos = torch.arange(boundary - win, boundary, dtype=torch.int32).unsqueeze(0)
+        spec = NS(
+            req_states=state,
+            k_ring=k_ring,
+            v_ring=v_ring,
+            ring_pos=ring_pos,
+            W=win,
+            max_slots=1,
+            _slot_req_id=["r1"],
+            _ctx_start_cpu=[0],
+            _ring_max_end_cpu=[boundary],
+        )
+        history._save_slot_to_pool(spec, 0, boundary, b"a" * 32)
+    # Simulate exec_wrap consuming finish_tickets outside @torch.inference_mode()
+    # when the 1-slot pool evicts and reuses the buffer allocated inside inference_mode().
+    assert not torch.is_inference_mode_enabled()
+    history.transfer_finish(spec, ("r1", boundary, b"b" * 32))
+    _, _, kh, vh, ph = spec._draft_pool[b"b" * 32]
+    assert not kh.is_inference() and not vh.is_inference() and not ph.is_inference()
+    with torch.inference_mode():
+        spec.k_ring.zero_()
+        batch = NS(
+            num_reqs=1,
+            req_ids=["r1"],
+            idx_mapping_np=[0],
+            num_computed_tokens_np=[boundary],
+            seq_lens_np=[boundary + 4],
+            prefill_len_np=[boundary + 4],
+            num_tokens=4,
+        )
+        history.transfer(spec, batch, ("r1", boundary, boundary + 4, None, b"b" * 32), save=False)
+        assert torch.all(spec.k_ring == 1.0)

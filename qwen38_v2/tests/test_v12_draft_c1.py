@@ -507,6 +507,30 @@ class TestDraftPrefix64SlotLRU(unittest.TestCase):
         )
         self.assertEqual(self.last_visible, self.W)
 
+    def test_finish_ticket_reuses_inference_mode_pool_buffer_without_crash(self):
+        with patch.dict(os.environ, {"QWEN38_DFLASH2_PREFIX_SLOTS": "1"}):
+            s = self.spec
+            boundary = 4096
+            toks = self._make_tokens(99, boundary + 4)
+            s.req_states.all_token_ids.np[0, : len(toks)] = toks
+            s.req_states.req_id_to_index = {"r_inf": 0}
+            s.req_states.index_to_req_id = {0: "r_inf"}
+            s._slot_req_id = ["r_inf", None, None, None]
+            s._ctx_start_cpu[0] = 0
+            s._ring_max_end_cpu[0] = boundary
+            with torch.inference_mode():
+                s.k_ring = torch.ones_like(s.k_ring)
+                s.v_ring = torch.full_like(s.v_ring, 2.0)
+                s.ring_pos = torch.arange(boundary - self.W, boundary, dtype=torch.int32).repeat(4, 1)
+                history._save_slot_to_pool(s, 0, boundary, b"a" * 32)
+            self.assertFalse(torch.is_inference_mode_enabled())
+            out = NS(_draft_finish_tickets=[("r_inf", boundary, b"b" * 32)])
+            self.runner.execute_model(out)
+            _, _, kh, vh, ph = s._draft_pool[b"b" * 32]
+            self.assertFalse(kh.is_inference())
+            self.assertFalse(vh.is_inference())
+            self.assertFalse(ph.is_inference())
+
 
 class TestDraftVocabPruningAndLosslessSparse(unittest.TestCase):
     """Tests Static Top-48K + dynamic request-context lm_head pruning & exact SparseDraftProbs losslessness."""
