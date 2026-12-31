@@ -1,0 +1,20 @@
+# CPU gateway only. Install with --no-deps over v0.34.0rc1-310p; see README.
+minicpmo-utils==2.0.7
+onnxruntime==1.21.0
+onnx==1.17.0
+coloredlogs==15.0.1
+humanfriendly==10.0
+flatbuffers==25.2.10
+hyperpyyaml==1.2.2
+ruamel.yaml==0.18.15
+ruamel.yaml.clib==0.2.12
+librosa==0.11.0
+lazy-loader==0.4
+audioread==3.0.1
+joblib==1.5.1
+pooch==1.8.2
+scikit-learn==1.6.1
+threadpoolctl==3.6.0
+transformers==5.27.0
+kernels==0.19.1
+platformdirs==4.3.8
