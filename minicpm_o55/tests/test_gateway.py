@@ -31,6 +31,8 @@ class TestGateway(unittest.TestCase):
         self.assertEqual(self.client.get('/v1/models').json()['data'][0]['id'], g.MODEL)
         res = self.client.post('/v1/chat/completions', json={'stream': True, 'request_id': 'untrusted'})
         self.assertEqual(res.content, b'data: [DONE]\n\n')
+        self.assertEqual(self.client.post('/v1/chat/completions', json={'prompt_logprobs': 1}).status_code, 400)
+        self.assertEqual(self.client.post('/v1/chat/completions', json={'echo': True}).status_code, 400)
 
     def test_media(self):
         with patch.object(g, 'frontend') as f, patch.object(g, 'infer') as infer:

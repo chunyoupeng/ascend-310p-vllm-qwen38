@@ -23,6 +23,28 @@ def _info(message):
     print(f'[O55-310P pid={os.getpid()}] {message}', flush=True)
 
 
+def _canvas_prefill(mod):
+    # vLLM decorates the *inner* Qwen3_5Model with a single AOT signature
+    # warmed on text ids. It cannot later take None in that tensor slot. Use
+    # the same bypass as support_torch_compile(skip_compiled=True), but only
+    # for the media bridge's prefill; retain outer post-norm speech hooks.
+    cls = mod.Qwen3_5Model
+    if getattr(cls, '_o55_embed_bypass', False):
+        return
+    original = cls.__call__
+
+    @functools.wraps(original)
+    def call(self, *args, **kwargs):
+        embeds = kwargs.get('inputs_embeds') if len(args) < 4 else args[3]
+        if embeds is not None and getattr(self.config, 'mrope_mode', None) == 'canvas':
+            return self.forward(*args, **kwargs)
+        return original(self, *args, **kwargs)
+
+    cls.__call__ = call
+    cls._o55_embed_bypass = True
+    _info('armed eager media embedding prefill; text and graph decode unchanged')
+
+
 def _graph_audit(mod):
     cls = mod.ModelAclGraphManager310
     if getattr(cls, '_o55_audited', False):
@@ -162,6 +184,7 @@ def register(on_module_imported):
     if not flags and not enabled:
         return
     root = Path(os.getenv('O55_KERNEL_DIR') or Path(__file__).with_name('build')).resolve()
+    on_module_imported('vllm.model_executor.models.qwen3_5', _canvas_prefill)
     if enabled:
         on_module_imported('vllm.model_executor.models.qwen3_next', _canvas)
     if 'audit' in flags:

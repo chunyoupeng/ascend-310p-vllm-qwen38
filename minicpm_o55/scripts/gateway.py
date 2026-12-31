@@ -50,6 +50,9 @@ async def body(req):
         raise HTTPException(400, 'Expected a JSON object')
     # Never allow a client to select the private tensor handle.
     data.pop('request_id', None)
+    # 310P MRv2 prompt_logprobs/echo triggers unsupported Triton kernels in vLLM.
+    if data.get('prompt_logprobs') is not None or data.get('echo'):
+        raise HTTPException(400, 'prompt_logprobs and echo are unsupported on Ascend 310P')
     return data
 
 

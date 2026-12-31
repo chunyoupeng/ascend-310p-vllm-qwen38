@@ -16,12 +16,28 @@ from minicpm_o55.csrc import stage2_310p as stage2
 
 
 class Stage2Tests(unittest.TestCase):
+    def test_media_prefill_bypass(self):
+        class Inner:
+            config = NS(mrope_mode='canvas')
+            def __call__(self, *args, **kwargs):
+                return 'aot'
+            def forward(self, *args, **kwargs):
+                return 'eager'
+
+        stage2._canvas_prefill(NS(Qwen3_5Model=Inner))
+        model = Inner()
+        self.assertEqual(model(1, 2, None, None), 'aot')
+        self.assertEqual(model(None, 2, None, 3), 'eager')
+        self.assertEqual(model(None, 2, inputs_embeds=3), 'eager')
+        model.config.mrope_mode = 'disabled'
+        self.assertEqual(model(None, 2, None, 3), 'aot')
+
     def setUp(self):
         env = mock.patch.dict(os.environ, {'O55_CANVAS_310P': '0', 'O55_STAGE2': ''})
         self.addCleanup(env.stop)
         env.start()
         self.hooks = []
-        self.add = lambda name, cb: self.hooks.append((name, cb))
+        self.add = lambda name, cb: self.hooks.append((name, cb)) if not name.endswith('.qwen3_5') else None
 
     def test_dormant(self):
         stage2.register(self.add)
