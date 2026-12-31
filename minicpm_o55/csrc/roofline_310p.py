@@ -21,7 +21,7 @@ EXPERT = 3 * H * I
 ROUTERS = H * (E + 1)  # replicated gate and shared gate
 LM = 2 * H * (math.ceil(248168 / 64) * 64 // 4)  # padded FP16 vocab shard
 KV_ROW = 2 * KV * D * 2  # K,V FP16 bytes / layer / rank
-STATE = 4 * V_HEADS * GD * GD + 2 * 3 * (2*K_HEADS + V_HEADS) * GD
+CONV_STATE = 2 * 3 * (2*K_HEADS + V_HEADS) * GD
 
 
 def unique_experts(rows):
@@ -29,7 +29,7 @@ def unique_experts(rows):
     return E * (1 - (1 - TOP / E) ** rows)
 
 
-def decode(batch, context, mtp=0, *, dense_w8=False, gbps=164., ar_us=100.):
+def decode(batch, context, mtp=0, *, dense_w8=False, gbps=164., ar_us=100., fp32_ssm=False):
     """One target verify forward and (if requested) serial one-layer drafts.
 
     Expert weights loaded once per distinct expert in each layer and forward.
@@ -42,6 +42,8 @@ def decode(batch, context, mtp=0, *, dense_w8=False, gbps=164., ar_us=100.):
     m = batch * (1 + mtp)
     d = 1 if dense_w8 else 2
     used = unique_experts(m)
+    # Stock 310P forcibly uses FP16 despite the checkpoint requesting FP32.
+    state = (4 if fp32_ssm else 2) * V_HEADS * GD * GD + CONV_STATE
     b = {
         'routed': LAYERS * EXPERT * used,
         'shared': LAYERS * EXPERT * d,
@@ -49,7 +51,7 @@ def decode(batch, context, mtp=0, *, dense_w8=False, gbps=164., ar_us=100.):
         'gdn': GDN * (GDN_PROJ * d + 2 * BA),
         'fa': FA * FA_PROJ * d,
         'lm_head': LM,
-        'state': 2 * STATE * GDN * batch,
+        'state': 2 * state * GDN * batch,
         'kv': KV_ROW * FA * (context * batch + m),
         # Counterfactual Qwen3_5MoeMTP: full-attn, one MoE layer, FP16
         # column-parallel fc(4096 -> 2048) and the shared LM head each step.
@@ -100,10 +102,11 @@ def main():
     p.add_argument('--chunk', type=int, default=4096)
     p.add_argument('--gbps', type=float, default=164.)
     p.add_argument('--ar-us', type=float, default=100., help='assumed SUM latency, not measured')
+    p.add_argument('--fp32-ssm', action='store_true', help='model config instead of stock 310P FP16 state')
     p.add_argument('--dense-w8', action='store_true', help='hypothetical W8 GDN/FA/shared, never BA')
     a = p.parse_args()
     out = {'assumptions': vars(a), 'decode': [decode(b, a.context, k, dense_w8=a.dense_w8,
-            gbps=a.gbps, ar_us=a.ar_us) for b in (1, 4) for k in range(4)],
+            gbps=a.gbps, ar_us=a.ar_us, fp32_ssm=a.fp32_ssm) for b in (1, 4) for k in range(4)],
            'prefill': prefill(a.prefill, a.chunk, dense_w8=a.dense_w8, gbps=a.gbps)}
     print(json.dumps(out, indent=2))
 

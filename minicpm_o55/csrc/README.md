@@ -1,6 +1,6 @@
 # MiniCPM-o 5.5 / 310P3 TP4 operator audit and lab
 
-**Opt-in, not a replacement service.** Stage 1 uses W8A8 dynamic routed experts, FP16 elsewhere, FP32 SSM and SHM accumulation. No DSO is loaded by default. The BF16 index has **no MTP weights** (693 LLM tensors, layers 0–39 only) even though the config advertises one layer. Do not enable speculative decoding from that config field. Do not reuse Qwen4 MTP weights.
+**Opt-in, not a replacement service.** Stage 1 uses W8A8 dynamic routed experts, FP16 elsewhere, FP16 SSM (stock 310P) and FP32 SHM accumulation. No DSO is loaded by default. The BF16 index has **no MTP weights** (693 LLM tensors, layers 0–39 only) even though the config advertises one layer. Do not enable speculative decoding from that config field. Do not reuse Qwen4 MTP weights.
 
 ## Reproduce
 
@@ -8,11 +8,11 @@ From repository root, inside the matching `quay.io/ascend/vllm-ascend:v0.34.0rc1
 
 ```sh
 # CPU tests: no device or driver mount. Plain local torch works as well.
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -B -m unittest -v minicpm_o55.tests.test_kernel_310p
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -B -m unittest -v minicpm_o55.tests.test_kernel_310p minicpm_o55.tests.test_kernel_stage2
 python3 -B minicpm_o55/csrc/roofline_310p.py --context 4096 --prefill 20000 --chunk 4096
 # Needs bisheng, not any device. Pick a NEW directory; never overwrite a live DSO.
 LAB=$(mktemp -d /tmp/o55.XXXXXX)
-bash minicpm_o55/csrc/build_310p.sh "$LAB"
+O55_BUILD_PREFILL=1 bash minicpm_o55/csrc/build_310p.sh "$LAB"
 # Only after obtaining exclusive NPU access. No server or model weights required.
 TASK_QUEUE_ENABLE=1 OMP_NUM_THREADS=2 python3 -Bu -m minicpm_o55.tests.test_kernel_310p \
     --npu "$LAB" --device 0 --iters 15
@@ -20,7 +20,7 @@ TASK_QUEUE_ENABLE=1 OMP_NUM_THREADS=2 python3 -Bu -m minicpm_o55.tests.test_kern
 
 The builder links `qwen4/csrc/moe_gdn_ascendc_310p.cpp` unmodified as `libo55_moe.so`; set `O55_BUILD_MOE=0` for a standalone canvas-only build (the full hardware test requires both DSOs). Neither Qwen4 `sitecustomize.py` nor Qwen3.8 `sitecustomize.py` should be on `PYTHONPATH`.
 
-**Integration:** call `from minicpm_o55.csrc.ops_310p import install; install()` in every worker *after* vLLM imports are available, *before* model construction. Only `O55_CANVAS_310P=1 O55_KERNEL_DIR=/absolute/build/dir` opts in. Check `[O55-310P] enabled` on all ten full-attention layers on all four ranks, the actual DSO in `/proc/<pid>/maps`, and recapture with a fresh graph cache after every variant. Disable by restarting without the flag. No hot swapping. This test covered kernels, **not** the optional vLLM hook end-to-end.
+**Integration:** in an isolated worker, call `from minicpm_o55.csrc.ops_310p import install; install()` in every worker *after* vLLM imports are available, *before* model construction. Only `O55_CANVAS_310P=1 O55_KERNEL_DIR=/absolute/build/dir` opts in. Check `[O55-310P] enabled` on all ten full-attention layers on all four ranks, the actual DSO in `/proc/<pid>/maps`, and recapture with a fresh graph cache after every variant. Disable by restarting without the flag. No hot swapping. This test covered kernels, **not** the optional vLLM hook end-to-end.
 
 `load_ops(directory)` exposes standalone opaque PrivateUse1/Meta `torch.ops.o55_310p` bindings through `ops_310p.py`. Use FP16 ND on the current NPU, 32-byte aligned. The binding reads a fresh `.npu_stream` at each bare launch. No device sync or `.item()` in the forward path.
 
@@ -47,22 +47,42 @@ All rows passed 1D and strided 3D mixed positions (including 262143), Q/K worst 
 
 ## Byte model, not a speed prediction
 
-`roofline_310p.py` emits JSON with components and accepts `--gbps`, `--ar-us` and `--dense-w8`. Per card, 164 GB/s STREAM proxy, 96 TOPS INT8 and 48 TFLOPS FP16 from `scripts/roofline_310p.py`, **not** fresh measurements. `FULL_DECODE_ONLY` removes host work but does not remove memory traffic or TP synchronization. Model weights loaded once per active matrix/forward, no activation/quant-scale traffic, no L2 credit, no speculative checkpoint writes, no extra kernel costs. 256 routed experts, top 8, local I=128: uniform independent rows touch `256*(1-(1-8/256)^M)` distinct experts on average. Actual overlap can vary widely; replace with route histograms. KV is replicated (2 physical heads, 4 TP ranks) and costs `10*2*256*2 = 10240` bytes/token/rank. Each GDN rank has 4 K heads, 8 V heads, D128, FP32 state + 3 FP16 convolution rows. A complete live GDN checkpoint is ~15.35 MiB/rank/sequence.
+`roofline_310p.py` emits JSON with components and accepts `--gbps`, `--ar-us` and `--dense-w8`. Per card, 164 GB/s STREAM proxy, 96 TOPS INT8 and 48 TFLOPS FP16 from `scripts/roofline_310p.py`, **not** fresh measurements. `FULL_DECODE_ONLY` removes host work but does not remove memory traffic or TP synchronization. Model weights loaded once per active matrix/forward, no activation/quant-scale traffic, no L2 credit, no speculative checkpoint writes, no extra kernel costs. 256 routed experts, top 8, local I=128: uniform independent rows touch `256*(1-(1-8/256)^M)` distinct experts on average. Actual overlap can vary widely; replace with route histograms. KV is replicated (2 physical heads, 4 TP ranks) and costs `10*2*256*2 = 10240` bytes/token/rank. Each GDN rank has 4 K heads, 8 V heads, D128, FP16 state + 3 FP16 convolution rows. A complete live GDN checkpoint is ~7.85 MiB/rank/sequence. The checkpoint requests FP32 SSM (~15.35 MiB; model with `--fp32-ssm`), but `_310p/attention/gdn_310.py` overrides this to FP16 for the vendor recurrent op. Do not change storage precision without switching that kernel too.
 
-At context 4096, B1: GDN QKVZ + out + BA 505 MB, full Q/K/V/gate + out 147 MB, routed 252 MB, shared 63 MB, replicated routers 42 MB, padded FP16 LM head 254 MB, GDN state read/write 32 MB, KV 42 MB. Approx. 1.337 GB/card; B4 ~2.268 GB. A 100K context alone reads ~1.024 GB/card/sequence in attention. Each extra 4096 tokens adds ~.256 ms per sequence at 164 GB/s assuming ideal KV reuse across verification rows.
+At context 4096, B1: GDN QKVZ + out + BA 505 MB, full Q/K/V/gate + out 147 MB, routed 252 MB, shared 63 MB, replicated routers 42 MB, padded FP16 LM head 254 MB, GDN state read/write 16 MB, KV 42 MB. Approx. 1.321 GB/card; B4 ~2.205 GB. A 100K context alone reads ~1.024 GB/card/sequence in attention. Each extra 4096 tokens adds ~.256 ms per sequence at 164 GB/s assuming ideal KV reuse across verification rows.
 
 |Drafts (hypothetical except 0)|B1 verify rows|B1 HBM ms|B4 verify rows|B4 HBM ms|SUM calls / budget ms at assumed 100 µs|
 |--:|--:|--:|--:|--:|--:|
-|0|1|8.15|4|13.83|80 / 8.0|
-|1|2|11.38|8|20.92|82 / 8.2|
-|2|3|14.57|12|27.39|84 / 8.4|
-|3|4|17.71|16|33.32|86 / 8.6|
+|0|1|8.06|4|13.45|80 / 8.0|
+|1|2|11.29|8|20.53|82 / 8.2|
+|2|3|14.47|12|27.01|84 / 8.4|
+|3|4|17.61|16|32.94|86 / 8.6|
 
 Counterfactual MTP includes each serial Qwen3.5 draft's FP16 FC, one full attention + MoE and FP16 LM head read. No acceptance assumption. SUMs at residual boundaries only, 4096 bytes/row, excluding embedding/sampling/gather, scheduling, executor gaps and overlap. **Do not add these columns and report achieved TPS.**
 
 20K causal cold prefill, five chunks: 40-layer routed 10.07 TOP and ~40.27 GB weights repeated over chunks, 30-layer GDN projections 10.07 TF + FP16 BA .039 TF, 10-layer full projections 2.94 TF + causal QK/PV 8.19 TF, shared+routers ~2.10 TF. The ideal 105 ms routed compute is below the 246 ms weight read budget; small grouped GEMMs and layout traffic deserve profiling. At the FP16 proxy ~486 ms for the rest of Cube ops; online softmax and WY/triangular solve are not covered. 400 SUMs carry 6.55 GB/rank *each direction*, ~516 ms per direction at 11.83 GiB/s pinned DMA before possible overlap. Do not substitute prefill on a shorter sequence or warm prefix for cold TTFT.
 
 ## Stage 2b: independent gates, in order
+
+The adapters are **disabled by default** and tested on CPU for registration and guards. They have not been measured or validated in this model's TP4 service. Use the Stage 1 post-import manager in the worker (not the CPU gateway); the following replaces the direct `install()` call shown above, avoiding an early torch import:
+
+```python
+from minicpm_o55.csrc.stage2_310p import register
+register(on_module_imported)
+```
+
+Pass `O55_STAGE2` and `O55_CANVAS_310P` to the **container**. Empty/unset `O55_STAGE2` enables nothing. Comma-separated flags:
+
+|Flag|Effect / prerequisite|
+|---|---|
+|`audit`|Logs captured graph descriptors + first full replay for each, **not** a graph enabler. Remove `--enforce-eager` for a separate `FULL_DECODE_ONLY` experiment with `[1,2,4]` capture sizes and a new cache. Keep no-spec, no-prefix baseline settings.|
+|`filter`|Only the MRv2 top-k/p filter (`sample` package and `sampler` binding); leaves RNG, logprobs and rejection sampler unchanged.|
+|`gdn_decode`|`libo55_moe.so` post-conv prep and gated norm. Vendor conv and recurrence still require contiguous per-layer FP16 state. The pinned image’s `worker/v2/model_runner.py:1047` explicitly uses a contiguous per-state stride inside its private raw buffer; recheck on upgrades.|
+|`gdn_prefill`|`libo55_prefill.so` WY/solve/FwdHO in `gdn_310`; built with `O55_BUILD_PREFILL=1`. No QSA installer.|
+|`moe`|TP-only routed W8 fast path, shared FP16, no overlap or shared Cube in this first experiment. Stock fallback for >32 rows and unsupported layouts.|
+|`w8_gdn`, `w8_attn`, `w8_shared`|Independent load-time online conversion of 60 GDN QKVZ/out, 20 FA QKV/out or 80 shared gate-up/down projections. Entire shape inventory checked before conversion. No BA, LM head, norms, embedding or gate. Abort and restart on any error.|
+
+The switches reuse exactly `qwen4/patches/{moe_gdn,prefill_opt,runtime_opt,sharded_sampling}_310p.py` from this repo, not that model's global installers. Stage those Python files together with `minicpm_o55/csrc` and the DSO build. `O55_KERNEL_DIR` defaults to `minicpm_o55/csrc/build`. Rebuilt GDN prefill DSO SHA256 `0cfcb08cddb3436ee4a8137d839ccd80f3c72bdf647633d8c81d48fc983e473d` on the same image. The prefill DSO was built and checked for ABI symbols only; the single-card results above apply to canvas, gate and route, not these optional hooks. Confirm per-rank `armed`/`converted`/`first full replay` logs and actual kernel hits in profiling before interpreting an A/B.
 
 1. Measure Stage 1 before changing anything: same checkpoint, TP4, active request count and sampling. Check graph capture descriptors for 1/2/4 rows and replay, SHM v7 pinned bounce and FP32 SUM (`SHM_HCCL_FP16_REDUCE=0`), no CPU fallback, no GDN state stride alias. Profile graph vs eager; no defensible fixed dispatch estimate until profiled. Start graph testing with plain text; verify per-request canvas/embeddings and speech hidden-state hooks are replay-safe before enabling those requests.
 2. Check the 310P native `npu_top_k_top_p` path, not just greedy. Sibling full-vocab sort regression ~14.1 ms/step; **zero** expected if stock already native. `qwen4/patches/sharded_sampling_310p.py` has a focused filter hook. Do not import its speculative runner wholesale. `sampling_ascendc_310p.cpp` rejection and draft-input kernels are dormant without verified MTP. Test no top-k, p-only, seeded, heterogeneous and logprob requests.

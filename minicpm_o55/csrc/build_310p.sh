@@ -5,7 +5,7 @@ src=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$src/build"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-for lib in libo55_canvas.so libo55_moe.so; do
+for lib in libo55_canvas.so libo55_moe.so libo55_prefill.so; do
     if [[ -e "$out/$lib" ]]; then echo "Choose a new build directory ($lib exists)." >&2; exit 1; fi
 done
 cann=${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}
@@ -23,5 +23,8 @@ build "$src/canvas_ascendc_310p.cpp" libo55_canvas.so
 # hooks are installed. The standalone canvas build also works without it.
 if [[ ${O55_BUILD_MOE:-1} == 1 ]]; then
     build "$src/../../qwen4/csrc/moe_gdn_ascendc_310p.cpp" libo55_moe.so
+fi
+if [[ ${O55_BUILD_PREFILL:-0} == 1 ]]; then
+    build "$src/../../qwen4/csrc/prefill_ascendc_310p.cpp" libo55_prefill.so
 fi
 sha256sum libo55_*.so
