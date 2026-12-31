@@ -61,6 +61,25 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(state._o55_media, {})
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_canvas_verifier_keeps_mrope_only_for_canvas(self):
+        import os
+        import runpy
+        from unittest.mock import patch
+        from qwen38_v2.patches import register_qwen38_27b_310p
+
+        # Test the exact lazy hook without importing vLLM or initializing the NPU.
+        with patch.object(register_qwen38_27b_310p, 'on_module_imported'), patch.dict(
+            os.environ, {'O55_WORKER_PATCHES': '1', 'O55_STAGE2': '', 'O55_CANVAS_310P': '0'}
+        ):
+            hooks = runpy.run_path(str(Path(bridge.__file__).with_name('sitecustomize.py')))
+        text = type('Text', (), {'verify_and_update_config': staticmethod(lambda cfg: 'strip')})
+        mm = type('MM', (), {'verify_and_update_config': staticmethod(lambda cfg: 'retain')})
+        hooks['preserve_canvas'](NS(Qwen3_5ForCausalLMConfig=text, Qwen3_5ForConditionalGenerationConfig=mm))
+        config = NS(model_config=NS(hf_text_config=NS(mrope_mode='canvas')))
+        self.assertEqual(text.verify_and_update_config(config), 'retain')
+        config.model_config.hf_text_config.mrope_mode = 'disabled'
+        self.assertEqual(text.verify_and_update_config(config), 'strip')
+
     def test_non_media_ignored(self):
         self.assertIsNone(bridge._load(NS(req_id='cmpl-../../x-0')))
         self.assertIsNone(bridge._load(NS(req_id='chatcmpl-' + '0'*32)))

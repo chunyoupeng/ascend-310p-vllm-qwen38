@@ -21,7 +21,15 @@ args=(vllm serve "$MODEL_DIR" --served-model-name openbmb/MiniCPM-o-5_5 MiniCPM-
   --max-model-len "${MAX_MODEL_LEN:-32768}" --max-num-batched-tokens "${MAX_BATCH_TOKENS:-2048}"
   --max-num-seqs "${MAX_NUM_SEQS:-4}" --safetensors-load-strategy prefetch --trust-remote-code
   --enable-auto-tool-choice --tool-call-parser qwen3_xml --reasoning-parser qwen3
-  --no-enable-prefix-caching --enforce-eager)
+  --no-enable-prefix-caching)
+case "${ENFORCE_EAGER:-1}" in
+  1) args+=(--enforce-eager) ;;
+  0) args+=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4]}') ;;
+  *) echo 'ENFORCE_EAGER must be 0 or 1' >&2; exit 1 ;;
+esac
+if [[ -n "${O55_STAGE2:-}" || "${O55_CANVAS_310P:-0}" == 1 ]]; then
+    test -s "$ROOT/minicpm_o55/csrc/stage2_310p.py" || { echo 'Missing Stage 2 module' >&2; exit 1; }
+fi
 mkdir -p "$ROOT/cache"
 docker run -d --name "$NAME" --init --network host --shm-size 16g --workdir /tmp -e O55_ROOT="$ROOT" \
   --device /dev/davinci0 --device /dev/davinci2 --device /dev/davinci4 --device /dev/davinci6 \
@@ -32,6 +40,7 @@ docker run -d --name "$NAME" --init --network host --shm-size 16g --workdir /tmp
   -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
   -v /home/models:/home/models:ro -v "$ROOT/cache:/root/.cache" \
   -e HF_HUB_OFFLINE=1 -e PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+  -e O55_STAGE2="${O55_STAGE2:-}" -e O55_CANVAS_310P="${O55_CANVAS_310P:-0}" \
   -e SHM_HCCL_LIB_PATH="$SHM_LIB" -e SHM_HCCL_FP16_REDUCE=0 -e SHM_HCCL_PINNED_D2H=1 \
   -e SHM_HCCL_ASYNC_EAGER=0 -e SHM_HCCL_PART_REDUCE=1 -e SHM_HCCL_PART_MIN=65536 \
   -e O55_SOURCE="$SOURCE" -e O55_WEIGHTS="$MODEL_DIR/omni" -e O55_BACKEND="http://127.0.0.1:$BACKEND_PORT" \

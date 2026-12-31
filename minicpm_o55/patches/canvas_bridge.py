@@ -100,7 +100,9 @@ def patch_state(cls, rank=None):
     def add_request(self, req_index, new_req_data):
         add(self, req_index, new_req_data)
         media = _load(new_req_data)
-        if media is None:
+        if media is None or self.rope_state is None:
+            # Gateway requires four acknowledgments; reject rather than crashing
+            # the entire engine if upstream disabled the MRoPE state.
             return
         if not hasattr(self, '_o55_media'):
             self._o55_media = {}
